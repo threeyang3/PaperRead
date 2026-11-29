@@ -160,6 +160,8 @@ class ChatGPTWebAdapter:
             )
         option = page.get_by_text(selected, exact=False).last
         self.actual_model = option.inner_text().strip()
+        if not self.actual_model:
+            raise _UserActionRequired("strongest-model", "The selected ChatGPT model had no label")
         option.click()
 
         file_input = page.locator('input[type="file"]').last

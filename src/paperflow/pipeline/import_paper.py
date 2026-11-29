@@ -357,12 +357,29 @@ def import_paper(
                                     or metadata.paper_uid
                                 ).replace(":", "_")
                             )
-                            stored = load_reusable_analysis(
-                                cfg.root,
-                                paper_id=paper_id,
-                                source_version=metadata.paper_arxiv_version,
-                                identity=identity,
-                            )
+                            # The active web model depends on the account's currently visible menu.
+                            stored = None
+                            if candidate_provider != "chatgpt-web":
+                                stored = load_reusable_analysis(
+                                    cfg.root,
+                                    paper_id=paper_id,
+                                    source_version=metadata.paper_arxiv_version,
+                                    identity=identity,
+                                )
+                            if stored is None:
+                                adapter = make_provider(
+                                    candidate_provider, cfg.root, provider_config
+                                )
+                                result = adapter.analyze(metadata, text_path, profile)
+                                if adapter.actual_model:
+                                    selected_model = adapter.actual_model
+                                    identity = identity.model_copy(update={"model": selected_model})
+                                    stored = load_reusable_analysis(
+                                        cfg.root,
+                                        paper_id=paper_id,
+                                        source_version=metadata.paper_arxiv_version,
+                                        identity=identity,
+                                    )
                             if stored is not None:
                                 analysis = stored["analysis"]
                                 analyzed_at = str(
@@ -388,10 +405,6 @@ def import_paper(
                                 )
                                 completed = True
                                 break
-                            adapter = make_provider(
-                                candidate_provider, cfg.root, provider_config
-                            )
-                            result = adapter.analyze(metadata, text_path, profile)
                         else:
                             legacy_model = analysis_cfg.get("model")
                             if candidate_index == 0 and analysis_model:
@@ -400,7 +413,11 @@ def import_paper(
                                 candidate_provider, cfg.root, analysis_cfg["timeout_seconds"], legacy_model
                             )
                             result = adapter.analyze(metadata, text_path)
-                            selected_model = getattr(adapter, "model", "") or ""
+                            selected_model = (
+                                getattr(adapter, "actual_model", "")
+                                or getattr(adapter, "model", "")
+                                or ""
+                            )
                         analysis = result.model_dump()
                         model = selected_model
                         used_provider = candidate_provider

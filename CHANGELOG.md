@@ -6,6 +6,8 @@
   the configured discovery switch and share one pipeline lock with Form Flow intake.
 - Wait for a new ChatGPT Web response after each send. Record the provider as
   ready only after the response passes text and schema validation.
+- Store the selected ChatGPT Web model label in versioned AI analysis records
+  for both Vault-backed and standalone Zotero Core workflows.
 
 - Link new Zotero imports to Vault-backed analyses and versioned PDFs. Preserve
   URL-based PaperFlow identities when importing back into Zotero so repeat

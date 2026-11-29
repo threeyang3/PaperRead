@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import sys
@@ -8,11 +9,15 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import pymupdf
 import pytest
 
 from paperflow.ai import chatgpt_web_adapter as web
 from paperflow.ai.mock_adapter import MockAdapter
+from paperflow.application import PaperApplicationService
 from paperflow.models import PaperMetadata
+from paperflow.workspace import init_workspace, install_workspace_resources, load_workspace_settings
+from paperflow.zotero.core_service import PaperFlowCoreService
 
 
 class WebSession:
@@ -186,3 +191,55 @@ def test_schema_validation_failure_does_not_mark_the_provider_ready(browser_fixt
     assert _provider_state(root)["status"] == "failed"
     assert not list((root / ".paperflow/logs/ai").glob("*.txt"))
     session.context.close.assert_called_once()
+
+
+def test_vault_versions_analysis_by_the_observed_web_model(tmp_path, monkeypatch):
+    uid = "arxiv:2606.00123"
+    init_workspace(
+        tmp_path, overrides={"ai": {"profiles": {
+            "web_analysis": {"provider": "chatgpt-web", "model": "configured-alias"},
+        }}},
+    )
+    install_workspace_resources(tmp_path, load_workspace_settings(tmp_path)[1])
+    core = PaperFlowCoreService(tmp_path, port=0)
+    core.import_paper({
+        "paper_uid": uid,
+        "paper_source": "arxiv",
+        "paper_arxiv_id": "2606.00123",
+        "paper_title": "Web model writeback",
+        "paper_year": 2026,
+    })
+    with pymupdf.open() as document:
+        document.new_page().insert_text((70, 80), "Local PDF for testing provenance.")
+        pdf = document.tobytes()
+    sha256 = hashlib.sha256(pdf).hexdigest()
+    core.stage_pdf_chunk(
+        uid, pdf, offset="0", total=str(len(pdf)), expected_sha256=sha256, filename="source.pdf",
+    )
+    service = PaperApplicationService(tmp_path)
+
+    models = iter(["Thinking", "Thinking", "Pro"])
+
+    def analyze(web_adapter, metadata, text_path):
+        web_adapter.actual_model = next(models)
+        return MockAdapter().analyze(metadata, text_path)
+
+    monkeypatch.setattr(web.ChatGPTWebAdapter, "analyze", analyze)
+
+    def run(expected_model: str) -> Path:
+        result = service.analyze_paper(uid, provider="chatgpt-web")
+        record = result["record"]
+        path = tmp_path / record["layer_paths"]["ai"]
+        analysis = json.loads(path.read_text(encoding="utf-8"))
+        assert record["ai_analysis_model"] == analysis["identity"]["model"] == expected_model
+        assert (tmp_path / record["note_path"]).is_file()
+        return path
+
+    initial = run("Thinking")
+    before = initial.read_bytes()
+    assert run("Thinking") == initial
+    assert run("Pro") != initial
+    assert initial.read_bytes() == before
+    assert core.paper_pdf(uid).sha256 == sha256
+    assert service.config.workspace.ai.providers["chatgpt-web"].model == ""
+    assert service.config.workspace.ai.profiles["web_analysis"].model == "configured-alias"
