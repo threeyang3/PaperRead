@@ -128,12 +128,18 @@
   登录态、PDF 上传、真实分析和写回均未进入验收。
 - Windows AppX 事件 `728` 记录了通知 `CodexChromeNativeHost` 失败，返回 `0x80070015`。
   桌面日志也记录了内置插件的 `copy_plugins` 阶段反复失败，报 `UNKNOWN`，其中涉及浏览器插件清单。
-  同一安装包的清单可复制到临时目录并通过 SHA-256 校验。日志尚不足以证明这些错误导致原生主机注册缺失。
+  同一安装包的清单可读取并写入临时目录，SHA-256 校验一致。下节记录了系统文件复制调用的单独复现。
 
 ## 2026-11-30 桌面插件重装复核
 
 - 经授权使用桌面端插件接口卸载了 `browser@openai-bundled`，再打开官方安装入口，确认该插件已重新启用。
 - 该版本使用内置 `chrome@openai-bundled` 注册 Edge 所用的本机消息主机。桌面端安装确认后，内置插件市场
   再次出现复制错误。随后通过官方 Codex CLI 安装了同一组件，确认两个桌面插件均已启用。
-- 重新打开官方插件详情后，本机消息主机注册仍缺失，Edge 后台标签接口仍不可用。桌面端需在完整启动时
-  重试内置插件同步和本机注册。该轮没有上传论文或生成写回结果。
+- 重新打开官方插件详情后，本机消息主机注册仍缺失，随后完成了桌面应用重启。北京时间 00:34:08 的新启动日志
+  在 `openai-bundled` 市场的 `copy_plugins` 阶段再次报告 `UNKNOWN`，指向 Browser 插件的 `.codex-plugin/plugin.json`。
+  同步随后终止。复核时两个桌面插件和 Edge 扩展均已启用，本机消息主机注册和通信清单仍缺失。
+- 在临时目录用同一个带 `Encrypted` 属性的安装包清单复现了复制故障。Node.js `copyFileSync` 返回 `UNKNOWN`（`-4094`），
+  Windows `CopyFileW` 返回 `6000`（`ERROR_ENCRYPTION_FAILED`）。以字节读写可以保存内容，SHA-256 一致。
+  复测没有修改 Windows 安装包、加密属性、插件或浏览器数据。
+- Edge 后台控制初始化两次返回 `Trusted RPC service is not configured: browser`，均发生在查询任何 Edge 标签之前。
+  暂存的 π0.5 PDF 仍通过 SHA-256 校验。网页上传、分析和写回仍待验收。
