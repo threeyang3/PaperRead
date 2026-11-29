@@ -1,6 +1,6 @@
 # AI providers
 
-PaperFlow supports `codex`, `claude`, `chatgpt-web`, and deterministic `mock` providers behind
+PaperFlow supports `codex`, `claude`, `chatgpt-web`, `openai-api`, and deterministic `mock` providers behind
 one interface: availability, model listing, config validation, analysis, and
 provenance.
 
@@ -65,6 +65,12 @@ literal token in a Vault YAML file, a plugin preference, or Git. For another
 provider, set its HTTPS Chat Completions base URL and choose a supported model.
 The same provider can be selected for the `triage` profile, removing the
 discovery screening dependency on Codex CLI as well.
+
+In the Obsidian Control Center, select **OpenAI-compatible API** under **Analyze an
+imported paper** for a single run. To make it the default for paper imports, select
+**Full analysis** under **Configure an execution Agent**, select the API provider,
+enter the model, and save. Use **Test profile** to check configuration and key
+availability without sending paper content.
 
 Requests follow no redirects, read an environment key, bound response size,
 and validate structured JSON against PaperFlow's schema before persistence.

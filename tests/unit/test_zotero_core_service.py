@@ -21,6 +21,33 @@ def _request(url: str, *, token: str = "", method: str = "GET", body: dict | Non
         return response.status, json.loads(response.read().decode("utf-8"))
 
 
+def test_core_subscription_schedule_routes_require_token(tmp_path: Path) -> None:
+    (tmp_path / "data").mkdir()
+    (tmp_path / "config.yaml").write_text("scheduler:\n  enabled: true\n", encoding="utf-8")
+    service = PaperFlowCoreService(tmp_path, port=0)
+    service.start()
+    try:
+        endpoint = service.url + "/subscriptions/schedule"
+        for url, method in [(endpoint, "GET"), (endpoint, "POST"), (endpoint + "/sync", "POST")]:
+            with pytest.raises(urllib.error.HTTPError) as error:
+                _request(url, method=method)
+            with error.value:
+                assert error.value.code == 401
+        code, status = _request(endpoint, token=service.token)
+        assert code == 200 and status["enabled"]
+        code, status = _request(
+            endpoint, token=service.token, method="POST", body={"enabled": False}
+        )
+        assert code == 200 and not status["enabled"]
+        with pytest.raises(urllib.error.HTTPError) as error:
+            _request(endpoint + "/sync", token=service.token, method="POST", body={})
+        with error.value:
+            assert error.value.code == 400
+            assert "no enabled subscription sources" in json.load(error.value)["error"]
+    finally:
+        service.stop()
+
+
 def test_core_service_is_loopback_and_token_protected(tmp_path: Path) -> None:
     paper_dir = tmp_path / ".paperflow/data/papers"
     paper_dir.mkdir(parents=True)

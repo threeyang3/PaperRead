@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 import pytest
+import pymupdf
 from typer.testing import CliRunner
 
 from paperflow.cli import app
@@ -15,7 +16,15 @@ from paperflow.data.user_store import load_user_record, merge_and_save_user_reco
 from paperflow.models import PaperMetadata
 from paperflow.obsidian.frontmatter import read_note, write_note
 from paperflow.pipeline.inbox import process_inbox
-from paperflow.workspace import default_workspace_dict, dump_yaml
+from paperflow.workspace import (
+    default_workspace_dict,
+    dump_yaml,
+    init_workspace,
+    install_workspace_resources,
+    load_workspace_settings,
+)
+from paperflow.workspace_v3 import verify_workspace_v3
+from paperflow.zotero.core_service import PaperFlowCoreService
 
 
 PDF_BYTES = b"%PDF-1.4\n% PaperFlow deterministic golden workflow fixture\n%%EOF\n"
@@ -31,6 +40,66 @@ def _uid(source: str) -> str:
     match = re.search(r"(\d{4}\.\d{5})", source)
     assert match
     return f"arxiv:{match.group(1)}"
+
+
+def test_zotero_new_doi_reaches_vault_reading_workflow(tmp_path: Path) -> None:
+    uid = "doi:10.1000/full-workflow"
+    init_workspace(tmp_path, overrides={
+        "ai": {
+            "providers": {"mock": {"model": "provider-default"}},
+            "profiles": {"reanalysis": {"provider": "mock", "model": "zotero-profile"}},
+        },
+        "obsidian": {"enable_daily_automation": False},
+    })
+    install_workspace_resources(tmp_path, load_workspace_settings(tmp_path)[1])
+    with pymupdf.open() as document:
+        document.new_page().insert_text((60, 72), "A synthetic paper for the Zotero and Vault test.")
+        pdf = document.tobytes()
+    digest = hashlib.sha256(pdf).hexdigest()
+    service = PaperFlowCoreService(tmp_path, port=0)
+    service.start()
+    try:
+        imported = service.import_paper({"paper": {
+            "paper_uid": uid, "paper_doi": "10.1000/full-workflow", "paper_source": "doi",
+            "paper_title": "Zotero integration test paper", "paper_year": 2026,
+        }})
+        assert imported["path"] == ".paperflow/data/papers/doi_10.1000_full-workflow.json"
+        uploaded = service.stage_pdf_chunk(
+            uid, pdf, offset="0", total=str(len(pdf)), expected_sha256=digest,
+            filename="source.pdf", item_key="PAPER123",
+        )
+        pdf_path = Path(uploaded["path"])
+        assert pdf_path.is_relative_to("80 Attachments/Papers") and pdf_path.name == "v1.pdf"
+        assert (tmp_path / pdf_path).read_bytes() == pdf
+
+        queued = service.enqueue_job("analysis", {
+            "paper_uid": uid, "analysis_profile": "reanalysis", "model": "override-model",
+            "zotero_item_key": "PAPER123", "target": "zotero", "source_content_hash": digest,
+        })
+        service.jobs.join()
+        job = service.job(queued["job_id"])
+        assert job["status"] == "completed", job.get("error")
+        record = service.paper(uid)["paper"]
+        assert record["ai_analysis_profile"] == "reanalysis"
+        assert record["ai_analysis_model"] == "override-model"
+        assert json.loads((tmp_path / record["layer_paths"]["ai"]).read_text(encoding="utf-8"))["identity"]["model"] == "override-model"
+        assert service.paper_pdf(uid).sha256 == digest
+        assert service.ai_markdown(uid, item_key="PAPER123")["content"]
+        assert (tmp_path / record["note_path"]).is_file()
+
+        mirrored = service.mirror_annotation({
+            "paper_uid": uid, "annotation_id": "QUOTE123", "parent_item_key": "PAPER123",
+            "annotation_type": "highlight", "text": "A synthetic paper", "page": 1,
+            "comment": "Private Zotero note",
+        })
+        assert mirrored["status"] == "mirrored"
+        index = list(tmp_path.rglob("doi_10.1000_full-workflow/index.md"))
+        assert len(index) == 1 and "Private Zotero note" in index[0].read_text(encoding="utf-8")
+        review = _json(CliRunner().invoke(app, ["review", "create", uid, "--apply", "--vault", str(tmp_path)]))
+        assert (tmp_path / review["path"]).is_file()
+        assert verify_workspace_v3(tmp_path)["ok"]
+    finally:
+        service.stop()
 
 
 def _write_form_flow_request(

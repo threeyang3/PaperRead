@@ -25,7 +25,7 @@ from paperflow._version import __version__
 from paperflow.paths.templates import safe_component
 from paperflow.utils import atomic_json, iso_utc, sha256_file
 from paperflow.utils import atomic_write
-from paperflow.zotero.store import data_root, runtime_root, state_root, standalone
+from paperflow.zotero.store import data_root, paper_record_path, runtime_root, state_root, standalone
 from paperflow.zotero.mapping_index import mapping_for_item
 from paperflow.zotero.events import ZoteroEventProcessor
 from paperflow.security.artifacts import PermissionGuard
@@ -119,10 +119,7 @@ def _json_bytes(value: object) -> bytes:
 def _paper_path(root: Path, paper_uid: str) -> Path:
     if not paper_uid or len(paper_uid) > 200 or "\x00" in paper_uid:
         raise ValueError("invalid paper_uid")
-    directory = data_root(root) / "papers"
-    canonical = directory / f"{safe_component(paper_uid)}.json"
-    legacy = directory / f"{safe_component(paper_uid.replace(':', '_'))}.json"
-    return legacy if legacy.is_file() and not canonical.is_file() else canonical
+    return paper_record_path(root, paper_uid)
 
 
 def _paper_component(value: object, label: str = "paper UID") -> str:
@@ -353,6 +350,9 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/subscriptions/status":
                 self._send(200, self.core.subscription_status())
                 return
+            if path == "/subscriptions/schedule":
+                self._send(200, self.core.subscription_schedule())
+                return
             if path == "/subscriptions/inbox":
                 raw_limit = parse_qs(parsed.query).get("limit", ["100"])[0]
                 try:
@@ -444,6 +444,14 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if path == "/subscriptions/sync":
                 self._send(202, self.core.subscription_sync(body))
+                return
+            if path == "/subscriptions/schedule":
+                self._send(200, self.core.update_subscription_schedule(body))
+                return
+            if path == "/subscriptions/schedule/sync":
+                if body:
+                    raise ValueError("sync now does not accept parameters")
+                self._send(202, self.core.sync_subscriptions_now())
                 return
             if path == "/subscriptions/inbox/decision":
                 self._send(200, self.core.subscription_decision(body))
@@ -819,30 +827,22 @@ class PaperFlowCoreService:
                     token.raise_if_cancelled(side_effects=True)
                     result.update({"status": "completed", "result": value})
                 elif kind == "subscription-sync":
+                    from paperflow.scheduler.core import (
+                        read_standalone_config,
+                        standalone_subscription_sources,
+                    )
                     from paperflow.zotero.standalone_sync import sync_core_feed
 
-                    config_path = self.root / "config.yaml"
-                    config_value: dict[str, Any] = {}
-                    if config_path.is_file():
-                        from ruamel.yaml import YAML
-
-                        loaded = YAML(typ="safe").load(config_path.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict):
-                            config_value = loaded
+                    config_value = read_standalone_config(self.root)
                     requested = {
                         str(value).strip()
                         for value in (job.get("source_names") or [])
                         if str(value).strip()
                     }
-                    configured = (config_value.get("subscriptions") or {}).get("sources") or []
-                    standalone_sources: list[dict[str, Any]] = []
-                    for source in configured:
-                        if not isinstance(source, dict) or not source.get("url"):
-                            continue
-                        source_name = str(source.get("name") or source.get("url"))
-                        if requested and source_name not in requested:
-                            continue
-                        standalone_sources.append(source)
+                    standalone_sources = [
+                        source for source in standalone_subscription_sources(config_value)
+                        if not requested or str(source.get("name") or source["url"]) in requested
+                    ]
                     results = []
                     for source in standalone_sources:
                         token.raise_if_cancelled()
@@ -870,26 +870,30 @@ class PaperFlowCoreService:
                 from paperflow.config import load_config
                 from paperflow.feed.subscriber import sync_feed
                 from paperflow.locking import FileLock
+                from paperflow.scheduler.core import vault_subscription_sources
                 from paperflow.workspace import load_workspace_settings
 
                 config = load_config(self.root)
                 _, settings = load_workspace_settings(self.root)
                 requested = {str(value).strip() for value in (job.get("source_names") or []) if str(value).strip()}
-                vault_sources = [source for source in settings.subscriptions.sources if source.enabled and (not requested or source.name in requested)]
+                vault_sources = [
+                    source for source in vault_subscription_sources(settings.subscriptions)
+                    if not requested or source.name in requested
+                ]
                 results = []
                 with FileLock(self.root / ".paperflow/runtime/pipeline.lock"):
-                    for source in vault_sources:
+                    for subscription in vault_sources:
                         token.raise_if_cancelled()
                         results.append(sync_feed(
                             self.root,
-                            url=source.url,
-                            name=source.name,
-                            branch=source.branch,
-                            trust=source.trust,
+                            url=subscription.url,
+                            name=subscription.name,
+                            branch=subscription.branch,
+                            trust=subscription.trust,
                             dry_run=False,
-                            auto_download_pdf=source.auto_download_pdf,
-                            auto_render_notes=source.auto_render_notes,
-                            capabilities=list(source.capabilities),
+                            auto_download_pdf=subscription.auto_download_pdf,
+                            auto_render_notes=subscription.auto_render_notes,
+                            capabilities=list(subscription.capabilities),
                             cancellation_token=token,
                         ))
                         token.raise_if_cancelled(side_effects=True)
@@ -943,6 +947,8 @@ class PaperFlowCoreService:
                             paper_uid,
                             provider=job.get("provider"),
                             cancellation_token=token,
+                            analysis_profile=job.get("analysis_profile"),
+                            analysis_model=job.get("model"),
                         )
                         token.raise_if_cancelled(side_effects=True)
                         render_value = render_uid(
@@ -1054,7 +1060,7 @@ class PaperFlowCoreService:
         self,
         *,
         wait: bool = True,
-        timeout_seconds: float = 30,
+        timeout_seconds: float | None = 30,
         force: bool = False,
     ) -> dict[str, Any]:
         if self.httpd is None:
@@ -1068,7 +1074,8 @@ class PaperFlowCoreService:
         if self.active_job_id:
             self.active_job_cancel.set()
         if wait and self.worker and self.worker is not threading.current_thread():
-            self.worker.join(timeout=max(0.0, float(timeout_seconds)))
+            timeout = None if timeout_seconds is None else max(0.0, float(timeout_seconds))
+            self.worker.join(timeout=timeout)
         if self.worker and self.worker.is_alive():
             # Python threads cannot be force-killed safely. `force` is kept in
             # the API so callers can explicitly learn that process exit is
@@ -1262,30 +1269,54 @@ class PaperFlowCoreService:
             if not hmac.compare_digest(actual, digest):
                 part.unlink(missing_ok=True)
                 raise ValueError("staged PDF SHA-256 mismatch")
-            documents = self.root / "documents/zotero"
-            documents.mkdir(parents=True, exist_ok=True)
-            target = documents / f"{component}.pdf"
-            if target.is_file():
-                existing = sha256_file(target)
-                if existing != actual:
-                    conflict = target.with_name(f"{target.stem}-conflict-{actual[:12]}{target.suffix}")
-                    part.replace(conflict)
-                    return {"ok": True, "status": "manual-review", "paper_uid": paper_uid, "path": conflict.relative_to(self.root).as_posix(), "sha256": actual}
+            try:
+                return self._store_pdf_upload(paper_uid, component, part, actual, item_key)
+            finally:
                 part.unlink(missing_ok=True)
-                final_path = target
-                status = "reused"
-            else:
-                PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
-                part.replace(target)
-                final_path = target
-                status = "stored"
-            paper_path = _paper_path(self.root, paper_uid)
-            if paper_path.is_file():
-                record = json.loads(paper_path.read_text(encoding="utf-8"))
-                if isinstance(record, dict) and not record.get("paper_pdf_path"):
-                    record["paper_pdf_path"] = final_path.relative_to(self.root).as_posix()
-                    atomic_json(paper_path, record)
-            return {"ok": True, "status": status, "paper_uid": paper_uid, "path": final_path.relative_to(self.root).as_posix(), "sha256": actual, "item_key": item_key}
+
+    def _store_pdf_upload(
+        self, paper_uid: str, component: str, part: Path, digest: str, item_key: str,
+    ) -> dict[str, Any]:
+        paper_path = _paper_path(self.root, paper_uid)
+        record: dict[str, Any] = {}
+        if paper_path.is_file():
+            stored = json.loads(paper_path.read_text(encoding="utf-8"))
+            if not isinstance(stored, dict) or stored.get("paper_uid") != paper_uid:
+                raise ValueError("stored paper identity does not match the PDF upload")
+            record = stored
+        target = self.root / "documents/zotero" / f"{component}.pdf"
+        vault_backed = (self.root / ".paperflow/workspace.yaml").is_file()
+        if vault_backed and record:
+            from paperflow.paths.service import preview_record_paths
+            from paperflow.workspace import load_workspace_settings
+
+            relative = str(record.get("paper_pdf_path") or "")
+            if not relative:
+                _, settings = load_workspace_settings(self.root)
+                relative = preview_record_paths(self.root, settings, record)["pdf"]["new_path"]
+            target = resolve_under(self.root, *Path(relative).parts)
+            if target.suffix.casefold() != ".pdf":
+                raise ValueError("configured paper path is not a PDF")
+        result = {"ok": True, "paper_uid": paper_uid, "sha256": digest, "item_key": item_key}
+        if target.is_file():
+            if sha256_file(target) != digest:
+                conflict_dir = part.parent if vault_backed else target.parent
+                conflict = conflict_dir / f"{component}-conflict-{digest[:12]}.pdf"
+                part.replace(conflict)
+                return {**result, "status": "manual-review", "path": conflict.relative_to(self.root).as_posix()}
+            status = "reused"
+        else:
+            PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part.replace(target)
+            status = "stored"
+        relative_path = target.relative_to(self.root).as_posix()
+        if record and not record.get("paper_pdf_path"):
+            record["paper_pdf_path"] = relative_path
+            if vault_backed:
+                record["system_content_hash"] = digest
+            atomic_json(paper_path, record)
+        return {**result, "status": status, "path": relative_path}
 
     def item_status(self, item_key: str) -> dict[str, Any]:
         if not item_key or len(item_key) > 80 or not item_key.replace("-", "").isalnum():
@@ -1532,6 +1563,31 @@ class PaperFlowCoreService:
             ),
         }
 
+    def subscription_schedule(self) -> dict[str, Any]:
+        with self.job_state_lock:
+            return self.scheduler.subscription_schedule()
+
+    def update_subscription_schedule(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self.job_state_lock:
+            if not self.accepting_jobs:
+                raise ValueError("Core is stopping and cannot change the subscription schedule")
+            policy = self.scheduler.update_subscription_policy(body)
+            return self.scheduler.subscription_schedule(policy)
+
+    def sync_subscriptions_now(self) -> dict[str, Any]:
+        from paperflow.scheduler.core import PENDING_STATES
+
+        with self.job_state_lock:
+            if not self.accepting_jobs:
+                raise ValueError("Core is stopping and does not accept new jobs")
+            if not self.scheduler.has_subscription_sources():
+                raise ValueError("no enabled subscription sources")
+            for job in self.scheduler.history("subscription-sync"):
+                if not job.get("source_names") and job.get("status") in PENDING_STATES:
+                    return {"ok": True, "job_id": job["job_id"], "status": job["status"],
+                            "reused": True, "requires_confirmation": False}
+            return self.subscription_sync({"trigger": "manual-subscription-schedule"})
+
     def community_paper(self, paper_uid: str) -> dict[str, Any]:
         _paper_component(paper_uid)
         roots = [
@@ -1700,12 +1756,13 @@ class PaperFlowCoreService:
             from paperflow.workspace import load_workspace_settings
 
             _, settings = load_workspace_settings(self.root)
-            if profile not in settings.ai.profiles:
+            if not requested_profile or profile not in settings.ai.profiles:
                 profile = settings.ai.full_analysis_profile
             selected = settings.ai.profiles.get(profile)
             if selected is not None:
                 provider = provider or selected.provider
-                model = model or selected.model
+                if provider == selected.provider:
+                    model = model or selected.model
         except (OSError, ValueError, KeyError):
             # Standalone roots use their compact config.yaml policy.
             config_path = self.root / "config.yaml"
@@ -1855,9 +1912,9 @@ class PaperFlowCoreService:
         if target and target not in {"zotero", "obsidian", "both"}:
             raise ValueError("target must be zotero, obsidian, or both")
         request = self._resolve_analysis_request(body) if kind == "analysis" else {"analysis_profile": "", "provider": "", "model": ""}
-        provider = str(body.get("provider") or request["provider"] or "")
-        model = str(body.get("model") or request["model"] or "")
-        analysis_profile = str(body.get("analysis_profile") or request["analysis_profile"] or "full_analysis")
+        provider = request["provider"] or str(body.get("provider") or "")
+        model = request["model"] or str(body.get("model") or "")
+        analysis_profile = request["analysis_profile"] or str(body.get("analysis_profile") or "full_analysis")
         source_content_hash = str(body.get("source_content_hash") or "")
         idempotency_payload = {
             "kind": kind,
@@ -2157,6 +2214,10 @@ class PaperFlowCoreService:
         }
 
     def subscription_sync(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self.job_state_lock:
+            return self._enqueue_subscription_sync(body)
+
+    def _enqueue_subscription_sync(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self.accepting_jobs:
             raise ValueError("Core is stopping and does not accept new jobs")
         allowed = {"source", "source_names", "trigger"}

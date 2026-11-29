@@ -24,6 +24,47 @@ def _job_path(root: Path, job_id: str) -> Path:
     return root / "state/jobs" / f"{job_id}.json"
 
 
+def test_tray_exit_stops_core_and_cleans_up_session(tmp_path: Path, monkeypatch) -> None:
+    from paperflow.cli import _serve_windows_core
+    from paperflow.zotero.core_service import read_session
+
+    _paper(tmp_path)
+    service = PaperFlowCoreService(tmp_path, port=0)
+    entered = threading.Event()
+    queued = service.enqueue_job("analysis", {"paper_uid": UID})
+    job_id = queued["job_id"]
+    tray_removed = threading.Event()
+
+    def run_job(_job):
+        service._update_job_state(job_id, status="running")
+        entered.set()
+        cancelled = service.active_job_cancel.wait(timeout=5)
+        service._finalize_job(job_id, status="cancelled" if cancelled else "failed", result=None)
+
+    class Tray:
+        def stop(self):
+            assert service.health()["status"] == "stopped"
+            tray_removed.set()
+
+    def start_tray(core, *, request_exit):
+        assert core is service
+        assert entered.wait(timeout=5)
+        assert read_session(tmp_path) is not None
+        assert read_pairing_token(tmp_path)
+        request_exit()
+        return Tray()
+
+    monkeypatch.setattr(service, "_run_job", run_job)
+    monkeypatch.setattr("paperflow.scheduler.tray.start_tray", start_tray)
+
+    _serve_windows_core(service)
+
+    assert tray_removed.is_set()
+    assert service.job(job_id)["status"] == "cancelled"
+    assert read_session(tmp_path) is None
+    assert read_pairing_token(tmp_path) is None
+
+
 def test_restart_marks_running_job_interrupted(tmp_path: Path) -> None:
     _paper(tmp_path)
     first = PaperFlowCoreService(tmp_path, port=0)

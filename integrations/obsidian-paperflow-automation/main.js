@@ -8,10 +8,12 @@ const {
   Platform,
   ItemView,
   Modal,
-  setIcon
+  setIcon,
+  parseYaml
 } = require("obsidian");
 const { spawn } = require("child_process");
 const fs = require("fs");
+const http = require("node:http");
 const path = require("path");
 
 function windowsProcessTreeCommand(pid) {
@@ -673,21 +675,35 @@ function branchName(value) {
   return result;
 }
 
+const AI_PROFILE_OPTIONS = [
+  ["triage", "Triage"],
+  ["full_analysis", "Full analysis"],
+  ["fallback_analysis", "Fallback"],
+  ["api_analysis", "API analysis"],
+  ["reanalysis", "Reanalysis"]
+];
+
+function aiProviderOptions() {
+  return [
+    ["codex", "Codex"],
+    ["claude", "Claude Code"],
+    ["openai-api", text("OpenAI 兼容 API", "OpenAI-compatible API")],
+    ["chatgpt-web", "ChatGPT Web"],
+    ["mock", text("Mock（测试）", "Mock (test)")]
+  ];
+}
+
 function profileName(value) {
   const result = String(value || "");
-  const allowed = new Set([
-    "triage",
-    "full_analysis",
-    "fallback_analysis",
-    "reanalysis"
-  ]);
-  if (!allowed.has(result)) throw new Error(`未知 AI profile：${result}`);
+  if (!AI_PROFILE_OPTIONS.some(([profile]) => profile === result)) {
+    throw new Error(`未知 AI profile：${result}`);
+  }
   return result;
 }
 
 function providerName(value) {
   const result = String(value || "");
-  if (!new Set(["codex", "claude", "chatgpt-web", "mock"]).has(result)) {
+  if (!aiProviderOptions().some(([provider]) => provider === result)) {
     throw new Error(`未知 AI provider：${result}`);
   }
   return result;
@@ -728,12 +744,9 @@ function controlCommands(action, payload = {}) {
     }
     case "paper-analyze": {
       const paperUid = cleanText(payload.paperUid, "Paper UID", 300);
-      const provider = String(payload.provider || "configured");
-      if (!new Set(["configured", "codex", "claude", "chatgpt-web", "mock"]).has(provider)) {
-        throw new Error(`未知 AI provider：${provider}`);
-      }
+      const provider = payload.provider || "configured";
       const command = ["paper", "analyze", paperUid];
-      if (provider !== "configured") command.push("--provider", provider);
+      if (provider !== "configured") command.push("--provider", providerName(provider));
       return [command];
     }
     case "annotation-create": {
@@ -1576,7 +1589,7 @@ class PaperFlowAutomationPlugin extends Plugin {
       // Renderer fetch is subject to CORS. Use the desktop plugin's Node HTTP
       // client for this bounded, read-only loopback health probe.
       return await new Promise((resolve) => {
-        const request = require("http").get(`${url.origin}/health`, (response) => {
+        const request = http.get(`${url.origin}/health`, (response) => {
           if (response.statusCode !== 200) { response.resume(); resolve(false); return; }
           let body = "";
           response.setEncoding("utf8");
@@ -1598,20 +1611,110 @@ class PaperFlowAutomationPlugin extends Plugin {
     } catch (_error) { return false; }
   }
 
+  async subscriptionConfiguredForCore() {
+    const ownerOverride = process.env.PAPERFLOW__OBSIDIAN__SCHEDULER_OWNER;
+    if (ownerOverride !== undefined) {
+      try {
+        return JSON.parse(ownerOverride) === "core";
+      } catch {
+        return ownerOverride === "core";
+      }
+    }
+    const workspace = path.join(this.vaultRoot(), ".paperflow");
+    for (const name of ["workspace.local.yaml", "workspace.yaml"]) {
+      try {
+        const settings = parseYaml(await fs.promises.readFile(path.join(workspace, name), "utf8"));
+        const owner = settings?.obsidian?.scheduler_owner;
+        if (owner === "core" || owner === "obsidian") return owner === "core";
+      } catch (error) {
+        if (error.code !== "ENOENT") return false;
+      }
+    }
+    return false;
+  }
+
+  async sourceSyncFallback() {
+    const enabled = this.settings.sourceSyncEnabled;
+    const minutes = this.settings.sourceSyncIntervalMinutes;
+    if (await this.subscriptionConfiguredForCore()) {
+      try {
+        const file = path.join(this.vaultRoot(), ".paperflow", "state", "subscription-schedule.json");
+        const saved = JSON.parse(await fs.promises.readFile(file, "utf8"));
+        const interval = saved.interval_minutes;
+        return {
+          enabled: typeof saved.enabled === "boolean" ? saved.enabled : enabled,
+          minutes: Number.isInteger(interval) && interval >= 1 && interval <= 1440 ? interval : minutes
+        };
+      } catch {
+        // A Vault without a Core override keeps its Obsidian fallback settings.
+      }
+    }
+    return { enabled, minutes };
+  }
+
+  async coreSubscriptionRequest(endpoint, data) {
+    const workspace = path.join(this.vaultRoot(), ".paperflow");
+    const session = JSON.parse(await fs.promises.readFile(path.join(workspace, "state", "zotero-core-session.json"), "utf8"));
+    const address = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/?$/.exec(session.base_url);
+    const port = Number(address?.[1]);
+    if (!port || port > 65535) throw new Error("Invalid PaperFlow Core loopback address");
+
+    const token = (await fs.promises.readFile(path.join(workspace, "runtime", "zotero-core-session.token"), "utf8")).trim();
+    if (!token) throw new Error("Missing PaperFlow Core session token");
+    const body = data === undefined ? null : JSON.stringify(data);
+    const headers = { Authorization: `Bearer ${token}` };
+    if (body !== null) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(body);
+    }
+    return new Promise((resolve, reject) => {
+      const request = http.request({
+        hostname: "127.0.0.1",
+        port,
+        path: endpoint,
+        method: body === null ? "GET" : "POST",
+        headers,
+        agent: false,
+        signal: AbortSignal.timeout(3000)
+      }, (response) => {
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          response.resume();
+          reject(new Error("PaperFlow Core request failed"));
+          return;
+        }
+        let value = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => {
+          value += chunk;
+          if (value.length > 65536) request.destroy(new Error("PaperFlow Core response was too large"));
+        });
+        response.on("error", reject);
+        response.on("end", () => {
+          try {
+            const result = JSON.parse(value);
+            if (!result.ok) throw new Error("PaperFlow Core request failed");
+            resolve(result);
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+      request.on("error", reject);
+      request.end(body);
+    });
+  }
+
   async checkAutomationTracks() {
     const coreOwner = await this.coreOwnsAutomation();
     if (!this.settings.enabled || this.runningJob) return;
     if (!coreOwner && await this.checkDaily()) return;
     const runtime = this.settings.runtime;
-    if (
-      !coreOwner && this.settings.sourceSyncEnabled &&
-      intervalDue(
-        runtime.lastSourceSyncAt,
-        this.settings.sourceSyncIntervalMinutes
-      )
-    ) {
-      await this.runJob("source-sync", "schedule");
-      return;
+    if (!coreOwner) {
+      const source = await this.sourceSyncFallback();
+      if (source.enabled && intervalDue(runtime.lastSourceSyncAt, source.minutes)) {
+        await this.runJob("source-sync", "schedule");
+        return;
+      }
     }
     if (
       this.settings.autoPublishEnabled &&
@@ -1635,7 +1738,10 @@ class PaperFlowAutomationPlugin extends Plugin {
   }
 
   async runJob(kind, trigger) {
-    if (["daily", "inbox", "source-sync"].includes(kind) && trigger !== "manual" && await this.coreOwnsAutomation()) return;
+    if (["daily", "inbox", "source-sync"].includes(kind) && trigger !== "manual") {
+      if (await this.coreOwnsAutomation()) return;
+      if (kind === "source-sync" && !(await this.sourceSyncFallback()).enabled) return;
+    }
     if (!this.settings.enabled) {
       if (trigger === "manual") new Notice(text("PaperFlow 自动化当前已停用。", "PaperFlow automation is disabled."));
       return;
@@ -2174,6 +2280,36 @@ class PaperFlowSetupModal extends Modal {
     this.message = text("资料库已初始化，自动调度暂未启用。", "Vault initialized. Automatic scheduling remains off.");
   }
 
+  async prepareForm() {
+    const result = await this.command("onboard-form");
+    if (result.status === "needs-attention") {
+      this.message = text(`录入表单需要合并，请保留个人修改：${(result.conflicts || []).join("、")}`, `Form needs merge review; keep personal edits: ${(result.conflicts || []).join(", ")}`);
+      return;
+    }
+    if (result.status !== "prepared") {
+      this.message = text("请先在 Obsidian 社区插件中安装并启用 Form Flow（至少 0.0.8），再点击此按钮。", "Install and enable Form Flow (at least 0.0.8), then try again.");
+      return;
+    }
+    if (result.form?.reload_required) {
+      const plugins = this.app.plugins;
+      let reloaded = false;
+      try {
+        if (plugins?.getPlugin?.("form-flow") && typeof plugins.disablePlugin === "function" && typeof plugins.enablePlugin === "function") {
+          await plugins.disablePlugin("form-flow");
+          await plugins.enablePlugin("form-flow");
+          reloaded = Boolean(plugins.getPlugin("form-flow"));
+        }
+      } catch (error) {
+        console.warn("PaperFlow could not reload Form Flow", error);
+      }
+      if (!reloaded) {
+        this.message = text("录入表单已配置。请重载 Form Flow 或重启 Obsidian，再打开添加论文表单。", "Form configured. Reload Form Flow or restart Obsidian before opening the paper import form.");
+        return;
+      }
+    }
+    this.message = text("录入表单已准备，请在 Form Flow 中打开添加论文表单。", "Form ready. Open the paper import form in Form Flow.");
+  }
+
   render() {
     const el = this.contentEl;
     el.empty(); el.addClass("paperflow-setup");
@@ -2220,14 +2356,7 @@ class PaperFlowSetupModal extends Modal {
         this.message = text(`令牌已复制。打开 Zotero 设置 → PaperFlow，连接 ${this.coreUrl}。`, `Token copied. Open Zotero Settings → PaperFlow and connect to ${this.coreUrl}.`);
       });
       el.createEl("p", { text: text("手动录入请安装并启用 Form Flow；PDF++ 可选，用于 Obsidian PDF 选区标注。", "Install and enable Form Flow for manual entry. PDF++ is optional for PDF selection annotations.") });
-      this.button(el, text("准备手动录入表单", "Prepare manual entry form"), async () => {
-        const result = await this.command("onboard-form");
-        this.message = result.status === "needs-attention"
-          ? text(`录入表单需要合并，请保留个人修改：${(result.conflicts || []).join("、")}`, `Form needs merge review; keep personal edits: ${(result.conflicts || []).join(", ")}`)
-          : result.status === "prepared"
-          ? text("录入表单已准备，请在 Form Flow 中打开 Paper Request。", "Form ready. Open Paper Request in Form Flow.")
-          : text("请先在 Obsidian 社区插件中安装并启用 Form Flow（至少 0.0.8），再点击此按钮。", "Install and enable Form Flow (at least 0.0.8), then try again.");
-      });
+      this.button(el, text("准备手动录入表单", "Prepare manual entry form"), () => this.prepareForm());
       this.button(el, text("配置 AI / 导入论文", "Configure AI / import papers"), async () => {
         this.plugin.settings.pythonExecutable = this.python;
         this.plugin.settings.preferVaultPython = false;
@@ -2296,6 +2425,8 @@ class PaperFlowControlCenterView extends ItemView {
 
   async onOpen() {
     this.render();
+    await this.sourceScheduleReady;
+    this.registerInterval(window.setInterval(() => void this.refreshSourceSchedule?.(), 15000));
   }
 
   control() {
@@ -2446,11 +2577,15 @@ class PaperFlowControlCenterView extends ItemView {
     const row = parent.createEl("label", { cls: "paperflow-automation-toggle" });
     const input = row.createEl("input");
     input.type = "checkbox";
-    input.checked = Boolean(this.plugin.settings[key]);
+    input.checked = options.checked ?? Boolean(this.plugin.settings[key]);
     const copy = row.createDiv();
     copy.createEl("strong", { text: title });
     if (description) copy.createEl("small", { text: description });
     input.addEventListener("change", async () => {
+      if (options.onChange) {
+        await options.onChange(input.checked);
+        return;
+      }
       if (input.checked && options.confirmPublish) {
         input.checked = false;
         new PaperFlowConfirmModal(this.app, {
@@ -2475,20 +2610,124 @@ class PaperFlowControlCenterView extends ItemView {
     return input;
   }
 
-  automationNumber(parent, key, title, minimum = 5) {
+  automationNumber(parent, key, title, minimum = 5, options = {}) {
     const label = parent.createEl("label", { cls: "paperflow-automation-number" });
     label.createEl("span", { text: title });
     const input = label.createEl("input");
     input.type = "number";
     input.min = String(minimum);
-    input.value = String(this.plugin.settings[key]);
+    input.value = String(options.value ?? this.plugin.settings[key]);
+    if (options.maximum) input.max = String(options.maximum);
     input.addEventListener("change", async () => {
-      const value = Math.max(minimum, Math.trunc(Number(input.value) || minimum));
+      const value = Math.min(options.maximum ?? Infinity, Math.max(minimum, Math.trunc(Number(input.value) || minimum)));
       input.value = String(value);
+      if (options.onChange) {
+        await options.onChange(value);
+        return;
+      }
       this.plugin.settings[key] = value;
       await this.plugin.saveSettings();
     });
     return input;
+  }
+
+  async renderSubscriptionControls(container) {
+    this.sourceScheduleContainer = container;
+    const coreManaged = async () => await this.plugin.coreOwnsAutomation() || await this.plugin.subscriptionConfiguredForCore();
+    let managedByCore = await coreManaged();
+    if (this.sourceScheduleContainer !== container) return;
+    let update = this.createSubscriptionControls(container, managedByCore);
+    let refreshing = false;
+    const refresh = async () => {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        const nextOwnerIsCore = await coreManaged();
+        if (this.refreshSourceSchedule !== refresh || container.isConnected === false) return;
+        if (nextOwnerIsCore !== managedByCore) {
+          managedByCore = nextOwnerIsCore;
+          container.empty();
+          update = this.createSubscriptionControls(container, managedByCore);
+        }
+        await update();
+      } finally {
+        refreshing = false;
+      }
+    };
+    this.refreshSourceSchedule = refresh;
+    await update();
+  }
+
+  createSubscriptionControls(container, managedByCore) {
+    const scheduleEndpoint = "/subscriptions/schedule";
+    const toggleLabel = text("自动同步已启用订阅", "Automatically sync enabled sources");
+    const intervalLabel = text("间隔（分钟）", "Interval (minutes)");
+    let pending = null;
+    const toggle = this.automationToggle(container, "sourceSyncEnabled", toggleLabel, "", managedByCore ? {
+      checked: false,
+      onChange: (enabled) => update(scheduleEndpoint, { enabled })
+    } : {});
+    const interval = this.automationNumber(container, "sourceSyncIntervalMinutes", intervalLabel, managedByCore ? 1 : 5, managedByCore ? {
+      value: "",
+      maximum: 1440,
+      onChange: (minutes) => update(scheduleEndpoint, { interval_minutes: minutes })
+    } : {});
+    const sync = this.buttonRow(container).createEl("button", { cls: "paperflow-action" });
+    setIcon(sync, "refresh-cw");
+    sync.createSpan({ text: text("立即同步", "Sync now") });
+    const status = container.createEl("small", { cls: "paperflow-track-status" });
+    if (!managedByCore) {
+      sync.addEventListener("click", () => void this.plugin.runJob("source-sync", "manual"));
+      return () => status.setText(`${text("最近", "Last")}: ${this.plugin.settings.runtime.lastSourceSyncAt || "—"}`);
+    }
+
+    const formatTime = (timestamp) => {
+      const value = Date.parse(timestamp);
+      if (!Number.isFinite(value)) return "—";
+      const clock = workspaceClock(new Date(value), DEFAULT_TIME_ZONE);
+      return `${clock.date} ${clock.time}`;
+    };
+    const show = (state) => {
+      toggle.disabled = !state;
+      interval.disabled = !state;
+      sync.disabled = !state || !state.has_sources || state.running;
+      if (!state) {
+        status.setText(text("Core 同步状态不可用", "Core sync status unavailable"));
+        return;
+      }
+      toggle.checked = state.enabled;
+      if (globalThis.document?.activeElement !== interval) interval.value = String(state.interval_minutes);
+      const label = state.error ? text("订阅同步出现错误", "Subscription sync error")
+        : state.running ? text("正在同步", "Syncing")
+        : !state.has_sources ? text("没有启用的订阅源", "No enabled sources")
+        : state.active ? text("自动同步已开启", "Automatic sync on")
+        : state.enabled ? text("自动同步未运行", "Automatic sync inactive")
+        : text("自动同步已暂停", "Automatic sync paused");
+      status.setText(`${label} · ${text("最近", "Last")} ${formatTime(state.last_sync_at)} · ${text("下次", "Next")} ${formatTime(state.next_sync_at)}`);
+    };
+    const update = (endpoint, data) => {
+      if (!endpoint && pending) return pending;
+      const request = Promise.resolve(pending).then(async () => {
+        let state = null;
+        try {
+          if (endpoint) await this.plugin.coreSubscriptionRequest(endpoint, data);
+          state = await this.plugin.coreSubscriptionRequest(scheduleEndpoint);
+        } catch {
+          // Keep controls unavailable until a subsequent successful refresh.
+        }
+        if (pending === request) {
+          pending = null;
+          show(state?.owner === "core" ? state : null);
+        }
+      });
+      pending = request;
+      if (endpoint) toggle.disabled = interval.disabled = sync.disabled = true;
+      return request;
+    };
+
+    toggle.disabled = interval.disabled = sync.disabled = true;
+    sync.addEventListener("click", () => update(`${scheduleEndpoint}/sync`, {}));
+    return update;
   }
 
   renderAutomationOrchestrator(container) {
@@ -2506,25 +2745,8 @@ class PaperFlowControlCenterView extends ItemView {
         "Sync all enabled sources on schedule; enable, disable, and set trust per source in subscription management."
       )
     });
-    this.automationToggle(
-      source,
-      "sourceSyncEnabled",
-      text("自动同步已启用订阅", "Automatically sync enabled sources")
-    );
-    this.automationNumber(
-      source,
-      "sourceSyncIntervalMinutes",
-      text("间隔（分钟）", "Interval (minutes)")
-    );
-    const sourceActions = this.buttonRow(source);
-    const sourceNow = sourceActions.createEl("button", { cls: "paperflow-action" });
-    setIcon(sourceNow, "refresh-cw");
-    sourceNow.createSpan({ text: text("立即同步", "Sync now") });
-    sourceNow.addEventListener("click", () => void this.plugin.runJob("source-sync", "manual"));
-    source.createEl("small", {
-      cls: "paperflow-track-status",
-      text: `${text("最近", "Last")}: ${this.plugin.settings.runtime.lastSourceSyncAt || "—"}`
-    });
+    this.refreshSourceSchedule = null;
+    this.sourceScheduleReady = this.renderSubscriptionControls(source.createDiv());
 
     const publish = grid.createDiv({ cls: "paperflow-automation-track is-publish" });
     publish.createEl("span", { cls: "paperflow-track-index", text: "02 / PUBLISH" });
@@ -2906,8 +3128,8 @@ class PaperFlowControlCenterView extends ItemView {
       text("分析", "ANALYSIS"),
       text("分析已有论文", "Analyze an imported paper"),
       text(
-        "输入 Paper UID；默认使用已保存的完整分析 Agent",
-        "Enter a Paper UID; the saved full-analysis Agent is used by default"
+        "输入 Paper UID，默认使用已保存的完整分析设置。选择 API 会把提取的论文文本发送到配置的 HTTPS 服务。",
+        "Enter a Paper UID to use the saved full-analysis settings. Choosing the API sends extracted paper text to the configured HTTPS service."
       ),
       "paperflow-card-blue"
     );
@@ -2920,13 +3142,10 @@ class PaperFlowControlCenterView extends ItemView {
     this.selectInput(
       body,
       "analyzeProvider",
-      text("执行 Agent", "Execution Agent"),
+      text("分析后端", "Analysis provider"),
       [
         ["configured", text("使用已保存设置", "Use saved settings")],
-        ["codex", "Codex"],
-        ["claude", "Claude Code"],
-        ["chatgpt-web", "ChatGPT Web"],
-        ["mock", text("Mock（测试）", "Mock (test)")]
+        ...aiProviderOptions()
       ]
     );
     const actions = this.buttonRow(body);
@@ -2960,23 +3179,13 @@ class PaperFlowControlCenterView extends ItemView {
       )
     );
     const pair = body.createDiv({ cls: "paperflow-field-pair" });
-    this.selectInput(pair, "aiProfile", "Profile", [
-      ["triage", "Triage"],
-      ["full_analysis", "Full analysis"],
-      ["fallback_analysis", "Fallback"],
-      ["reanalysis", "Reanalysis"]
-    ]);
-    this.selectInput(pair, "aiProvider", "Provider", [
-      ["codex", "Codex"],
-      ["claude", "Claude Code"],
-      ["chatgpt-web", "ChatGPT Web"],
-      ["mock", "Mock"]
-    ]);
+    this.selectInput(pair, "aiProfile", "Profile", AI_PROFILE_OPTIONS);
+    this.selectInput(pair, "aiProvider", "Provider", aiProviderOptions());
     this.textInput(
       body,
       "aiModel",
       text("模型", "Model"),
-      text("留空使用 CLI 默认模型", "Blank uses the CLI default")
+      text("留空使用后端配置的模型", "Blank uses the provider’s configured model")
     );
     this.selectInput(
       body,
@@ -2999,6 +3208,12 @@ class PaperFlowControlCenterView extends ItemView {
       text: text(
         "固定为只读暂存区。Codex 使用 read-only sandbox；Claude 禁用全部工具。Agent 不可写入 Vault，也不会运行论文或仓库中的脚本。",
         "Locked to staged read-only input. Codex uses a read-only sandbox; Claude has all tools disabled. Agents cannot write to the Vault or run paper/repository scripts."
+      )
+    });
+    tools.createEl("p", {
+      text: text(
+        "OpenAI 兼容 API 将提取的论文文本发送到配置的 HTTPS 服务，从进程环境读取凭证。",
+        "The OpenAI-compatible API sends extracted paper text to the configured HTTPS service and reads its key from the process environment."
       )
     });
     const policy = body.createDiv({ cls: "paperflow-field-pair" });

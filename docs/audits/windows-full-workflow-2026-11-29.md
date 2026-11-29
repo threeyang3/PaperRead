@@ -1,0 +1,54 @@
+# Windows 全工作流验收（2026-11-29）
+
+验收以远端 `main` 的 `a7f4a46` 为基线，合并本地 Core、Obsidian 和 Zotero 联动改动。
+真实应用测试使用 Obsidian 1.15.1（安装器 1.14.4）、Zotero 10.0.6、官方 Form Flow 0.0.8、
+独立应用配置和临时 Vault。
+
+## 全新 Vault 首次提交
+
+在另一套无 Form Flow 配置和 Inbox 目录的临时 Vault 启动 Obsidian。向导保留官方
+`form/scripts` 目录，备份 `.obsidian`，注册论文录入表单并重载 Form Flow。实际点击提交后，
+脚本自动建立 Inbox 目录并写入包含备注的待处理请求。原生应用报告零插件错误。
+
+## Zotero 到 Obsidian
+
+- 在隔离 Zotero Profile 中启用本地构建的 XPI，通过临时 Core 配对。从原生菜单提交新建
+  Zotero 条目和 PDF。首次验收定位到 Core 与 Vault 聚合记录命名不一致，修复后使用新论文复验。
+- Core 核对上传 SHA-256，将 PDF 保存为 Workspace `v1.pdf`，完成分析并生成 Paper Hub、
+  个人笔记、AI 记录和 Markdown。重复附加复用同一个 Zotero Markdown 附件，附件字节和 Core 输出一致。
+- Zotero Reader 打开同一 PDF，保存高亮和评论。Zotero Notifier 自动镜像该标注，
+  Obsidian 在同一篇论文打开 PDF、Review、Annotation 和 Community，焦点位于 PDF。
+  标注索引包含 Reader 的原文和评论，映射记录为 `sha256-verified`。
+- 重启 Core 后，Zotero 使用原设备配对自动续期。旧版 Zotero 快照仍可通过其原有记录路径读取。
+
+## Obsidian 到 Zotero
+
+- 通过官方 Form Flow 原生表单提交一篇 URL 论文和私有备注。原生控制中心处理 Inbox，
+  执行 PDF 获取、文本提取、Raw/AI 写入、Paper Hub 和个人笔记生成。
+- Obsidian 原生阅读命令打开四个独立界面。原生标注对话框保存私有页码标注，Review 命令生成独立复盘。
+  重新渲染后，个人笔记和复盘文件的哈希未改变。
+- 在全新的 Zotero Profile 从 Core 导入该 URL 论文，核对条目、PDF、映射和 AI Markdown。
+  再次运行原生命令复用相同对象。另用修复前留下的部分导入条目验证恢复路径，原有 Extra 保留。
+
+## AI 后端
+
+- 已登录的 Codex CLI 使用 `gpt-6-luna` 分析合成 PDF。Core 持久化通过 schema 校验的输出，
+  论文 PDF 哈希保持一致，Obsidian Paper Hub 和 Zotero AI Markdown 均生成。
+- OpenAI 兼容后端在本机 HTTPS 测试服务上复验。模拟 503 后保留已下载 PDF、文本和私有备注，
+  重试产生完整分析；记录的模型与实际请求模型一致。再次分析复用原记录，真实 Core 接受同一
+  Zotero 事件并返回 Markdown。这项验收使用本机测试服务的临时凭据。
+
+## Feed 与订阅
+
+从 Zotero 到 Obsidian 的同一篇制品构建本地 Feed。校验和和隐私扫描通过，
+导出 1 条 Raw 和 1 条 AI，临时私有备注和 PDF 文件均未进入 Feed。Core 使用真实 Git clone
+订阅该 Feed，首次同步创建两条记录，第二次复用两条。Git 传输限制在本机。
+
+## 回归和本机部署
+
+- Windows Python 3.12 锁定依赖环境的完整回归为 440 通过、1 跳过，覆盖率 74.38%，
+  关键模块覆盖率门禁通过。跳过项依赖 Windows 目录符号链接。9 套 JavaScript 集成测试通过。
+- 日常 Vault 在备份后更新了受管理的 Obsidian Automation 和 Form Flow 资源。
+  Core 使用指向当前应用源码的独立 Python 环境。核对了 570 个受保护文件的 SHA-256。
+- 日常 Vault 补建了 5 份已验证 PDF 的索引，PDF 哈希、现有笔记链接和 Bases 检查均通过。
+  这 5 篇属于历史分析失败的检查点，仍缺少相应 Paper Hub，失败状态保留以便重试。

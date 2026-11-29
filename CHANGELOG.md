@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Link new Zotero imports to Vault-backed analyses and versioned PDFs. Preserve
+  URL-based PaperFlow identities when importing back into Zotero so repeat
+  imports reuse the same item, PDF and AI Markdown.
+- Keep the requested AI profile and actual model in Core analysis and provenance.
+  Expose the opt-in OpenAI-compatible backend in the Obsidian Control Center.
+- Prepare the official Form Flow integration using its configured script folder
+  and create the request folder during first use.
+
+- Add Windows tray controls and `paperflow source schedule` for Core-owned
+  subscriptions. The Obsidian Control Center shares the settings, and the saved
+  pause state and interval survive Core restarts.
+- Stop Core safely from the Windows tray and keep Feed Git subprocesses hidden
+  when Core runs without a console.
+
 - Resolve the Windows-only exclusive socket option inside its platform branch
   so Linux type checking passes while missing Windows support fails closed.
 

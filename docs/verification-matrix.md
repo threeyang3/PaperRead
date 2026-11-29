@@ -1,5 +1,21 @@
 # PaperFlow verification matrix
 
+## 2026-11-29 native full workflow
+
+- The latest remote main revision was merged and the same paper was verified
+  across native Zotero, Core, Obsidian and a local Git Feed. Native Form Flow and
+  the reverse Obsidian to Zotero import were exercised with a separate paper.
+- [Windows end-to-end acceptance](audits/windows-full-workflow-2026-11-29.md)
+
+## 2026-11-29 Windows subscription controls
+
+- Windows Explorer registered and removed the tray icon. The native popup
+  dispatched pause, manual sync, interval and exit actions in an isolated test.
+- A separate live Core test verified CLI changes through restarts and synced a
+  local Git Feed while automatic runs were paused. Obsidian integration tests
+  verified ownership changes and operations submitted while polling.
+- [Windows subscription acceptance evidence](audits/windows-subscription-controls-2026-11-29.md)
+
 ## 2026-10-13 submission review
 
 - Follow-up regression: **411 passed, 1 skipped**; all nine Node integration

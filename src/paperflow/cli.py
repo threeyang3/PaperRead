@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import signal
@@ -411,11 +412,36 @@ def zotero_service_serve(
         port = settings.zotero.environment.core_service_port
     port = port or 23140
     service = PaperFlowCoreService(root, port=port)
+    if os.name == "nt":
+        _serve_windows_core(service)
+        return
     service.start(background=False)
     try:
         service.serve_forever()
     except KeyboardInterrupt:
         service.stop()
+
+
+def _serve_windows_core(service: PaperFlowCoreService) -> None:
+    from paperflow.scheduler.tray import start_tray
+
+    exit_requested = threading.Event()
+    service.start()
+    server_thread = service.thread
+    tray = None
+    try:
+        tray = start_tray(service, request_exit=exit_requested.set)
+        while not exit_requested.wait(0.5):
+            if server_thread is None or not server_thread.is_alive():
+                raise RuntimeError("PaperFlow Core HTTP server stopped unexpectedly")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            service.stop(timeout_seconds=None)
+        finally:
+            if tray is not None:
+                tray.stop()
 
 
 @zotero_service_app.command("start")
@@ -2059,6 +2085,33 @@ def source_inspect(
             default=str,
         )
     )
+
+
+@source_app.command("schedule")
+def source_schedule(
+    vault: Path | None = typer.Option(None, "--vault"),
+    core_root: Path | None = typer.Option(None, "--data-root"),
+    enabled: bool | None = typer.Option(None, "--enable/--pause", help="启用或暂停 Core 自动订阅同步。"),
+    interval: int | None = typer.Option(None, "--interval", min=1, max=1440, help="自动同步间隔（分钟）。"),
+    sync_now: bool = typer.Option(False, "--sync-now", help="立即请求一次同步。"),
+):
+    """查看或调整正在运行的 PaperFlow Core 订阅调度。"""
+    from paperflow.zotero.local_client import subscription_schedule_request
+
+    if sync_now and (enabled is not None or interval is not None):
+        raise typer.BadParameter("--sync-now 请与调度设置分开执行")
+    changes = {}
+    if enabled is not None:
+        changes["enabled"] = enabled
+    if interval is not None:
+        changes["interval_minutes"] = interval
+    try:
+        result = subscription_schedule_request(
+            _service_root(vault, core_root), changes=changes or None, sync_now=sync_now,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    _echo_json(result)
 
 
 @source_app.command("sync")

@@ -9,6 +9,13 @@ changed a managed form or template, PaperFlow keeps it and writes the new
 bundle as `.new` for merge review. Known managed files are backed up before
 safe replacement.
 
+Preparation registers the paper import form and installs the request script in
+Form Flow's configured script folder. It preserves existing folders and form
+shortcuts, and backs up Obsidian settings before changing them. The first-run
+wizard reloads the active Form Flow plugin when needed. If you prepare the
+integration from the command line while Obsidian is open, reload Form Flow
+when the result reports `reload_required`.
+
 Bases are generated from configured Base, paper-note, and Inbox roots.
 Generated paper notes record `system_template_version: 6`. Re-rendering first
 merges the User sidecar and existing `user_*` properties and preserves all text

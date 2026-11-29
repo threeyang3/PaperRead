@@ -16,6 +16,7 @@ from paperflow.database import Database
 from paperflow.locking import FileLock
 from paperflow.obsidian.artifacts import artifact_path
 from paperflow.obsidian.frontmatter import read_note, write_note
+from paperflow.paths.service import vault_paper_record_path
 from paperflow.pipeline.analyze import analyze_uid
 from paperflow.pipeline.import_paper import ImportUserIntent, import_paper
 from paperflow.pipeline.render import render_uid
@@ -102,7 +103,7 @@ class PaperApplicationService:
         ensure_layout(self.config)
 
     def _record_path(self, paper_uid: str) -> Path:
-        return self.config.root / ".paperflow/data/papers" / f"{safe_slug(paper_uid)}.json"
+        return vault_paper_record_path(self.config.root, paper_uid)
 
     def _operation_result(self, payload: dict[str, Any]) -> OperationResult:
         paper_uid = str(payload.get("paper_uid") or "")

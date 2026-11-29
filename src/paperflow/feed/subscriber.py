@@ -64,6 +64,7 @@ def _acquire(url: str, branch: str, destination: Path) -> Path:
         encoding="utf-8",
         errors="replace",
         timeout=300,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode != 0:
         raise RuntimeError(f"Feed clone failed: {result.stderr[-500:]}")

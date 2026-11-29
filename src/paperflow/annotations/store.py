@@ -8,7 +8,7 @@ from paperflow.annotations.markdown_parser import parse_annotation
 from paperflow.annotations.markdown_renderer import render_annotation
 from paperflow.annotations.models import Annotation
 from paperflow.obsidian.frontmatter import dump_frontmatter, read_note
-from paperflow.utils import atomic_json, atomic_write
+from paperflow.utils import atomic_json, atomic_write, safe_slug
 from paperflow.paths.templates import safe_component
 
 
@@ -42,7 +42,7 @@ class AnnotationStore:
 
     @staticmethod
     def paper_id(paper_uid: str) -> str:
-        value = paper_uid.replace(":", "_")
+        value = safe_slug(paper_uid) if paper_uid.startswith("doi:") else paper_uid.replace(":", "_")
         if not re.fullmatch(r"[A-Za-z0-9._-]+", value):
             raise ValueError("unsafe paper_uid")
         return value

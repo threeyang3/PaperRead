@@ -5,11 +5,28 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 import paperflow.cli as cli
+
+
+def test_windows_core_reports_unexpected_http_exit(monkeypatch) -> None:
+    events = []
+    service = SimpleNamespace(
+        start=lambda: events.append("core-start"),
+        thread=SimpleNamespace(is_alive=lambda: False),
+        stop=lambda **_: events.append("core-stop"),
+    )
+    tray = SimpleNamespace(stop=lambda: events.append("tray-stop"))
+    monkeypatch.setattr("paperflow.scheduler.tray.start_tray", lambda *_, **__: tray)
+
+    with pytest.raises(RuntimeError, match="HTTP server stopped unexpectedly"):
+        cli._serve_windows_core(service)
+
+    assert events == ["core-start", "core-stop", "tray-stop"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows console process flags")

@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { createHash, webcrypto } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -16,7 +17,7 @@ const source = fs.readFileSync(
 );
 const sandbox = {
   console,
-  crypto: require("node:crypto").webcrypto,
+  crypto: webcrypto,
   IOUtils: { write: async () => {} },
   TextEncoder,
 };
@@ -142,6 +143,7 @@ async function main() {
   });
   assert.deepEqual(selectedApi.selectedAnnotations(), [selectedAnnotation]);
   const createdCalls = [];
+  const libraryItems = [];
   const imported = [];
   const createApi = new Api({
     Libraries: { userLibraryID: 1 },
@@ -151,7 +153,7 @@ async function main() {
         await callback();
       },
     },
-    Items: { getAll: async () => [] },
+    Items: { getAll: async () => libraryItems },
     Attachments: {
       importFromFile: async (file, options) => { imported.push({ file, options }); return { id: 88, key: "MD000001", setField: () => {}, saveTx: async () => {} }; },
     },
@@ -171,10 +173,17 @@ async function main() {
       this.fields = {};
       this.setField = (field, value) => { this.fields[field] = value; };
       this.setCreators = (value) => { this.creators = value; };
-      this.saveTx = async () => { this.key = "NEWITEM1"; this.id = 77; createdCalls.push("item-save"); };
+      this.saveTx = async () => {
+        if (!this.key) {
+          this.id = 77 + libraryItems.length;
+          this.key = `ITEM${this.id}`;
+          libraryItems.push(this);
+        }
+        createdCalls.push("item-save");
+      };
       this.getCollections = () => ["PFCOLL02"];
       this.getAttachments = () => [];
-      this.getField = (field) => field === "url" ? this.fields.url : field === "extra" ? this.fields.extra : field === "title" ? this.fields.title : "";
+      this.getField = (field) => this.fields[field] || "";
     },
   });
   const createdItem = await createApi.createBibliographicItem({
@@ -190,6 +199,54 @@ async function main() {
   assert.ok(createdCalls.includes("item-save"));
   assert.ok(createdCalls.includes("transaction"));
   assert.ok(createdCalls.some((value) => value.startsWith("collection-add:")));
+
+  function urlPaper(url) {
+    const digest = createHash("sha256").update(url).digest("hex").slice(0, 16);
+    return { paper_uid: `url:${digest}`, paper_title: "A direct PDF", paper_abs_url: url };
+  }
+
+  const urlFixture = urlPaper("https://fixture.invalid/paper.pdf");
+  const urlItem = await createApi.createBibliographicItem(urlFixture);
+  assert.equal(urlItem.status, "created");
+  assert.equal(urlItem.item.getField("extra"), `PaperFlow UID: ${urlFixture.paper_uid}`);
+  assert.equal(createApi.paperUid(urlItem.item), urlFixture.paper_uid);
+  assert.equal(createApi.paperSnapshot(urlItem.item).paper_source, "url");
+  assert.equal((await createApi.migrationSnapshot([urlItem.item])).items[0].paper_uid, urlFixture.paper_uid);
+  const repeatedUrl = await createApi.createBibliographicItem(urlFixture);
+  assert.equal(repeatedUrl.status, "reused");
+  assert.equal(repeatedUrl.item, urlItem.item);
+  assert.equal(libraryItems.length, 2);
+
+  // A partial import from an older plugin already has the exact source URL.
+  // Reuse it and retain the reader's existing notes in Extra.
+  const legacyFixture = urlPaper("https://fixture.invalid/legacy.pdf");
+  const extraText = "Reader note\nKeep this reference";
+  const legacyItem = {
+    id: 99,
+    key: "LEGACY01",
+    fields: { url: legacyFixture.paper_abs_url, extra: extraText },
+    getField(field) { return this.fields[field] || ""; },
+    setField(field, value) { this.fields[field] = value; },
+    saveTx: async () => {},
+  };
+  libraryItems.push(legacyItem);
+  assert.equal(createApi.paperUid(legacyItem), "");
+  assert.equal((await createApi.createBibliographicItem(legacyFixture)).item, legacyItem);
+  assert.equal(legacyItem.fields.extra, `${extraText}\nPaperFlow UID: ${legacyFixture.paper_uid}`);
+  assert.equal(createApi.paperUid(legacyItem), legacyFixture.paper_uid);
+  legacyItem.fields.DOI = "10.1000/Preferred";
+  assert.equal(createApi.paperUid(legacyItem), "doi:10.1000/preferred");
+  legacyItem.fields.url = "https://arxiv.org/abs/2504.16054v2";
+  assert.equal(createApi.paperUid(legacyItem), "arxiv:2504.16054");
+  await assert.rejects(createApi.createBibliographicItem({ ...urlFixture, paper_abs_url: legacyFixture.paper_abs_url }), /URL does not match its identity/);
+  const ambiguousFixture = urlPaper("https://fixture.invalid/ambiguous.pdf");
+  libraryItems.push(
+    { ...legacyItem, fields: { url: ambiguousFixture.paper_abs_url, extra: "reader A" } },
+    { ...legacyItem, fields: { url: ambiguousFixture.paper_abs_url, extra: "reader B" } },
+  );
+  await assert.rejects(createApi.createBibliographicItem(ambiguousFixture), /Multiple Zotero items/);
+  assert.equal(libraryItems.length, 5);
+
   const markdownApi = new Api({
     Libraries: { userLibraryID: 1 },
     Items: { getAsync: async () => null },

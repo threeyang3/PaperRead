@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from paperflow.obsidian.frontmatter import dump_frontmatter
-from paperflow.utils import atomic_json, atomic_write, iso_beijing
-from paperflow.zotero.store import data_root, standalone
+from paperflow.utils import atomic_json, atomic_write, iso_beijing, safe_slug
+from paperflow.zotero.store import data_root, paper_record_path, standalone
 from paperflow.security.artifacts import PermissionGuard
 
 
@@ -51,37 +51,34 @@ def _list(record: dict[str, Any], *keys: str) -> list[str]:
 
 
 def _paper_record(root: Path, paper_uid: str) -> dict[str, Any]:
-    safe = paper_uid.replace(":", "_")
-    candidates = [root / ".paperflow/data/papers" / f"{safe}.json", data_root(root) / "papers" / f"{safe}.json"]
-    for path in candidates:
-        if path.is_file():
-            value = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(value, dict):
-                # A standalone Core keeps the bibliographic paper record and
-                # append-only AI Raw separate.  Merge only the selected AI
-                # payload into this read model; never rewrite the source file.
-                if (root / "data").is_dir() and not (root / ".paperflow").exists():
-                    from paperflow.zotero.standalone_ai import load_current_analysis
+    path = paper_record_path(root, paper_uid)
+    if not path.is_file():
+        raise FileNotFoundError(f"paper record not found: {paper_uid}")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"paper record is invalid: {paper_uid}")
+    if standalone(root):
+        from paperflow.zotero.standalone_ai import load_current_analysis
 
-                    selected = load_current_analysis(root, paper_uid)
-                    if isinstance(selected, dict) and isinstance(selected.get("analysis"), dict):
-                        value = {
-                            **value,
-                            **selected["analysis"],
-                            "ai_analysis_provider": (selected.get("identity") or {}).get("provider", ""),
-                            "ai_analysis_model": (selected.get("identity") or {}).get("model", ""),
-                            "ai_analysis_profile": (selected.get("identity") or {}).get("profile", ""),
-                            "ai_analyzed_at": selected.get("analyzed_at", ""),
-                        }
-                else:
-                    from paperflow.data.compose import compose_record
-                    value = compose_record(root, {"paper_uid": paper_uid, "metadata": value}, overlay=value)
-                return value
-    raise FileNotFoundError(f"paper record not found: {paper_uid}")
+        selected = load_current_analysis(root, paper_uid)
+        if isinstance(selected, dict) and isinstance(selected.get("analysis"), dict):
+            identity = selected.get("identity") or {}
+            value = {
+                **value,
+                **selected["analysis"],
+                "ai_analysis_provider": identity.get("provider", ""),
+                "ai_analysis_model": identity.get("model", ""),
+                "ai_analysis_profile": identity.get("profile", ""),
+                "ai_analyzed_at": selected.get("analyzed_at", ""),
+            }
+        return value
+    from paperflow.data.compose import compose_record
+
+    return compose_record(root, {"paper_uid": paper_uid, "metadata": value}, overlay=value)
 
 
 def _projection_path(root: Path, paper_uid: str, target: str = "zotero") -> Path:
-    safe = paper_uid.replace(":", "_")
+    safe = safe_slug(paper_uid)
     if target == "obsidian":
         return root / "20 AI Analyses" / f"{safe}.analysis.md"
     if standalone(root):
@@ -90,7 +87,7 @@ def _projection_path(root: Path, paper_uid: str, target: str = "zotero") -> Path
 
 
 def _render_state_path(root: Path, paper_uid: str) -> Path:
-    return data_root(root) / "derived/ai-render-state" / f"{paper_uid.replace(':', '_')}.json"
+    return data_root(root) / "derived/ai-render-state" / f"{safe_slug(paper_uid)}.json"
 
 
 def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> str:

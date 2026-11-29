@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from paperflow.pdf_resolver import pdf_index_path
 from paperflow.utils import atomic_json, iso_beijing, sha256_file
 
 
@@ -22,7 +23,7 @@ def build_pdf_index(vault: Path, paper_uid: str, versions: list[dict[str, Any]],
         })
     if current_version not in {item["version"] for item in normalized}:
         raise ValueError("current PDF version is absent from the index")
-    target = vault / ".paperflow/data/derived/pdf-index" / f"{paper_uid.replace(':', '_')}.json"
+    target = pdf_index_path(vault, paper_uid)
     atomic_json(target, {
         "type": "paperflow-pdf-index", "schema_version": 1,
         "paper_uid": paper_uid, "current_version": current_version,

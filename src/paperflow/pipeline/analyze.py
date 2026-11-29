@@ -3,6 +3,7 @@ import json
 from typing import Any
 from paperflow.config import Config
 from paperflow.models import PaperMetadata
+from paperflow.paths.service import vault_paper_record_path
 from .import_paper import import_paper
 
 
@@ -11,10 +12,13 @@ def analyze_uid(
     uid: str,
     provider: str | None = None,
     cancellation_token: Any | None = None,
+    *,
+    analysis_profile: str | None = None,
+    analysis_model: str | None = None,
 ):
     if cancellation_token is not None:
         cancellation_token.raise_if_cancelled()
-    path = cfg.root / ".paperflow/data/papers" / f"{uid.replace(':', '_')}.json"
+    path = vault_paper_record_path(cfg.root, uid)
     record = json.loads(path.read_text(encoding="utf-8"))
     retry_context = record.get("system_retry_context") or {}
     metadata = PaperMetadata.model_validate(
@@ -33,6 +37,8 @@ def analyze_uid(
         force=True,
         run_ai=True,
         provider=provider,
+        analysis_profile=analysis_profile,
+        analysis_model=analysis_model,
         metadata_override=metadata,
         reuse_local_assets=True,
         topic=str(retry_context.get("topic_hint") or ""),

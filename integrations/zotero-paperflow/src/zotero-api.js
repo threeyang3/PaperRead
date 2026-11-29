@@ -2,6 +2,9 @@
 
 "use strict";
 
+const PAPERFLOW_URL_UID = /^url:[0-9a-f]{16}$/;
+const PAPERFLOW_URL_UID_FIELD = /^PaperFlow UID:[ \t]*(url:[0-9a-f]{16})[ \t]*$/m;
+
 class PaperFlowZoteroApi {
   constructor(zotero) {
     if (!zotero) throw new Error("Zotero runtime is required");
@@ -97,7 +100,7 @@ class PaperFlowZoteroApi {
     }
     const doi = this._field(item, "DOI") || this._field(item, "doi");
     if (doi) return `doi:${doi.toLowerCase()}`;
-    return "";
+    return this._field(item, "extra").match(PAPERFLOW_URL_UID_FIELD)?.[1] || "";
   }
 
   _attachmentKeys(item) {
@@ -147,7 +150,7 @@ class PaperFlowZoteroApi {
     const paper = item && typeof item === "object" ? item : null;
     if (!paper) throw new Error("Zotero paper item is required");
     const paperUid = this.paperUid(paper);
-    if (!paperUid) throw new Error("Zotero item has no verifiable arXiv/DOI identity");
+    if (!paperUid) throw new Error("Zotero item has no verifiable paper identity");
     const arxivMatch = paperUid.match(/^arxiv:(.+)$/i);
     const title = this._field(paper, "title");
     if (!title) throw new Error("Zotero item has no title");
@@ -159,7 +162,7 @@ class PaperFlowZoteroApi {
     const abstract = this._field(paper, "abstractNote");
     return {
       paper_uid: paperUid,
-      paper_source: arxivMatch ? "arxiv" : "doi",
+      paper_source: paperUid.split(":", 1)[0],
       paper_arxiv_id: arxivMatch ? arxivMatch[1].replace(/v\d+$/i, "") : "",
       paper_arxiv_version: 1,
       paper_doi: doi,
@@ -197,12 +200,16 @@ class PaperFlowZoteroApi {
       if (bytes[0] !== 0x25 || bytes[1] !== 0x50 || bytes[2] !== 0x44 || bytes[3] !== 0x46 || bytes[4] !== 0x2d) {
         throw new Error("Zotero attachment is not a PDF");
       }
-      if (typeof crypto === "undefined" || !crypto.subtle) throw new Error("WebCrypto is required for PDF checksum verification");
-      const digest = await crypto.subtle.digest("SHA-256", bytes);
-      const sha256 = [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
+      const sha256 = await this._sha256(bytes);
       return { key: String(attachment.key || rawKey), filename, bytes, sha256 };
     }
     return null;
+  }
+
+  async _sha256(bytes) {
+    if (typeof crypto === "undefined" || !crypto.subtle) throw new Error("WebCrypto is required for checksum verification");
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
   }
 
   async _sha256File(path) {
@@ -210,11 +217,8 @@ class PaperFlowZoteroApi {
     // build does not expose them, return an empty digest and let Core mark the
     // attachment as pending verification instead of guessing.
     try {
-      if (!path || typeof IOUtils === "undefined" || typeof IOUtils.read !== "function" ||
-          typeof crypto === "undefined" || !crypto.subtle) return "";
-      const bytes = await IOUtils.read(path);
-      const digest = await crypto.subtle.digest("SHA-256", bytes);
-      return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
+      if (!path || typeof IOUtils === "undefined" || typeof IOUtils.read !== "function") return "";
+      return await this._sha256(await IOUtils.read(path));
     } catch (_error) { return ""; }
   }
 
@@ -320,16 +324,7 @@ class PaperFlowZoteroApi {
         value[3] !== 0x46 || value[4] !== 0x2d) {
       throw new Error("PaperFlow PDF is invalid or exceeds 100 MB");
     }
-    if (typeof crypto === "undefined" || !crypto.subtle) {
-      throw new Error("WebCrypto is required for PDF checksum verification");
-    }
-    const digest = await crypto.subtle.digest(
-      "SHA-256",
-      value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
-    );
-    const actual = [...new Uint8Array(digest)]
-      .map((part) => part.toString(16).padStart(2, "0"))
-      .join("");
+    const actual = await this._sha256(value);
     const expected = String(sha256 || "").trim().toLowerCase();
     if (expected && actual !== expected) throw new Error("PaperFlow PDF SHA-256 mismatch");
     const existing = await this.attachmentSnapshot(parent);
@@ -604,7 +599,7 @@ class PaperFlowZoteroApi {
     return results;
   }
 
-  async findItemByPaperUid(paperUid) {
+  async findItemByPaperUid(paperUid, { legacyUrl = "" } = {}) {
     const libraryID = this._libraryID();
     if (typeof this.Zotero.Items?.getAll !== "function") {
       throw new Error("Zotero item enumeration API is unavailable; refusing to risk a duplicate item");
@@ -623,11 +618,15 @@ class PaperFlowZoteroApi {
     } catch (error) {
       throw new Error(`Zotero item enumeration failed: ${error.message || error}`);
     }
+    const legacy = [];
     for (const item of items) {
       if (!item || item.isAttachment?.() || item.isNote?.()) continue;
-      if (this.paperUid(item) === String(paperUid || "")) return item;
+      const currentUid = this.paperUid(item);
+      if (currentUid === String(paperUid || "")) return item;
+      if (legacyUrl && !currentUid && this._field(item, "url") === legacyUrl) legacy.push(item);
     }
-    return null;
+    if (legacy.length > 1) throw new Error("Multiple Zotero items share this paper URL; resolve the duplicates before importing");
+    return legacy[0] || null;
   }
 
   _creatorForZotero(value) {
@@ -647,9 +646,25 @@ class PaperFlowZoteroApi {
     const paperUid = String(paper.paper_uid || "").trim();
     const title = String(paper.paper_title || paper.title || "").trim();
     if (!paperUid || !title) throw new Error("PaperFlow paper identity and title are required");
-    const existing = await this.findItemByPaperUid(paperUid);
+    const isUrlPaper = PAPERFLOW_URL_UID.test(paperUid);
+    const url = String(paper.paper_abs_url || paper.url || "");
+    const uidField = isUrlPaper ? `PaperFlow UID: ${paperUid}` : "";
+    if (isUrlPaper) {
+      const digest = await this._sha256(new TextEncoder().encode(url));
+      if (!url || paperUid !== `url:${digest.slice(0, 16)}`) {
+        throw new Error("PaperFlow paper URL does not match its identity");
+      }
+    }
+    const existing = await this.findItemByPaperUid(paperUid, { legacyUrl: isUrlPaper ? url : "" });
     const ensured = await this.ensureCollection(collectionName);
     if (existing) {
+      if (isUrlPaper && this.paperUid(existing) !== paperUid) {
+        // Recover older partial imports using the verified, exact URL.
+        const extra = String(existing.getField("extra") || "");
+        const separator = extra && !extra.endsWith("\n") ? "\n" : "";
+        existing.setField("extra", `${extra}${separator}${uidField}`);
+        await existing.saveTx();
+      }
       const membership = await this.addItemToCollection(ensured.collection, existing);
       return { status: "reused", item: existing, collection: ensured, membership };
     }
@@ -659,12 +674,12 @@ class PaperFlowZoteroApi {
     const fields = {
       title,
       abstractNote: String(paper.paper_abstract || paper.abstract || ""),
-      url: String(paper.paper_abs_url || paper.url || ""),
+      url,
       date: String(paper.paper_submitted_date || paper.published_at || ""),
       DOI: String(paper.paper_doi || paper.doi || ""),
       archive: paper.paper_source === "arxiv" ? "arXiv" : "",
       archiveLocation: String(paper.paper_arxiv_id || ""),
-      extra: paper.paper_arxiv_id ? `arXiv:${paper.paper_arxiv_id}` : "",
+      extra: paper.paper_arxiv_id ? `arXiv:${paper.paper_arxiv_id}` : uidField,
     };
     for (const [field, value] of Object.entries(fields)) {
       if (!value || typeof item.setField !== "function") continue;

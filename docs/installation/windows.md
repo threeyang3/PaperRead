@@ -23,6 +23,8 @@ Portable 程序。安装前需要 Python 3.11+，并建议使用 `pipx` 或 `uv`
 3. 启动或检查 Core，复制令牌，在 Zotero 设置 → PaperFlow 中配对。
 4. 安装并启用 Form Flow 后，点击“准备手动录入表单”；随后打开控制中心配置 AI，
    手动导入第一篇论文。新资料库暂不启用自动调度，也不调用 AI 或发布远端内容。
+   向导会把录入脚本安装到 Form Flow 已配置的脚本目录，并按需重载 Form Flow。
+   准备完成后，可从 Form Flow 打开“添加论文”表单。
 
 两个插件不包含 Python/Core/AI 运行环境；缺少 Core 时向导提供安装指引。
 旧版 Core 即使版本号相同，也可能缺少 `workspace onboard`，需要使用支持该功能的新版构建。
@@ -111,6 +113,27 @@ paperflow doctor --vault "E:\My PaperFlow Vault"
 停止已有 Core；需要重启 Core 以加载新代码，或在下一次登录生效。
 移机、移动 Vault 或更换虚拟环境后重新注册；旧路径的任务应先 `--remove`。
 正式升级仍需先备份、校验发布物校验和，再升级应用和 Workspace。
+
+### 管理订阅同步
+
+Core 启动后，在 Windows 任务栏右下角点击 **PaperFlow** 托盘图标。
+如果系统收起了图标，可以先打开任务栏的 **显示隐藏的图标** 菜单。
+菜单显示同步状态和最近、下次同步时间，可暂停或恢复自动同步、调整间隔，
+也可立即同步已启用的订阅。暂停从下一次自动调度起生效，正在进行的同步可继续完成。
+重新启动 Core 后会保留调整。同步期间无须打开终端窗口。
+右键菜单底部的 **退出 PaperFlow** 会停止本次运行的 Core 和后台同步，并移除托盘图标。
+下次登录时，已注册的登录任务会照常启动 Core。
+Obsidian 的 **PaperFlow 控制中心 → 自动化 → 指定订阅同步** 也会显示和修改同一套设置。
+
+也可以在终端中查看状态、设置任意 1–1440 分钟间隔或立即同步：
+
+~~~powershell
+paperflow source schedule --vault "E:\Develop\ArxivLearn"
+paperflow source schedule --pause --vault "E:\Develop\ArxivLearn"
+paperflow source schedule --enable --interval 60 --vault "E:\Develop\ArxivLearn"
+paperflow source schedule --sync-now --vault "E:\Develop\ArxivLearn"
+~~~
+
 
 撤销这一项只需：
 

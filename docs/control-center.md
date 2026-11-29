@@ -55,6 +55,11 @@ publishing, and release discovery/verified staging. Each track shows its
 interval and most recent run. Applying a staged update still requires a
 dedicated confirmation.
 
+When Core owns scheduling, the subscription track shows its status and last and
+next sync times in Beijing time. Use the track to pause, resume, change the
+interval, or request an immediate sync. Changes are shared with
+`paperflow source schedule` and the Windows tray.
+
 ## Available operations
 
 - **Research task shelf:** collect or discover papers, browse the library,
@@ -66,7 +71,7 @@ dedicated confirmation.
   and optional immediate AI analysis.
 - **Analyze a paper:** reanalyze an imported Paper UID using the saved Agent
   configuration or an explicitly selected provider.
-- **Agent settings:** choose the profile, Codex/Claude/ChatGPT Web/Mock provider, model,
+- **Agent settings:** choose the profile, Codex/Claude/ChatGPT Web/OpenAI-compatible API/Mock provider, model,
   Codex reasoning effort, timeout, fallback, Feed-analysis reuse, and
   reanalysis policy. Saving is one atomic backend operation and never reads or
   stores AI credentials.

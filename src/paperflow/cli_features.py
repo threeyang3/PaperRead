@@ -29,12 +29,14 @@ from paperflow.obsidian.pdf_plus import (
     status as pdf_plus_status,
 )
 from paperflow.obsidian.frontmatter import read_note
-from paperflow.utils import atomic_write, iso_beijing
+from paperflow.paths.service import vault_paper_record_path
+from paperflow.utils import atomic_write, iso_beijing, safe_slug
 from paperflow.workspace import load_workspace_settings, resolve_vault_root
 from paperflow.workspace_v3 import (
     apply_workspace_v3,
     plan_workspace_v3,
     plan_workspace_v3_rollback,
+    rebuild_pdf_indexes,
     rollback_workspace_v3,
     verify_workspace_v3,
 )
@@ -190,10 +192,10 @@ def review_create(
 ):
     root, settings = _root(vault)
     year = "Unclassified"
-    record = root / ".paperflow/data/papers" / f"{paper_uid.replace(':', '_')}.json"
+    record = vault_paper_record_path(root, paper_uid)
     if record.exists():
         year = str(json.loads(record.read_text(encoding="utf-8")).get("paper_year") or year)
-    path = root / settings.paths.paper_review.root / year / f"{paper_uid.replace(':', '_')}.review.md"
+    path = root / settings.paths.paper_review.root / year / f"{safe_slug(paper_uid)}.review.md"
 
     candidates = [path]
     review_root = root / settings.paths.paper_review.root
@@ -474,6 +476,17 @@ def attach_feature_apps(
     def verify_v3(vault: Path | None = typer.Option(None, "--vault")):
         root = resolve_vault_root(vault)
         _echo(verify_workspace_v3(root))
+
+    @migrate_app.command("rebuild-pdf-indexes")
+    def rebuild_missing_pdf_indexes(
+        apply_changes: bool = typer.Option(False, "--apply/--dry-run"),
+        vault: Path | None = typer.Option(None, "--vault"),
+    ):
+        """Preview or rebuild missing PDF indexes from existing Workspace files."""
+        result = rebuild_pdf_indexes(resolve_vault_root(vault), apply_changes=apply_changes)
+        _echo(result)
+        if not result["ok"]:
+            raise typer.Exit(1)
 
     @migrate_app.command("rollback-workspace-v3")
     def rollback_v3(

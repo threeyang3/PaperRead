@@ -466,10 +466,10 @@ async function analyzeSelectedItems() {
   }
   let queued = 0;
   let skipped = 0;
+  let pdfConflicts = 0;
   for (const item of selected) {
-    let snapshot;
     try {
-      snapshot = api.paperSnapshot(item);
+      const snapshot = api.paperSnapshot(item);
       const attachment = await api.pdfAttachment(item);
       if (!attachment) {
         skipped += 1;
@@ -478,9 +478,10 @@ async function analyzeSelectedItems() {
       }
       await coreClient.importPaper(snapshot);
       const chunkSize = 768 * 1024;
+      let stagedPdf;
       for (let offset = 0; offset < attachment.bytes.byteLength; offset += chunkSize) {
         const chunk = attachment.bytes.subarray(offset, Math.min(offset + chunkSize, attachment.bytes.byteLength));
-        await coreClient.uploadPdfChunk(snapshot.paper_uid, chunk, {
+        stagedPdf = await coreClient.uploadPdfChunk(snapshot.paper_uid, chunk, {
           offset,
           total: attachment.bytes.byteLength,
           sha256: attachment.sha256,
@@ -488,19 +489,32 @@ async function analyzeSelectedItems() {
           itemKey: String(item.key || ""),
         });
       }
+      if (stagedPdf?.status === "manual-review") {
+        pdfConflicts += 1;
+        Zotero.debug?.(`PaperFlow analysis skipped ${item.key || "?"}: PDF differs from the Core version`);
+        continue;
+      }
+      if (!["stored", "reused"].includes(stagedPdf?.status) || stagedPdf.sha256 !== attachment.sha256) {
+        throw new Error("Core 未确认 PDF 哈希");
+      }
       await coreClient.enqueueAnalysis({
         paper_uid: snapshot.paper_uid,
         zotero_item_key: String(item.key || ""),
         trigger: "zotero-manual",
         analysis_profile: prefGet("extensions.paperflow-zotero.analysisProfile", "full_analysis"),
         target: prefGet("extensions.paperflow-zotero.analysisTarget", "zotero"),
+        source_content_hash: stagedPdf.sha256,
       });
       queued += 1;
     } catch (error) {
+      skipped += 1;
       Zotero.debug?.(`PaperFlow analysis enqueue failed: ${error}`);
     }
   }
-  notify(`PaperFlow 导入并分析：已排队 ${queued} 篇${skipped ? `，跳过 ${skipped} 篇（缺少可验证 PDF 或身份）` : ""}`);
+  const results = [`已排队 ${queued} 篇`];
+  if (pdfConflicts) results.push(`${pdfConflicts} 篇 PDF 与 Core 版本不同，待审核`);
+  if (skipped) results.push(`${skipped} 篇未能验证或排队`);
+  notify(`PaperFlow 导入并分析：${results.join("，")}。`);
 }
 
 async function attachSelectedAiMarkdown() {

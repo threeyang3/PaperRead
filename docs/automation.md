@@ -15,9 +15,18 @@ scheduler. It yields when it verifies that Core owns this Vault's scheduling.
 
 ## Subscription synchronization
 
-The source-sync track runs `paperflow source sync --all` at the configured
-interval. `--all` means every source whose local subscription configuration is
-enabled; disabled sources are never contacted. Per-source trust can be:
+When Core owns scheduling, the Obsidian Control Center's subscription track and
+`paperflow source schedule` manage the same saved setting. On Windows, the
+[PaperFlow tray](installation/windows.md#管理订阅同步) also shows the last and
+next run in Beijing time and offers pause, resume, interval changes, and an
+immediate sync. Pausing affects future automatic runs. A manual sync can still
+run while automatic sync is paused.
+
+If Core is unavailable while configured as the owner, Obsidian's compatibility
+track uses the saved pause and interval settings. Change those settings after
+Core restarts. With Obsidian configured as the owner, the track uses the plugin's
+settings and runs `paperflow source sync --all`. Both schedulers read the enabled
+sources from local subscription configuration. Per-source trust can be:
 
 - `metadata-only`;
 - `metadata-and-ai`;
