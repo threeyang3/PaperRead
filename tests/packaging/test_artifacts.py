@@ -202,7 +202,15 @@ def test_zotero_dev_profile_uses_confined_extension_proxy() -> None:
     assert "extensions\\.lastApp(BuildId|Version)" in script
 
 
-def test_zotero_e2e_profile_confines_data_root_to_var() -> None:
-    script = (ROOT / "scripts/zotero-e2e.ps1").read_text(encoding="utf-8")
-    assert 'Join-Path $profile "zotero-data"' in script
-    assert "extensions.zotero.useDataDir" in script
+def test_zotero_e2e_profile_confines_data_root_to_var(tmp_path: Path) -> None:
+    from scripts.zotero_native_e2e import prepare_profile, prepare_zotero
+
+    with pytest.raises(ValueError, match="below the checkout"):
+        prepare_profile(tmp_path, tmp_path / "profile-elsewhere", reset=False)
+    profile = prepare_profile(tmp_path, None, reset=False)
+    assert profile.is_relative_to(tmp_path.resolve() / "var")
+    data = prepare_zotero(profile)
+    assert data == profile / "zotero-data" and data.is_dir()
+    prefs = (profile / "user.js").read_text(encoding="utf-8")
+    assert f'user_pref("extensions.zotero.dataDir", {json.dumps(str(data))});' in prefs
+    assert 'user_pref("extensions.zotero.useDataDir", true);' in prefs

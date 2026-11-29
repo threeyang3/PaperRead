@@ -42,5 +42,7 @@ def analyze_uid(
         metadata_override=metadata,
         reuse_local_assets=True,
         topic=str(retry_context.get("topic_hint") or ""),
-        import_method=str(retry_context.get("import_method") or "manual"),
+        import_method=str(
+            retry_context.get("import_method") or record.get("system_import_method") or "manual"
+        ),
     )

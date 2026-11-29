@@ -55,3 +55,15 @@
   这 5 篇属于历史分析失败的检查点，仍缺少相应 Paper Hub，失败状态保留以便重试。
 - Zotero 10.0.8 的隔离 Profile 通过无窗口升级验收。测试辅助插件调用 Zotero 的 AddonManager，
   将已启用的旧 XPI 替换为同版本的新构建，并验证新插件已启用。日常实例的插件仍待安装。
+
+## 后台复验与历史重试
+
+- [Zotero 无窗口验收入口](../../scripts/zotero-e2e.ps1)使用原生 AddonManager 安装待测 XPI，
+  核对安装后的 SHA-256，并验证真实 Zotero 和隔离 Core 的配对、导入、Mock 分析、PDF、
+  Markdown 去重、Reader 标注镜像和 URL 反向导入。重启 Core 后使用原设备自动续期。
+  两个全新 Profile 均通过，并正常退出。Workspace 的 PDF 索引和 Obsidian 投影验证通过。
+- 在临时 Vault 以原 PDF 和提取文本重试 5 篇历史失败论文。真实 CLI 完成 5 次 Mock 分析，
+  生成 5 个 Paper Hub 并保留 `daily` 导入来源。Workspace v3 验证通过，20 个日常文件和
+  10 个临时 PDF/文本的 SHA-256 保持一致，测试期间无外部网络请求。
+- 本轮锁定依赖的完整回归为 443 通过、1 跳过，覆盖率 74.38%，关键模块覆盖率门禁通过。
+  9 套 JavaScript 集成测试全部通过。

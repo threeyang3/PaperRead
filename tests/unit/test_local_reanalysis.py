@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from paperflow.ai.mock_adapter import MockAdapter
 from paperflow.config import load_config
 from paperflow.models import PaperMetadata
@@ -12,7 +14,24 @@ from paperflow.pipeline.render import render_uid
 from paperflow.workspace import dump_yaml, init_workspace, install_workspace_resources, load_workspace_settings
 
 
-def test_analyze_uid_uses_local_metadata_and_assets(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("provenance", "expected_origin"),
+    [
+        ({}, "manual"),
+        ({"system_import_method": "daily"}, "daily"),
+        ({"system_import_method": "daily", "system_retry_context": None}, "daily"),
+        (
+            {
+                "system_import_method": "daily",
+                "system_retry_context": {"import_method": "form-flow"},
+            },
+            "form-flow",
+        ),
+    ],
+)
+def test_analyze_uid_uses_local_metadata_and_assets(
+    tmp_path, monkeypatch, provenance, expected_origin,
+) -> None:
     record_dir = tmp_path / ".paperflow/data/papers"
     record_dir.mkdir(parents=True)
     record = {
@@ -26,6 +45,9 @@ def test_analyze_uid_uses_local_metadata_and_assets(tmp_path, monkeypatch) -> No
         "paper_year": 2024,
         "paper_pdf_url": "https://arxiv.org/pdf/2406.09246",
         "paper_abs_url": "https://arxiv.org/abs/2406.09246",
+        "system_status": "failed",
+        "ai_analysis_status": "failed",
+        **provenance,
     }
     (record_dir / "arxiv_2406.09246.json").write_text(
         json.dumps(record), encoding="utf-8"
@@ -46,6 +68,7 @@ def test_analyze_uid_uses_local_metadata_and_assets(tmp_path, monkeypatch) -> No
     assert isinstance(captured["metadata_override"], PaperMetadata)
     assert captured["reuse_local_assets"] is True
     assert captured["force"] is True
+    assert captured["import_method"] == expected_origin
 
 
 def test_doi_reanalysis_uses_requested_profile_model_and_named_fallback(tmp_path, monkeypatch):
