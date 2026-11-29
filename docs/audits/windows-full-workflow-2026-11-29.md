@@ -160,5 +160,18 @@
   不带 `Encrypted` 属性，新日志确认内置市场写入完成，Browser 和 Chrome 配套插件均更新到 `26.1120.50957`。
 - 首次插件同步还记录了一次 Chrome 缓存备份访问错误。此后用官方 Codex CLI 安装当前版本的配套插件成功。
   官方诊断确认 Edge 扩展已启用，且本机通信清单存在并有效。后台浏览器工具成功列出 Edge 标签并打开已登录的 ChatGPT 会话。
-- 在网页上明确选择了 `GPT-6.2`，通过附件控件发起 π0.5 PDF 上传。文件选择接口要求先开启 ChatGPT 扩展的
+- 在网页上尝试选择 `GPT-6.2`，通过附件控件发起 π0.5 PDF 上传。文件选择接口要求先开启 ChatGPT 扩展的
   「允许访问文件 URL」权限，未附加 PDF 或发送分析请求。分析和写回仍待实际完成。
+
+## 2026-11-30 Edge 真实网页验收
+
+- 经用户授权，在 Edge 的官方 ChatGPT 扩展详情中开启「允许访问文件 URL」。关闭临时设置标签并恢复窗口最小化后，
+  其余步骤均通过现有 Edge 登录态在后台执行。
+- 在 ChatGPT 网页上传 `arXiv:2504.16054v1` 的原始 PDF（19 页，16,213,397 字节），附件处理完成后随 `paper-analysis-v3`
+  生产提示词提交。会话返回 `complete` 的结构化分析，网页模型使用记录从零增加到一次，显示 `gpt-6-2-thinking`。
+- 从完成的网页回复提取 JSON。转存前后序列化数据的 SHA-256 均为
+  `413bcea4e12a144c755e5e32e6fda98bf382d2aecdd56bf4bea588414eba8f29`。通过 PaperFlow 的 JSON Schema 与文本质量检查，
+  并用生产应用层写入隔离 Vault。此轮由 Edge 扩展完成浏览器交互，写回测试在浏览器传输边界读入这份真实回复。
+- 复读论文记录、不可变 AI 记录和 Paper Hub，均确认模型为 `gpt-6-2-thinking`，分析状态为 `complete`，
+  提供方为 `chatgpt-web`。Zotero Markdown 投影和 Workspace v3 验证通过。原 PDF 的 SHA-256 保持为
+  `6a1029fd8ab6944b74cf22f5e5d30e60bc15699d964b2900af799b807a34b64c`。所有写回均发生在验收 Vault。
