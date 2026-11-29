@@ -906,13 +906,11 @@ class PaperFlowCoreService:
                 atomic_json(runtime_path, runtime)
             elif kind in {"daily", "inbox"}:
                 from paperflow.config import load_config
-                from paperflow.locking import FileLock
                 from paperflow.pipeline.daily import run_daily
                 from paperflow.pipeline.inbox import process_inbox
                 token.raise_if_cancelled()
-                with FileLock(self.root / ".paperflow/runtime/pipeline.lock"):
-                    config = load_config(self.root)
-                    workflow_result = run_daily(config) if kind == "daily" else process_inbox(config)
+                config = load_config(self.root)
+                workflow_result = run_daily(config) if kind == "daily" else process_inbox(config)
                 result.update(status="completed", result=workflow_result)
                 workflow_stats = workflow_result.get("stats")
                 nested_failures = (

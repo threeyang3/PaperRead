@@ -1,0 +1,15 @@
+profiles:
+  embodied-intelligence:
+    include_categories:
+      - cs.RO
+      - cs.AI
+      - cs.CV
+    strong_keywords:
+      - embodied intelligence
+      - robot learning
+      - vision-language-action
+      - tactile sensing
+    medium_keywords:
+      - manipulation
+      - world model
+    negative_keywords: []

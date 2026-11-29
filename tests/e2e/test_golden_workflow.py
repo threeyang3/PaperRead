@@ -4,10 +4,14 @@ import hashlib
 import importlib
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 
+import httpx
 import pytest
 import pymupdf
+import respx
 from typer.testing import CliRunner
 
 from paperflow.cli import app
@@ -16,6 +20,7 @@ from paperflow.data.user_store import load_user_record, merge_and_save_user_reco
 from paperflow.models import PaperMetadata
 from paperflow.obsidian.frontmatter import read_note, write_note
 from paperflow.pipeline.inbox import process_inbox
+from paperflow.scheduler.core import BEIJING
 from paperflow.workspace import (
     default_workspace_dict,
     dump_yaml,
@@ -100,6 +105,154 @@ def test_zotero_new_doi_reaches_vault_reading_workflow(tmp_path: Path) -> None:
         assert verify_workspace_v3(tmp_path)["ok"]
     finally:
         service.stop()
+
+
+@pytest.mark.parametrize("discovery_enabled", [True, False], ids=["discovery", "inbox-only"])
+def test_core_runs_daily_once_across_same_day_restart(tmp_path, monkeypatch, discovery_enabled):
+    scheduled_at = datetime(2026, 10, 12, 8, 30, tzinfo=BEIJING)
+    day = scheduled_at.date().isoformat()
+    arxiv_id = "2610.00042"
+    inbox_id = "2610.00043"
+    title = "Embodied Robot Learning for Manipulation"
+    titles = {inbox_id: "Manual Request Paper"}
+    if discovery_enabled:
+        titles[arxiv_id] = title
+    extraction_marker = "Offline daily workflow extraction proof."
+    atom_template = """<feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><id>https://arxiv.org/abs/{paper_id}v1</id>
+        <published>2026-10-11T10:00:00Z</published><updated>2026-10-11T10:00:00Z</updated>
+        <title>{title}</title>
+        <summary>Embodied intelligence, robot learning, tactile sensing, manipulation,
+          imitation and a world model for visuomotor control.</summary>
+        <author><name>PaperFlow Test Author</name></author>
+        <category term="cs.RO" />
+        <link href="https://arxiv.org/pdf/{paper_id}v1" type="application/pdf" rel="related" />
+      </entry>
+    </feed>"""
+    pdfs = {}
+    for paper_id, paper_title in titles.items():
+        with pymupdf.open() as document:
+            document.new_page().insert_text((60, 72), f"Abstract\n{extraction_marker}\n{paper_title}")
+            pdfs[paper_id] = document.tobytes()
+
+    init_workspace(tmp_path, overrides={
+        "ai": {"profiles": {
+            "triage": {"provider": "mock", "model": "deterministic-v1"},
+            "full_analysis": {"provider": "mock", "model": "deterministic-v1", "fallback_profile": ""},
+        }},
+        "discovery": {"enabled": discovery_enabled},
+        "downloads": {"max_retries": 1, "request_interval_seconds": 0},
+        "obsidian": {"scheduler_owner": "core", "daily_local_time": "08:00"},
+    })
+    install_workspace_resources(tmp_path, load_workspace_settings(tmp_path)[1])
+    request = _write_form_flow_request(
+        tmp_path, request_id="daily-inbox", source=f"https://arxiv.org/abs/{inbox_id}v1",
+        note=USER_NOTE_TEXT,
+    )
+    monkeypatch.setattr("paperflow.utils.now_utc", lambda: scheduled_at.astimezone(timezone.utc))
+    monkeypatch.setattr(
+        "paperflow.clock.WorkspaceClock.now", lambda clock: scheduled_at.astimezone(clock.timezone),
+    )
+
+    def start_at(service: PaperFlowCoreService, now: datetime) -> None:
+        first_tick = Event()
+        original_tick = service.scheduler.tick
+
+        def tick():
+            state = original_tick(now)
+            first_tick.set()
+            return state
+
+        monkeypatch.setattr(service.scheduler, "tick", tick)
+        assert service.start()["started"]
+        assert first_tick.wait(timeout=5), "Core scheduler did not run its initial tick"
+        assert service.health()["scheduler"]["last_tick_at"] == now.isoformat()
+        assert service.health()["scheduler"]["error"] is None
+
+    calls = []
+
+    def arxiv_query(request):
+        params = request.url.params
+        if "search_query" in params:
+            assert "cat:cs.RO" in params["search_query"]
+            paper_id = arxiv_id
+            calls.append(("discovery", paper_id))
+        else:
+            paper_id = params["id_list"]
+            calls.append(("metadata", paper_id))
+        return httpx.Response(
+            200, text=atom_template.format(paper_id=paper_id, title=titles[paper_id]),
+            headers={"content-type": "application/atom+xml"},
+        )
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=True) as router:
+        router.get("https://export.arxiv.org/api/query").mock(side_effect=arxiv_query)
+        asset_routes = []
+        for paper_id, pdf in pdfs.items():
+            asset_routes.append(router.get(f"https://arxiv.org/pdf/{paper_id}v1").mock(
+                return_value=httpx.Response(200, content=pdf, headers={"content-type": "application/pdf"}),
+            ))
+            asset_routes.append(router.get(f"https://arxiv.org/html/{paper_id}v1").mock(
+                return_value=httpx.Response(404),
+            ))
+        service = PaperFlowCoreService(tmp_path, port=0)
+        finished = Event()
+        run_job = service._run_job
+
+        def observe_job(job):
+            run_job(job)
+            finished.set()
+
+        monkeypatch.setattr(service, "_run_job", observe_job)
+        try:
+            start_at(service, scheduled_at)
+            assert finished.wait(timeout=10), "Core worker did not finish the daily job"
+            [job] = service.list_jobs()["jobs"]
+            assert job["kind"] == "daily"
+            assert job["trigger"] == f"core-scheduler:daily:{day}"
+            assert job["status"] == "completed", job.get("result")
+            assert job["result"]["stats"]["imported"] == int(discovery_enabled)
+            assert job["result"]["stats"]["manual"] == 1
+            assert job["result"]["errors"] == []
+            checked_id = arxiv_id if discovery_enabled else inbox_id
+            record = service.paper(f"arxiv:{checked_id}")["paper"]
+            assert record["system_import_method"] == ("daily" if discovery_enabled else "form-flow")
+            assert record["ai_analysis_provider"] == "mock"
+            assert record["ai_analysis_status"] == "complete"
+            assert record["system_content_hash"] == hashlib.sha256(pdfs[checked_id]).hexdigest()
+            assert record["extraction"]["page_count"] == 1
+            assert extraction_marker in Path(record["extraction"]["text_path"]).read_text(encoding="utf-8")
+            assert all((tmp_path / record["layer_paths"][layer]).is_file() for layer in ("raw", "ai"))
+            assert (tmp_path / record["note_path"]).is_file()
+            assert not request.exists()
+            processed = load_config(tmp_path).path("processed_request_folder") / request.name
+            assert read_note(processed)[0]["result_paper_uid"] == f"arxiv:{inbox_id}"
+            inspected = _json(CliRunner().invoke(app, [
+                "paper", "inspect", f"arxiv:{inbox_id}", "--vault", str(tmp_path),
+            ]))
+            assert USER_NOTE_TEXT in (tmp_path / inspected["user_note"]["path"]).read_text(encoding="utf-8")
+            brief = Path(job["result"]["brief"])
+            assert brief.name == f"{day}.md"
+            brief_text = brief.read_text(encoding="utf-8")
+            assert (title in brief_text) is discovery_enabled
+            runtime = json.loads((tmp_path / ".paperflow/runtime/plugin-state.json").read_text(encoding="utf-8"))
+            assert runtime["lastDailyExitCode"] == 0
+            assert verify_workspace_v3(tmp_path)["ok"]
+        finally:
+            service.stop()
+
+        restarted = PaperFlowCoreService(tmp_path, port=0)
+        try:
+            start_at(restarted, scheduled_at + timedelta(hours=1))
+            assert [entry["job_id"] for entry in restarted.list_jobs()["jobs"]] == [job["job_id"]]
+        finally:
+            restarted.stop()
+        expected_calls = [("metadata", inbox_id)]
+        if discovery_enabled:
+            expected_calls.extend([("discovery", arxiv_id), ("metadata", arxiv_id)])
+        assert calls == expected_calls
+        assert all(route.call_count == 1 for route in asset_routes)
+        assert brief.read_text(encoding="utf-8") == brief_text
 
 
 def _write_form_flow_request(

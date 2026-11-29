@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import logging
 import os
+import random
 import shutil
 import stat
 import subprocess
@@ -196,6 +198,23 @@ def run_zotero(executable: Path, profile: Path, options: dict, timeout: int) -> 
     return result
 
 
+def start_fixture_core(vault: Path) -> PaperFlowCoreService:
+    # Windows can assign a Gecko-restricted port such as 5061 when binding to port 0.
+    for port in random.sample(range(49152, 65536), 10):
+        core = PaperFlowCoreService(vault, port=port)
+        try:
+            core.start()
+        except OSError as exc:
+            if core.httpd is None and (
+                exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) in (10013, 10048)
+            ):
+                continue
+            core.stop()
+            raise
+        return core
+    raise RuntimeError("No private-range loopback port was available for the Zotero test")
+
+
 def run_workflow(executable: Path, xpi: Path, profile: Path, data: Path, timeout: int) -> dict:
     vault = profile / "vault"
     vault.mkdir()
@@ -210,9 +229,8 @@ def run_workflow(executable: Path, xpi: Path, profile: Path, data: Path, timeout
     pdf = profile / "workflow.pdf"
     make_pdf(pdf)
     digest = sha256_file(pdf)
-    core = PaperFlowCoreService(vault, port=0)
+    core = start_fixture_core(vault)
     try:
-        core.start()
         seed_reverse_import(core, pdf)
         options = {
             "xpi": str(xpi),

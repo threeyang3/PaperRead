@@ -68,6 +68,7 @@ def test_archives_have_product_resources_and_no_current_vault_data() -> None:
         wheel_names = set(archive.namelist())
         assert "paperflow/cli.py" in wheel_names
         assert "paperflow/resources/schemas/raw-paper.schema.json" in wheel_names
+        assert "paperflow/resources/taxonomy/arxiv-query-profiles.yaml" in wheel_names
         assert "paperflow/resources/integrations/obsidian-form-flow/integration.json" in wheel_names
         assert (
             "paperflow/resources/integrations/obsidian-paperflow-automation/main.js" in wheel_names
@@ -108,6 +109,7 @@ def test_offline_installer_contains_resources_and_no_user_data() -> None:
     assert any("/schemas/" in name for name in names)
     assert any("/templates/" in name for name in names)
     assert any("/prompts/paper-analysis-v3.md" in name for name in names)
+    assert any("/taxonomy/arxiv-query-profiles.yaml" in name for name in names)
     assert any("/docs/" in name for name in names)
     assert not any(
         fragment in name
@@ -123,6 +125,7 @@ def test_template_vault_is_curated_and_contains_no_papers() -> None:
     assert any(name.endswith("/.paperflow/workspace.yaml") for name in names)
     assert any("/.obsidian/plugins/paperflow-automation/main.js" in name for name in names)
     assert any("/.obsidian/plugins/form-flow/data.json" in name for name in names)
+    assert any("/90 System/Taxonomy/arxiv-query-profiles.yaml" in name for name in names)
     assert not any(
         fragment in name
         for name in names

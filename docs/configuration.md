@@ -28,3 +28,11 @@ Core remembers that setting for the current workspace. The global automation
 switch and each source's enabled setting still apply. Login startup is opt-in
 with `zotero service autostart --apply`; it uses the current Python environment
 and current Windows user, so reapply it after moving the vault or its venv.
+
+`discovery.enabled` controls arXiv discovery in automatic daily jobs and the
+default `paperflow daily` run. The daily workflow still processes queued Inbox
+requests and writes a brief. An explicit `--discover` or `--offline` applies
+to one CLI run. Discovery uses the profiles in
+`90 System/Taxonomy/arxiv-query-profiles.yaml` when present. New workspaces
+receive the bundled `embodied-intelligence` profile, which Core also uses
+when an older workspace lacks that file.

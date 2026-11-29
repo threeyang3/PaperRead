@@ -2626,10 +2626,11 @@ def add_paper(value: str, priority: int = typer.Option(3, min=1, max=5), topic: 
     _echo_json(_paper_add_impl(value, priority, topic, ai, force_refresh, provider, vault))
 
 @app.command()
-def daily(discovery: bool = typer.Option(True, "--discover/--offline", help="使用 --offline 仅处理 Inbox 并生成简报，不访问 arXiv 或 AI。")):
+def daily(
+    discovery: bool | None = typer.Option(None, "--discover/--offline", help="覆盖资料库的自动发现设置。--offline 只处理 Inbox 并生成简报。"),
+):
     """处理 Inbox、发现近期 arXiv 论文、分层筛选、导入并生成每日简报。"""
-    c = cfg()
-    with FileLock(c.root / ".paperflow/runtime/pipeline.lock"): typer.echo(json.dumps(run_daily(c, discovery), ensure_ascii=False, default=str))
+    typer.echo(json.dumps(run_daily(cfg(), discovery), ensure_ascii=False, default=str))
 
 @app.command()
 def discover():
@@ -2842,15 +2843,7 @@ def schedule_install_compatibility():
 @schedule_app.command("run-now", hidden=True, deprecated=True)
 def schedule_run_now_compatibility():
     """兼容旧脚本；直接运行每日流程，不调用 Windows 调度器。"""
-    c = cfg()
-    with FileLock(c.root / ".paperflow/runtime/pipeline.lock"):
-        typer.echo(
-            json.dumps(
-                run_daily(c, True),
-                ensure_ascii=False,
-                default=str,
-            )
-        )
+    typer.echo(json.dumps(run_daily(cfg()), ensure_ascii=False, default=str))
 
 
 @schedule_app.command("uninstall")

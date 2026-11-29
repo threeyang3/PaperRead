@@ -13,7 +13,7 @@ from paperflow.data.user_store import (
     save_user_record,
 )
 from paperflow.database import Database
-from paperflow.locking import FileLock
+from paperflow.locking import FileLock, pipeline_lock
 from paperflow.obsidian.artifacts import artifact_path
 from paperflow.obsidian.frontmatter import read_note, write_note
 from paperflow.paths.service import vault_paper_record_path
@@ -154,9 +154,9 @@ class PaperApplicationService:
             db.close()
         return bool(note_path and note_path.is_file())
 
-    def add(self, request: AddPaperRequest) -> OperationResult:
+    def add(self, request: AddPaperRequest, *, held_lock: FileLock | None = None) -> OperationResult:
         intent = request.import_intent()
-        with FileLock(self.config.root / ".paperflow/runtime/pipeline.lock"):
+        with pipeline_lock(self.config.root, held_lock):
             payload = import_paper(
                 self.config,
                 request.source,

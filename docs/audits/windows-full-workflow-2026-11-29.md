@@ -67,3 +67,19 @@
   10 个临时 PDF/文本的 SHA-256 保持一致，测试期间无外部网络请求。
 - 本轮锁定依赖的完整回归为 443 通过、1 跳过，覆盖率 74.38%，关键模块覆盖率门禁通过。
   9 套 JavaScript 集成测试全部通过。
+
+## 日常 Core 启动和定时流程
+
+- 在独立端口的临时 Workspace 实测 Obsidian 向导使用的 `zotero service start --vault`。
+  `workspace onboard --check-core` 确认认证，重复启动复用同一 PID。停止后进程、监听、
+  会话文件和令牌均已清理。这项检查在后台运行。
+- 新 Workspace 通过真实 Core 定时任务完成 Form Flow 请求处理、PDF 文本提取、Mock 分析、
+  Paper Hub 渲染和每日简报。分别验证了启用 arXiv 发现与关闭发现的运行行为，外部接口均使用测试数据。
+  两次同日重启均保留原作业 ID 和原简报内容，没有再次发起请求。
+- 重建 wheel、离线安装包和模板 Vault，核对默认 arXiv 查询配置已包含在三个制品中。
+  从 wheel 初始化全新 Workspace 后，默认查询配置已复制到 Vault。
+- Zotero 后台复验定位到 Windows 动态分配的 `5061` 被 Zotero 的 Gecko 网络层拒绝。
+  验收脚本改用高位端口范围，保留 Gecko 的端口保护。三个独立测试 Profile 连续通过配对、双向导入、
+  PDF 校验、标注镜像和 Core 重启后的续期检查。
+- 本轮完整回归为 445 通过、1 跳过，总覆盖率 75.36%，关键模块覆盖率门禁通过。
+  9 套 JavaScript 集成测试通过。日常 Zotero 实例的 XPI 安装仍需通过原生前台界面完成。

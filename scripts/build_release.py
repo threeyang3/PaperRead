@@ -146,6 +146,7 @@ def main() -> None:
             "schemas",
             "templates",
             "prompts",
+            "taxonomy",
             "migrations",
             "integrations",
             "examples/minimal-config",
@@ -189,6 +190,7 @@ def main() -> None:
         vault_stage / ".paperflow/workspace.yaml",
     )
     shutil.copytree(ROOT / "templates", vault_stage / "90 System/Templates")
+    shutil.copytree(ROOT / "taxonomy", vault_stage / "90 System/Taxonomy")
     shutil.copytree(
         ROOT / "integrations/obsidian-form-flow",
         vault_stage / "90 System/Forms/PaperFlow-Form-Flow-Bundle",
