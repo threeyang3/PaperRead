@@ -4,6 +4,8 @@
 
 - Bundle the default arXiv query profile for new workspaces. Daily jobs respect
   the configured discovery switch and share one pipeline lock with Form Flow intake.
+- Wait for a new ChatGPT Web response after each send. Record the provider as
+  ready only after the response passes text and schema validation.
 
 - Link new Zotero imports to Vault-backed analyses and versioned PDFs. Preserve
   URL-based PaperFlow identities when importing back into Zotero so repeat

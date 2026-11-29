@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from paperflow.ai import chatgpt_web_adapter as web
+from paperflow.ai.mock_adapter import MockAdapter
+from paperflow.models import PaperMetadata
+
+
+class WebSession:
+    def __init__(self, responses: list[tuple[int, str] | None], older_answer: str):
+        self.responses = responses
+        self.answers = [older_answer]
+        self.waiting: tuple[int, str] | None = None
+        self.now = 0.0
+        self.sends = 0
+        self.file_uploaded: Path | None = None
+        self.context = Mock()
+        self.context.pages = [self]
+        self.locators = {
+            "body": self.make_locator(text="ChatGPT"),
+            'input[type="password"]': self.make_locator(count=0),
+            'button[data-testid*="model"]': self.make_locator(),
+            '[role="menu"]': self.make_locator(text="Thinking\nPro"),
+            'input[type="file"]': self.make_locator(),
+            "#prompt-textarea": self.make_locator(),
+            'button[data-testid="send-button"]': self.make_locator(),
+            'button[data-testid="stop-button"]': self.make_locator(count=0),
+            '[data-message-author-role="assistant"]': self.make_locator(),
+        }
+        self.locator('button[data-testid="send-button"]').click.side_effect = self.send
+        self.locator('input[type="file"]').set_input_files.side_effect = self.upload
+        assistant = self.locator('[data-message-author-role="assistant"]')
+        assistant.count.side_effect = lambda: len(self.answers)
+        assistant.inner_text.side_effect = lambda: self.answers[-1]
+
+    @staticmethod
+    def make_locator(*, text: str = "", count: int = 1) -> Mock:
+        locator = Mock()
+        locator.first = locator.last = locator
+        locator.count.return_value = count
+        locator.inner_text.return_value = text
+        locator.is_visible.return_value = bool(count)
+        return locator
+
+    def locator(self, selector: str) -> Mock:
+        return self.locators[selector.split(",")[0]]
+
+    def get_by_text(self, name: str, *, exact: bool) -> Mock:
+        assert name == "Pro" and not exact
+        return self.make_locator(text=name)
+
+    def goto(self, url: str, **_options: object) -> None:
+        assert url == "https://chatgpt.example.invalid/"
+
+    def upload(self, path: str) -> None:
+        self.file_uploaded = Path(path)
+        assert self.file_uploaded.read_bytes() == b"%PDF-1.7\nfixture\n%%EOF\n"
+
+    def send(self) -> None:
+        self.waiting = self.responses[self.sends]
+        self.sends += 1
+        self.advance(0)
+
+    def wait_for_timeout(self, milliseconds: int) -> None:
+        self.now += milliseconds / 1000
+        self.advance(milliseconds)
+
+    def advance(self, milliseconds: int) -> None:
+        if self.waiting is None:
+            return
+        remaining, answer = self.waiting
+        if remaining <= milliseconds:
+            self.answers.append(answer)
+            self.waiting = None
+        else:
+            self.waiting = (remaining - milliseconds, answer)
+
+
+@pytest.fixture
+def browser_fixture(tmp_path, monkeypatch):
+    root = tmp_path / "vault"
+    for folder, filename in (
+        ("schemas", "paper-analysis.schema.json"),
+        ("prompts", "paper-analysis-v3.md"),
+    ):
+        (root / folder).mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().parents[2] / folder / filename, root / folder / filename)
+    source = root / "original.pdf"
+    source.write_bytes(b"%PDF-1.7\nfixture\n%%EOF\n")
+    monkeypatch.setattr(web.ChatGPTWebAdapter, "_paper_pdf", lambda _self, _meta: source)
+    executable = tmp_path / "fixture.exe"
+    executable.touch()
+    adapter = web.ChatGPTWebAdapter(
+        root,
+        browser_executable=str(executable),
+        browser_profile_dir=str(tmp_path / "browser"),
+        base_url="https://chatgpt.example.invalid/",
+        timeout=3,
+        allow_pdf_upload=True,
+    )
+    metadata = PaperMetadata(paper_uid="arxiv:2504.16054", paper_title="Fixture paper")
+    expected = MockAdapter().analyze(metadata, root / "unused.txt")
+    older = expected.model_copy(update={"ai_summary_short": "Previous unrelated paper"})
+
+    def open_session(responses: list[tuple[int, str] | None]) -> WebSession:
+        session = WebSession(responses, older.model_dump_json())
+        client = SimpleNamespace(
+            chromium=SimpleNamespace(launch_persistent_context=Mock(return_value=session.context)),
+        )
+        package = ModuleType("playwright")
+        api = ModuleType("playwright.sync_api")
+        api.sync_playwright = lambda: nullcontext(client)
+        monkeypatch.setitem(sys.modules, "playwright", package)
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+        monkeypatch.setattr(web, "time", SimpleNamespace(monotonic=lambda: session.now))
+        return session
+
+    return root, adapter, metadata, expected, open_session
+
+
+def _provider_state(root: Path) -> dict:
+    path = root / ".paperflow/state/chatgpt-web.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def test_current_response_supersedes_an_existing_answer(browser_fixture):
+    root, adapter, metadata, expected, open_session = browser_fixture
+    session = open_session([(1000, expected.model_dump_json())])
+
+    analysis = adapter.analyze(metadata, root / "unused.txt")
+
+    assert analysis == expected
+    assert session.sends == 1
+    assert session.file_uploaded is not None
+    assert session.file_uploaded.is_relative_to(root / ".paperflow/runtime/staging")
+    assert not session.file_uploaded.exists()
+    assert _provider_state(root)["status"] == "ready"
+    assert _provider_state(root)["actual_model"] == "Pro"
+    session.context.close.assert_called_once()
+
+
+def test_format_repair_accepts_an_immediate_new_message(browser_fixture):
+    root, adapter, metadata, expected, open_session = browser_fixture
+    session = open_session([(0, "No structured result"), (0, expected.model_dump_json())])
+
+    assert adapter.analyze(metadata, root / "unused.txt") == expected
+    assert session.sends == 2
+    assert session.now == 0
+    session.context.close.assert_called_once()
+
+
+@pytest.mark.parametrize("responses", [[None], [(0, "No structured result"), None]])
+def test_timeout_rejects_previous_messages_and_closes_session(browser_fixture, responses):
+    root, adapter, metadata, _, open_session = browser_fixture
+    session = open_session(responses)
+
+    with pytest.raises(TimeoutError):
+        adapter.analyze(metadata, root / "unused.txt")
+
+    assert _provider_state(root).get("status") != "ready"
+    assert not list((root / ".paperflow/logs/ai").glob("*.txt"))
+    assert session.file_uploaded is not None and not session.file_uploaded.exists()
+    session.context.close.assert_called_once()
+
+
+def test_schema_validation_failure_does_not_mark_the_provider_ready(browser_fixture):
+    from jsonschema import ValidationError
+
+    root, adapter, metadata, _, open_session = browser_fixture
+    response = '{"unrelated": true}'
+    session = open_session([(0, response), (0, response)])
+    adapter._save_state("ready", "previous successful run")
+
+    with pytest.raises(ValidationError):
+        adapter.analyze(metadata, root / "unused.txt")
+
+    assert _provider_state(root)["status"] == "failed"
+    assert not list((root / ".paperflow/logs/ai").glob("*.txt"))
+    session.context.close.assert_called_once()
