@@ -143,3 +143,11 @@
   复测没有修改 Windows 安装包、加密属性、插件或浏览器数据。
 - Edge 后台控制初始化两次返回 `Trusted RPC service is not configured: browser`，均发生在查询任何 Edge 标签之前。
   暂存的 π0.5 PDF 仍通过 SHA-256 校验。网页上传、分析和写回仍待验收。
+
+## 2026-11-30 Windows 修复后复核
+
+- 用户确认已完成 Windows 的 ChatGPT 应用「修复」。重新打开的桌面应用仍为 `26.1120.6357.0`。
+  北京时间 00:49:56 和 00:49:59 的新启动日志在 `openai-bundled` 市场的 `copy_plugins` 阶段再次报告 `UNKNOWN`。
+- 官方只读诊断确认 Edge 正在运行，扩展已安装并启用，本机通信清单检查退出码为 `1`。
+  用户级和系统级 Edge 本机主机注册项及通信清单仍缺失。后台连接两次返回 `Trusted RPC service is not configured: browser`。
+- 复核全程在后台完成。现有登录态未进入验证阶段，暂存论文未上传，也未生成真实分析或写回。
