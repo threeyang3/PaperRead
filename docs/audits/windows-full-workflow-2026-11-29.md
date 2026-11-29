@@ -48,7 +48,10 @@
 
 - Windows Python 3.12 锁定依赖环境的完整回归为 440 通过、1 跳过，覆盖率 74.38%，
   关键模块覆盖率门禁通过。跳过项依赖 Windows 目录符号链接。9 套 JavaScript 集成测试通过。
+  最新兼容依赖环境也是 440 通过、1 跳过。
 - 日常 Vault 在备份后更新了受管理的 Obsidian Automation 和 Form Flow 资源。
   Core 使用指向当前应用源码的独立 Python 环境。核对了 570 个受保护文件的 SHA-256。
 - 日常 Vault 补建了 5 份已验证 PDF 的索引，PDF 哈希、现有笔记链接和 Bases 检查均通过。
   这 5 篇属于历史分析失败的检查点，仍缺少相应 Paper Hub，失败状态保留以便重试。
+- Zotero 10.0.8 的隔离 Profile 通过无窗口升级验收。测试辅助插件调用 Zotero 的 AddonManager，
+  将已启用的旧 XPI 替换为同版本的新构建，并验证新插件已启用。日常实例的插件仍待安装。
