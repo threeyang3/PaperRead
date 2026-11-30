@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from paperflow.ai.edge_handoff import load_edge_reply, prepare_edge_analysis
+from paperflow.ai.web_exchange import load_web_result, prepare_web_exchange
 from paperflow.config import Config, ensure_layout, load_config
 from paperflow.data.user_store import (
     merge_user_data,
@@ -236,6 +237,33 @@ class PaperApplicationService:
             raise PermissionError("PDF upload requires explicit --allow-pdf-upload consent")
         with pipeline_lock(self.config.root):
             return prepare_edge_analysis(self.config.root, paper_uid)
+
+    def prepare_web_exchange(
+        self, paper_uid: str, provider: str, *, allow_pdf_upload: bool = False
+    ) -> dict[str, Any]:
+        if self.config.workspace is None:
+            raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
+        with pipeline_lock(self.config.root):
+            return prepare_web_exchange(
+                self.config.root, paper_uid, provider, allow_pdf_upload=allow_pdf_upload
+            )
+
+    def import_web_result(
+        self, paper_uid: str, result_path: Path, *, expected_provider: str | None = None
+    ) -> OperationResult:
+        if self.config.workspace is None:
+            raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
+        with pipeline_lock(self.config.root):
+            provider, captured = load_web_result(self.config.root, paper_uid, result_path)
+            if expected_provider is not None and expected_provider != provider:
+                raise ValueError("Web result provider does not match the selected repository file")
+            payload = analyze_uid(
+                self.config,
+                paper_uid,
+                provider,
+                captured_web_analysis=captured,
+            )
+        return self._operation_result(payload)
 
     def complete_edge(self, paper_uid: str, result_path: Path) -> OperationResult:
         self._edge_provider()

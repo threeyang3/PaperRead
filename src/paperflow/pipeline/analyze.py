@@ -1,7 +1,7 @@
 from __future__ import annotations
 import json
 from typing import Any
-from paperflow.ai.edge_handoff import CapturedWebAnalysis
+from paperflow.ai.web_inputs import CapturedWebAnalysis
 from paperflow.config import Config
 from paperflow.models import PaperMetadata
 from paperflow.paths.service import vault_paper_record_path

@@ -305,6 +305,48 @@ async function main() {
     process.chdir(originalCwd);
   }
   assert.deepEqual(relativeModuleRequests, []);
+  const { resolveWorkspacePython, controlCommands } = AutomationPlugin.__test;
+  const relocated = fs.mkdtempSync(path.join(os.tmpdir(), "paperflow-relocated-"));
+  const windows = ".paperflow/.venv/Scripts/python.exe";
+  const mac = ".paperflow/.venv/bin/python";
+  const custom = "environments/custom/python";
+  try {
+    for (const relative of [windows, mac, custom]) {
+      const file = path.join(relocated, relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "");
+    }
+    assert.equal(resolveWorkspacePython(relocated, { pythonRelativePath: windows }, "darwin"), path.join(relocated, mac));
+    assert.equal(resolveWorkspacePython(relocated, { pythonRelativePath: mac }, "win32"), path.join(relocated, windows));
+    assert.equal(resolveWorkspacePython(relocated, { pythonRelativePath: custom }, "darwin"), path.join(relocated, custom));
+    const moved = { preferVaultPython: false, pythonExecutable: "P:\\previous\\.venv\\Scripts\\python.exe" };
+    assert.equal(resolveWorkspacePython(relocated, moved, "darwin"), path.join(relocated, mac));
+    assert.equal(resolveWorkspacePython(relocated, { ...moved, pythonExecutable: process.execPath }, "darwin"), process.execPath);
+    assert.equal(resolveWorkspacePython(relocated, { ...moved, pythonExecutable: "my-python" }, "darwin"), "my-python");
+    assert.equal(resolveWorkspacePython(relocated, { pythonRelativePath: "../../path" }, "darwin"), path.join(relocated, mac));
+  } finally {
+    fs.rmSync(relocated, { recursive: true, force: true });
+  }
+  const uid = "arxiv:2504.16054";
+  const repository = "C:/Shared/Read Paper";
+  for (const provider of ["chatgpt-web", "gemini-web", "deepseek-web"]) {
+    const payload = { paperUid: uid, provider, repository, vault: fixtureVaultRoot };
+    assert.throws(() => controlCommands("web-prepare", payload));
+    assert.deepEqual(controlCommands("web-prepare", { ...payload, allowPdfUpload: true }),
+      [["paper", "analyze", uid, "--web-prepare", provider, "--allow-pdf-upload"]]);
+    assert.deepEqual(controlCommands("readpaper-import", payload),
+      [["readpaper", "import-analysis", uid, "--provider", provider, "--repository", repository, "--vault", fixtureVaultRoot]]);
+  }
+  assert.throws(() => controlCommands("web-prepare", { paperUid: uid, provider: "other", allowPdfUpload: true }));
+  assert.throws(() => controlCommands("web-prepare", { paperUid: uid, provider: "attached-edge" }));
+  assert.deepEqual(controlCommands("web-prepare", { paperUid: uid, provider: "attached-edge", allowPdfUpload: true }),
+    [["paper", "analyze", uid, "--edge-prepare", "--allow-pdf-upload"]]);
+  assert.deepEqual(controlCommands("web-result", { paperUid: uid, provider: "attached-edge", resultFile: "job/result.json" }),
+    [["paper", "analyze", uid, "--edge-result", "job/result.json"]]);
+  assert.deepEqual(controlCommands("web-result", { paperUid: uid, resultFile: "C:/Web Result/reply.json" }),
+    [["paper", "analyze", uid, "--web-result", "C:/Web Result/reply.json"]]);
+  assert.deepEqual(controlCommands("readpaper-add", { paperUid: uid, repository, vault: fixtureVaultRoot }),
+    [["readpaper", "add-paper", uid, "--repository", repository, "--vault", fixtureVaultRoot]]);
   const setupPlugin = new AutomationPlugin();
   setupPlugin.settings = AutomationPlugin.__test.mergedSettings({ enabled: true });
   setupPlugin.vaultRoot = () => fixtureVaultRoot;
@@ -894,9 +936,35 @@ async function main() {
   assert.equal(view.contentEl.findByClass("paperflow-primary-grid").length, 1);
   assert.equal(view.contentEl.findByClass("paperflow-agent-boundary").length, 1);
   assert.equal(view.contentEl.findByClass("paperflow-advanced-tools").length, 1);
+  assert.equal(view.contentEl.findByClass("paperflow-advanced-tools")[0].findByClass("paperflow-automation-track").length, 3);
   assert.ok(view.contentEl.findByClass("paperflow-action").length >= 25);
   assert.equal(view.contentEl.findByClass("paperflow-output").length, 1);
   assert.equal(saved.length, 0);
+  assert.ok(selectOptions.some(options => ["chatgpt-web", "deepseek-web", "gemini-web", "attached-edge"].every(value => options.includes(value))));
+  const originalAction = plugin.runControlAction;
+  const webCommands = [];
+  plugin.runControlAction = async (action, payload) => {
+    webCommands.push(...controlCommands(action, payload));
+    return { code: 0, stdout: JSON.stringify({ index_path: "00 Dashboard/ReadPaper.md" }) };
+  };
+  const stageButton = view.contentEl.findByTag("button").find(button =>
+    button.children.some(child => /准备本篇 PDF|Stage this PDF/.test(child.text)));
+  plugin.settings.controlCenter.analyzePaperUid = uid;
+  plugin.settings.controlCenter.webProvider = "gemini-web";
+  stageButton.listeners.click();
+  assert.match(openedModal.options.title, /Gemini/);
+  openedModal.close();
+  assert.deepEqual(webCommands, []);
+  stageButton.listeners.click();
+  plugin.settings.controlCenter.webProvider = "deepseek-web";
+  await openedModal.options.onConfirm();
+  assert.deepEqual(webCommands.pop(), ["paper", "analyze", uid, "--web-prepare", "gemini-web", "--allow-pdf-upload"]);
+  plugin.settings.controlCenter.readpaperRepository = repository;
+  const catalogButton = view.contentEl.findByTag("button").find(button => /同步并打开论文目录|Sync and open paper catalog/.test(button.text));
+  await catalogButton.listeners.click();
+  assert.deepEqual(webCommands.pop(), ["readpaper", "sync", "--repository", repository, "--vault", fixtureVaultRoot]);
+  assert.equal(openedLinks.at(-1).target, "00 Dashboard/ReadPaper.md");
+  plugin.runControlAction = originalAction;
   assert.equal(revealedLeaf.state.type, "paperflow-control-center");
   assert.equal(revealedLeaf.state.active, true);
   assert.equal(plugin.started, true);

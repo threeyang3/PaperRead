@@ -146,6 +146,7 @@ publish_app = typer.Typer(help="构建、验证和检查本地公共 Feed。", n
 source_app = typer.Typer(help="管理并同步只读公共 Feed 数据源。", no_args_is_help=True)
 update_app = typer.Typer(help="检查版本信息并迁移 Workspace；不修改程序安装。", no_args_is_help=True)
 paper_app = typer.Typer(help="导入、分析、渲染和验证论文。", no_args_is_help=True)
+readpaper_app = typer.Typer(help="读取本机 ReadPaper 论文档案与网页分析结果。", no_args_is_help=True)
 templates_app = typer.Typer(help="管理 Paper Workspace 模板集。", no_args_is_help=True)
 zotero_app = typer.Typer(
     help="检测并维护 PaperFlow 与 Zotero 的安全集成。真实 Zotero 写入必须经插件 API。",
@@ -163,6 +164,7 @@ app.add_typer(publish_app, name="publish")
 app.add_typer(source_app, name="source")
 app.add_typer(update_app, name="update")
 app.add_typer(paper_app, name="paper")
+app.add_typer(readpaper_app, name="readpaper")
 app.add_typer(templates_app, name="templates")
 app.add_typer(zotero_app, name="zotero")
 zotero_app.add_typer(zotero_service_app, name="service")
@@ -2244,10 +2246,23 @@ def paper_analyze(
     edge_result: Path | None = typer.Option(
         None, "--edge-result", help="Apply a captured Edge reply envelope."
     ),
+    web_prepare: str | None = typer.Option(None, "--web-prepare", help="Prepare a portable analysis request for chatgpt-web, gemini-web or deepseek-web."),
+    web_result: Path | None = typer.Option(None, "--web-result", help="Import a portable web analysis result."),
     allow_pdf_upload: bool = typer.Option(
         False, "--allow-pdf-upload", help="Approve the PDF upload for this Edge job."
     ),
 ):
+    if web_prepare is not None or web_result is not None:
+        if edge_prepare or edge_result is not None or (web_prepare is not None and web_result is not None):
+            raise typer.BadParameter("Select a single preparation or result operation.")
+        if provider is not None or (web_result is not None and allow_pdf_upload):
+            raise typer.BadParameter("Use --web-prepare PROVIDER with --allow-pdf-upload, or --web-result FILE.")
+        service = PaperApplicationService(vault)
+        if web_result is not None:
+            _echo_json(service.import_web_result(paper_uid, web_result).to_dict())
+        else:
+            _echo_json(service.prepare_web_exchange(paper_uid, web_prepare, allow_pdf_upload=allow_pdf_upload))
+        return
     if not edge_prepare and edge_result is None and not allow_pdf_upload:
         _echo_json(_paper_analyze_impl(paper_uid, provider, vault))
         return
@@ -2262,6 +2277,42 @@ def paper_analyze(
         _echo_json(service.prepare_edge(paper_uid, allow_pdf_upload=allow_pdf_upload))
     else:
         _echo_json(service.complete_edge(paper_uid, edge_result).to_dict())
+
+
+@readpaper_app.command("sync")
+def readpaper_sync(
+    repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    from paperflow.readpaper import sync_catalog
+
+    _echo_json(sync_catalog(repository, resolve_vault_root(vault)))
+
+
+@readpaper_app.command("import-analysis")
+def readpaper_import_analysis(
+    paper_uid: str,
+    repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),
+    provider: str = typer.Option(..., "--provider"),
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    from paperflow.readpaper import repository_result
+
+    result = repository_result(repository, paper_uid, provider)
+    _echo_json(PaperApplicationService(vault).import_web_result(
+        paper_uid, result, expected_provider=provider
+    ).to_dict())
+
+
+@readpaper_app.command("add-paper")
+def readpaper_add_paper(
+    paper_uid: str,
+    repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    from paperflow.readpaper_import import add_archived_paper
+
+    _echo_json(add_archived_paper(repository, resolve_vault_root(vault), paper_uid))
 
 
 @paper_app.command("render")

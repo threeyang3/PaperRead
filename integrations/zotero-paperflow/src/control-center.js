@@ -201,7 +201,7 @@ class PaperFlowControlCenter {
       ]),
     );
     panels.get("analysis").append(
-      this._card(doc, "AI 分析", "分析结果由 Core 管理；失败或待处理任务在此进入。", [
+      this._card(doc, "AI 分析", "可发起分析，也可将 ReadPaper 中已有的分析附加到选中的 Zotero 条目。", [
         this._button(doc, "分析当前条目", () => this.actions.analyze?.()),
         this._button(doc, "附加 AI Markdown", () => this.actions.attachAiMarkdown?.()),
         this._button(doc, "刷新分析状态", () => this.refresh()),

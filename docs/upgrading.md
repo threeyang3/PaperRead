@@ -1,5 +1,10 @@
 # Upgrading
 
+Moving an existing Vault to another computer also requires a fresh Python
+environment and local Zotero pairing. Follow the
+[workspace transfer and reconnection guide](installation/move-workspace.md)
+to verify the same paper on both machines.
+
 Five operations are deliberately separate:
 
 1. **Upgrade the application** with pipx, uv, pip, or the wheel inside a new

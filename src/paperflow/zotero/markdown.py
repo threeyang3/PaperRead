@@ -112,6 +112,8 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> s
         "url": _field(record, "paper_abs_url", "paper_pdf_url"),
         "zotero_item_key": zotero_item_key,
         "analysis_status": _field(record, "ai_analysis_status") or "complete",
+        "analysis_provider": _field(record, "ai_analysis_provider"),
+        "analysis_model": _field(record, "ai_analysis_model"),
         "reading_status": _field(record, "user_reading_status") or "inbox",
         "review_status": _field(record, "user_review_status") or "pending",
         "reproduction_status": _field(record, "user_reproduction_status") or "not_started",
@@ -187,7 +189,24 @@ def render_ai_projection(
     }
     if apply_changes:
         guard = PermissionGuard(root)
-        modified = [path for path, existing in existing_by_path.items() if existing and existing != body]
+        state_path = _render_state_path(root, paper_uid)
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+        previous = state.get("targets", {}) if state.get("paper_uid") == paper_uid else {}
+        def recorded_hash(path: Path) -> str | None:
+            if not path.is_relative_to(root):
+                return previous.get(path.as_posix())
+            key = path.relative_to(root).as_posix()
+            if key in previous:
+                return previous[key]
+            # Earlier versions recorded absolute target paths. A complete relative
+            # path and an unambiguous hash identify that projection after a move.
+            matches = {value for name, value in previous.items() if name.endswith("/" + key)}
+            return matches.pop() if len(matches) == 1 else None
+
+        modified = [
+            path for path in changed_paths if path.is_file()
+            and recorded_hash(path) != hashlib.sha256(path.read_bytes()).hexdigest()
+        ]
         if modified:
             result.update({
                 "status": "manual-review-required",
@@ -197,21 +216,23 @@ def render_ai_projection(
             return result
         if cancellation_token is not None:
             cancellation_token.raise_if_cancelled()
-        for path in targets:
+        for path in changed_paths:
             # The Markdown file is a user-editable projection: Core may create
             # it initially, but a later render must stop when a user changed
             # the existing bytes.  The explicit permission keeps this target
             # distinct from immutable Raw/AI records.
             guard.authorize(path, "USER_EDITABLE_PROJECTION")
             atomic_write(path, body)
-        state_path = _render_state_path(root, paper_uid)
         guard.authorize(state_path, "SYSTEM_MANAGED")
         atomic_json(state_path, {
             "schema_version": 1,
             "paper_uid": paper_uid,
             "primary_target": target,
             "content_sha256": content_hash,
-            "targets": {path.as_posix(): content_hash for path in targets},
+            "targets": {**previous, **{
+                (path.relative_to(root) if path.is_relative_to(root) else path).as_posix(): content_hash
+                for path in targets
+            }},
             "artifact_permission": "SYSTEM_MANAGED",
             "updated_at": iso_beijing(),
         })

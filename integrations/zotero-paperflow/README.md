@@ -29,6 +29,8 @@ session token 文件位于被忽略的 `.paperflow/runtime`，停止 Core 后自
 
 “从 Core 导入论文及 PDF”只负责创建/复用条目、加入 `PaperFlow` Collection、校验并导入 PDF、同步 SHA-256 mapping，然后发布分析事件；AI Markdown 不是导入成功的前置条件。分析或复用渲染作业完成后，插件自动从 Core 的认证 `/zotero/markdown/<paper_uid>` 接口读取 UTF-8 结果，再通过 Zotero 公开的 `Zotero.Attachments.importFromFile()` 创建 Markdown 子附件，并重新同步 mapping。条目菜单中的“附加 AI Markdown”保留为人工恢复动作。Core 不写 Zotero 数据库、不接触 storage 路径。已有同哈希附件会复用；已有不同内容的 Markdown 附件不会被覆盖，而是生成新版本，用户可自行保留或删除。临时文件只位于系统临时目录，导入后立即清理。
 
+使用 Obsidian 与 Zotero 的同一个 Workspace 时，在 Obsidian 导入 ReadPaper 网页分析后，选择 Zotero 中对应的父条目，打开控制中心的「分析 → 附加 AI Markdown」即可读取已有结果。「阅读 → 当前阅读工作区」显示 Core 记录的模型名。直接从 Zotero 发起分析并把目标设为 Zotero 或双端时，插件会在任务完成后自动附加 Markdown。只选 Obsidian 时，Core 将结果写入 Vault。
+
 如果只使用 Zotero、不启用 Obsidian，可先建立独立 Core 数据根并启动服务：
 
 ```text

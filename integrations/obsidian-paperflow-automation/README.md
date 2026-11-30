@@ -2,6 +2,14 @@
 
 此本地 Obsidian 插件负责 PaperFlow 调度和可视化控制中心：
 
+在控制中心的「分析已有论文」中填写 Paper UID，展开「网页 AI 与 ReadPaper 仓库」。
+
+- 填写本机 ReadPaper 仓库目录，点击「同步并打开论文目录」。从目录复制 Paper UID，回到分析卡填写。如果当前 Vault 还没有该论文，点击「从档案加入这篇论文」导入归档 PDF。如果 ChatGPT、Gemini 或 DeepSeek 的结果已保存在仓库中，选择相应服务，再点击「导入本篇仓库分析」。
+- 如需发起新的网页分析，选择服务并点击「准备本篇 PDF 和提示词」。确认单篇上传许可后，运行输出会显示暂存文件位置。由桌面 Agent 使用已登录网页会话上传和分析。拿到返回文件后填写 JSON 路径，点击「校验并写回本篇论文」。已有带 `job_id` 的 Edge 回包使用「ChatGPT（已连接的 Edge）」。该方式复用原有 Edge 任务。ChatGPT、Gemini、DeepSeek 三个服务选项使用通用 ReadPaper 格式。
+- 换机器并重建 Core 运行环境后，插件会在 Windows 查找 Vault 的 `.paperflow/.venv/Scripts/python.exe`，在 macOS 和 Linux 查找 `.paperflow/.venv/bin/python`。向导与调度共用这一设置。已指定且可用的外部解释器仍可使用。
+
+其他工作流包括
+
 - 未初始化的资料库自动显示首次向导；已有库可在命令面板或插件设置中重新打开。
   向导检测已安装的 Core Python 环境，预览并确认初始化，提供 Core 启动、Zotero
   令牌复制与 Form Flow 表单准备入口。初始化前备份配置，拒绝覆盖同名目标文件；

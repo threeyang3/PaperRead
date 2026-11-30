@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from paperflow.models import Analysis, PaperMetadata
-from paperflow.paths.service import vault_paper_record_path
-from paperflow.pdf_resolver import ResolvedPdf, resolve_current_pdf
 from paperflow.text_quality import validate_text_quality
 from paperflow.utils import atomic_json, atomic_write, sha256_bytes, sha256_file
 from paperflow.workspace import StrictModel
@@ -21,6 +15,7 @@ from paperflow.zotero.store import runtime_root
 from .chatgpt_web_adapter import PROMPT_VERSION, _extract_json
 from .paths import prompt_path, schema_path
 from .schema_validation import validate_analysis
+from .web_inputs import CapturedWebAnalysis, copy_selected_pdf, observed_model, selected_paper
 
 
 class EdgeJob(StrictModel):
@@ -39,13 +34,6 @@ class EdgeReply(StrictModel):
     response: str
 
 
-@dataclass(frozen=True)
-class CapturedWebAnalysis:
-    analysis: Analysis
-    model: str
-    pdf: ResolvedPdf
-
-
 def _job_directory(root: Path, job_id: str) -> Path:
     if re.fullmatch(r"[a-f0-9]{32}", job_id) is None:
         raise ValueError("Invalid Edge analysis job ID")
@@ -55,19 +43,8 @@ def _job_directory(root: Path, job_id: str) -> Path:
     return directory
 
 
-def _paper(root: Path, paper_uid: str) -> tuple[PaperMetadata, ResolvedPdf]:
-    record = json.loads(vault_paper_record_path(root, paper_uid).read_text(encoding="utf-8"))
-    metadata = PaperMetadata.model_validate(
-        {key: record[key] for key in PaperMetadata.model_fields if key in record}
-    )
-    pdf = resolve_current_pdf(root, metadata.paper_uid, record)
-    if pdf.version != metadata.paper_arxiv_version:
-        raise ValueError("Current PDF version does not match the paper record")
-    return metadata, pdf
-
-
 def prepare_edge_analysis(root: Path, paper_uid: str) -> dict[str, Any]:
-    metadata, pdf = _paper(root, paper_uid)
+    metadata, pdf = selected_paper(root, paper_uid)
     schema = schema_path(root).read_bytes()
     prompt = (
         prompt_path(root).read_text(encoding="utf-8")
@@ -83,9 +60,7 @@ def prepare_edge_analysis(root: Path, paper_uid: str) -> dict[str, Any]:
     staged_pdf = directory / "paper.pdf"
     staged_prompt = directory / "prompt.txt"
     try:
-        shutil.copyfile(pdf.path, staged_pdf)
-        if sha256_file(staged_pdf) != pdf.sha256:
-            raise ValueError("PDF changed while it was staged")
+        copy_selected_pdf(pdf, staged_pdf)
         atomic_write(staged_prompt, prompt_bytes)
         job = EdgeJob(
             paper_uid=metadata.paper_uid,
@@ -117,7 +92,7 @@ def load_edge_reply(
     reply = EdgeReply.model_validate_json(result_path.read_bytes())
     directory = _job_directory(root, reply.job_id)
     job = EdgeJob.model_validate_json((directory / "job.json").read_bytes())
-    metadata, pdf = _paper(root, paper_uid)
+    metadata, pdf = selected_paper(root, paper_uid)
     if (job.paper_uid, job.version, job.pdf_sha256) != (
         metadata.paper_uid,
         pdf.version,
@@ -131,13 +106,7 @@ def load_edge_reply(
         or sha256_file(schema) != job.schema_sha256
     ):
         raise ValueError("Edge prompt or schema changed since preparation")
-    model = reply.model.strip()
-    if (
-        not 1 <= len(model) <= 200
-        or not model.isprintable()
-        or model.casefold() in {"unknown", "未知", "latest", "最新", "auto"}
-    ):
-        raise ValueError("The Edge reply needs an observed model name")
+    model = observed_model(reply.model)
     if re.fullmatch(r"https://chatgpt\.com/c/[a-zA-Z0-9-]+/?", reply.conversation_url) is None:
         raise ValueError("The Edge reply needs its ChatGPT conversation URL")
     value = _extract_json(reply.response)

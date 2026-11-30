@@ -63,6 +63,9 @@ paperflow workspace info --vault "E:\My PaperFlow Vault"
 
 ## GitHub Release 离线安装
 
+当前开发构建在压缩包根目录提供 `clients/`，包含同一构建的 Obsidian 插件 ZIP 与
+Zotero XPI。已有资料库换机时见[恢复与重连步骤](move-workspace.md)。
+
 1. 解压 `PaperFlow-Offline-Installer-<version>.zip`，不要只打开 ZIP 内文件。
 2. 在解压目录运行以下一种命令：
 
@@ -75,6 +78,20 @@ paperflow workspace info --vault "E:\My PaperFlow Vault"
 脚本会定位包内 wheel、检查所选工具、验证安装退出码，并实际执行
 `paperflow --version` 与 `paperflow --help`。`pipx`/`uv` 本身及 Python
 依赖仍须事先可用；离线机器应预先安装这些运行工具。
+
+如需库内独立环境，先在目标电脑创建并激活它，然后从解压目录安装。示例中
+Python 3.11+ 已在 PATH 中。
+
+```powershell
+$vault = "D:\Notes\ReadPaper"
+python -m venv "$vault\.paperflow\.venv"
+& "$vault\.paperflow\.venv\Scripts\Activate.ps1"
+.\install.ps1 -Method pip
+```
+
+从 `clients/` 解压 Obsidian ZIP，保留 `paperflow-automation` 目录并放入
+资料库的 `.obsidian/plugins/`。升级前备份 `.obsidian` 并保留插件
+`data.json`。在 Zotero 的插件管理器中通过“从文件安装插件”选择所附 XPI。
 
 ## 源码开发安装
 

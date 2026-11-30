@@ -3,10 +3,10 @@
 `paperflow zotero render-ai --paper arxiv:2504.16054` 生成的是 AI Raw 的读者视图，不是
 第二份可编辑事实源：
 
-- YAML 保存标题、作者、日期、URL、状态和 Zotero item key；正文只呈现摘要、贡献、方法、
+- YAML 保存标题、作者、日期、URL、状态、提供方、模型与 Zotero item key。正文呈现摘要、贡献、方法、
   证据、局限和费曼问题，避免把作者/主页等元数据再次复制到正文。
-- 投影标记为 `artifact_permission: USER_EDITABLE_PROJECTION`，写入前计算内容哈希；已有内容不同
-  时返回 `manual-review-required`，不覆盖用户修改。
+- 投影标记为 `artifact_permission: USER_EDITABLE_PROJECTION`。重新分析后，若磁盘文件仍匹配上次渲染的哈希，
+  Core 可更新到新分析。已有文件含用户编辑或缺少匹配记录时返回 `manual-review-required`。
 - Vault 模式默认写入 `.paperflow/data/zotero/markdown/`；独立 Core Data Root 模式写入
   `documents/zotero/`。`attach-ai-markdown` 生成由 Zotero 插件执行的附件动作；插件通过
   `Zotero.Attachments.importFromFile({file, parentItemID, contentType, charset})` 写入，

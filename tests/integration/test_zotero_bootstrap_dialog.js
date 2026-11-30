@@ -224,6 +224,8 @@ async function testAnalysisQueuesOnlyVerifiedAttachments() {
   ]);
   const attachmentHash = "a".repeat(64);
   const enqueued = [];
+  const projections = [];
+  rootUriSandbox.scheduleProjectionJob = (itemKey, jobId) => projections.push([itemKey, jobId]);
   let message = "";
   rootUriSandbox.notify = (value) => { message = value; };
   rootUriSandbox.loadZoteroApi = () => class {
@@ -245,7 +247,7 @@ async function testAnalysisQueuesOnlyVerifiedAttachments() {
         sha256: uid === "arxiv:2607.00003" ? "b".repeat(64) : attachmentHash,
       };
     },
-    async enqueueAnalysis(job) { enqueued.push(job); },
+    async enqueueAnalysis(job) { enqueued.push(job); return { job_id: "selected-analysis-job" }; },
   });
 
   await rootUriSandbox.analyzeSelectedItems();
@@ -253,6 +255,7 @@ async function testAnalysisQueuesOnlyVerifiedAttachments() {
   assert.equal(enqueued.length, 1);
   assert.equal(enqueued[0].paper_uid, "arxiv:2607.00002");
   assert.equal(enqueued[0].source_content_hash, attachmentHash);
+  assert.deepEqual(projections, [["ZOTERO1", "selected-analysis-job"]]);
   assert.match(message, /已排队 1 篇/);
   assert.match(message, /1 篇 PDF 与 Core 版本不同，待审核/);
   assert.match(message, /1 篇未能验证或排队/);

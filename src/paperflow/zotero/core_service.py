@@ -1321,7 +1321,11 @@ class PaperFlowCoreService:
             raise ValueError("invalid Zotero item key")
         value = mapping_for_item(self.root, item_key)
         if value is not None:
-            return {"ok": True, "item_key": item_key, "linked": True, "mapping": value}
+            analysis = self._analysis_summary(str(value["paper_uid"])) if value.get("paper_uid") else {}
+            return {"ok": True, "item_key": item_key, "linked": True, "mapping": value,
+                    "analysis_status": analysis.get("status", "not-analyzed"),
+                    "analysis_provider": analysis.get("provider", ""),
+                    "analysis_model": analysis.get("model", "")}
         return {"ok": True, "item_key": item_key, "linked": False, "status": "unlinked"}
 
     def _mapping_for_item(self, item_key: str) -> dict[str, Any] | None:
@@ -1330,12 +1334,28 @@ class PaperFlowCoreService:
     def _analysis_summary(self, paper_uid: str) -> dict[str, Any]:
         """Return a bounded analysis summary without exposing raw prompts or paths."""
         record: dict[str, Any] | None = None
-        try:
-            from paperflow.zotero.standalone_ai import load_current_analysis
+        if not standalone(self.root):
+            aggregate_path = paper_record_path(self.root, paper_uid)
+            if aggregate_path.is_file():
+                aggregate = json.loads(aggregate_path.read_text(encoding="utf-8"))
+                selected = (aggregate.get("layer_paths") or {}).get("ai")
+                if selected:
+                    base = data_root(self.root) / "ai"
+                    path = resolve_under(self.root, *Path(selected).parts)
+                    if not path.is_relative_to(base) or not path.is_file() or path.suffix != ".json":
+                        return {"status": "analysis-unavailable"}
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(record, dict) or record.get("paper_uid") != paper_uid:
+                        return {"status": "analysis-unavailable"}
+                elif aggregate.get("ai_analysis_status") in {"pending", "failed", "skipped"}:
+                    return {"status": str(aggregate["ai_analysis_status"])}
+        if record is None:
+            try:
+                from paperflow.zotero.standalone_ai import load_current_analysis
 
-            record = load_current_analysis(self.root, paper_uid)
-        except (OSError, ValueError, ImportError):
-            record = None
+                record = load_current_analysis(self.root, paper_uid)
+            except (OSError, ValueError, ImportError):
+                record = None
         if record is None:
             base = data_root(self.root) / "ai"
             # The versioned store uses the *bare* arXiv ID as its path

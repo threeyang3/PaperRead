@@ -322,7 +322,7 @@ async function publishZoteroEvent(itemKey, options = {}) {
   if (!coreClient || !Api) return { ok: false, reason: "core-not-configured" };
   const payload = await new Api(Zotero).eventPayload(itemKey, "modify", options);
   const response = await coreClient.sendEvent(payload);
-  scheduleProjectionJob(itemKey, response, {
+  scheduleProjectionJob(itemKey, response?.job?.job_id, {
     notifyOnComplete: Boolean(options.notifyOnComplete),
   });
   return response;
@@ -358,8 +358,7 @@ async function syncAiMarkdownProjection(itemKey) {
   return { attached, migration, paperUid };
 }
 
-function scheduleProjectionJob(itemKey, response, options = {}) {
-  const jobId = String(response?.job?.job_id || "");
+function scheduleProjectionJob(itemKey, jobId, options = {}) {
   if (!jobId || projectionTimers.has(jobId)) return false;
   const deadline = Date.now() + 30 * 60 * 1000;
   let delay = 750;
@@ -370,16 +369,18 @@ function scheduleProjectionJob(itemKey, response, options = {}) {
       if (!coreClient) return;
       const job = await coreClient.job(jobId);
       if (job?.status === "completed") {
-        const result = await syncAiMarkdownProjection(itemKey);
-        if (options.notifyOnComplete) {
-          notify(
-            `PaperFlow AI Markdown：${result.attached.status === "up-to-date" ? "已是最新" : "已附加到 Zotero"}；Obsidian 主投影已同步。`
+        try {
+          const result = await syncAiMarkdownProjection(itemKey);
+          if (options.notifyOnComplete) notify(
+            `PaperFlow AI Markdown：${result.attached.status === "up-to-date" ? "已是最新" : "已附加到 Zotero"}。`
           );
+        } catch (error) {
+          notify(`分析已完成，Zotero 附件同步失败：${error.message || error}。可从「附加 AI Markdown」重试。`);
         }
         return;
       }
-      if (job?.status === "failed" || job?.status === "skipped") {
-        notify(`PaperFlow 分析/呈现失败：${job.error || job.status}`);
+      if (["failed", "skipped", "cancelled", "interrupted", "completed-after-cancel-request"].includes(job?.status)) {
+        notify(`PaperFlow 分析任务已结束：${job.error || job.status}`);
         return;
       }
       if (Date.now() >= deadline) {
@@ -497,14 +498,19 @@ async function analyzeSelectedItems() {
       if (!["stored", "reused"].includes(stagedPdf?.status) || stagedPdf.sha256 !== attachment.sha256) {
         throw new Error("Core 未确认 PDF 哈希");
       }
-      await coreClient.enqueueAnalysis({
+      const target = prefGet("extensions.paperflow-zotero.analysisTarget", "zotero");
+      const job = await coreClient.enqueueAnalysis({
         paper_uid: snapshot.paper_uid,
         zotero_item_key: String(item.key || ""),
         trigger: "zotero-manual",
         analysis_profile: prefGet("extensions.paperflow-zotero.analysisProfile", "full_analysis"),
-        target: prefGet("extensions.paperflow-zotero.analysisTarget", "zotero"),
+        target,
         source_content_hash: stagedPdf.sha256,
       });
+      if (!job?.job_id) throw new Error("Core 未返回分析任务 ID");
+      if (["zotero", "both"].includes(target)) {
+        scheduleProjectionJob(String(item.key || ""), job.job_id, { notifyOnComplete: true });
+      }
       queued += 1;
     } catch (error) {
       skipped += 1;
@@ -526,6 +532,7 @@ async function attachSelectedAiMarkdown() {
   if (!selected.length) { notify("PaperFlow：请先选择一篇论文条目。"); return; }
   let created = 0;
   let current = 0;
+  const failed = [];
   for (const item of selected.slice(0, 20)) {
     try {
       const paperUid = api.paperUid(item);
@@ -534,9 +541,15 @@ async function attachSelectedAiMarkdown() {
       if (!rendered?.content) throw new Error("Core 未返回 AI Markdown");
       const result = await api.attachAiMarkdown(item, rendered.content, { filename: rendered.filename, sha256: rendered.content_sha256 });
       if (result.status === "up-to-date") current += 1; else created += 1;
-    } catch (error) { Zotero.debug?.(`PaperFlow AI Markdown attachment failed: ${error}`); }
+    } catch (error) {
+      failed.push(`${item.key}：${error.message || error}`);
+      Zotero.debug?.(`PaperFlow AI Markdown attachment failed: ${error}`);
+    }
   }
-  notify(`PaperFlow AI Markdown：${created ? `已新增 ${created} 个附件` : "没有新增附件"}${current ? `，${current} 个已是最新` : ""}。用户已有附件不会被覆盖。`);
+  const summary = [`已新增 ${created} 个附件`, `${current} 个已是最新`];
+  if (failed.length) summary.push(`${failed.length} 个失败（${failed[0]}）`);
+  if (selected.length > 20) summary.push(`剩余 ${selected.length - 20} 篇可分批处理`);
+  notify(`PaperFlow AI Markdown：${summary.join("，")}。`);
 }
 
 function loadZoteroReader() {

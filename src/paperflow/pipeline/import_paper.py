@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from paperflow.ai.edge_handoff import CapturedWebAnalysis
+from paperflow.ai.web_inputs import CapturedWebAnalysis
 from paperflow.ai.factory import make_adapter
 from paperflow.ai.providers import make_provider
 from paperflow.config import Config, ensure_layout
@@ -292,14 +292,23 @@ def import_paper(
             if value and not getattr(metadata, key):
                 setattr(metadata, key, value)
         analysis = pending_analysis()
-        targets = (
-            _analysis_targets(cfg, provider, analysis_profile, analysis_model) if run_ai else []
-        )
-        if captured_web_analysis is not None:
-            targets = targets[:1]
+        targets: list[tuple[str, str, AIProfile | None]]
+        if captured_web_analysis is not None and captured_web_analysis.result_sha256:
+            # A producer has already performed the analysis. A consumer needs neither
+            # that provider's account nor a matching local executable or profile.
+            assert provider is not None
+            targets = [(provider, "web_exchange", None)]
+        else:
+            targets = (
+                _analysis_targets(cfg, provider, analysis_profile, analysis_model) if run_ai else []
+            )
+            if captured_web_analysis is not None:
+                targets = targets[:1]
         used_provider, used_profile, _ = targets[0] if targets else ("", "", None)
         model = ""
         analyzed_at: str | None = None
+        if captured_web_analysis is not None and captured_web_analysis.analyzed_at:
+            analyzed_at = captured_web_analysis.analyzed_at
         analysis_reused = False
         failure_checkpoint = (
             json_path,
@@ -347,18 +356,25 @@ def import_paper(
                     analysis_run_id = str(uuid.uuid4())
                     selected_model = ""
                     try:
-                        if cfg.workspace is not None and profile is not None:
+                        if cfg.workspace is not None and (
+                            profile is not None or captured_web_analysis is not None
+                        ):
                             used_profile = profile_name
-                            provider_config = cfg.workspace.ai.providers[
-                                candidate_provider
-                            ]
-                            selected_model = profile.model or provider_config.model
+                            if captured_web_analysis is not None:
+                                selected_model = captured_web_analysis.model
+                            else:
+                                assert profile is not None
+                                provider_config = cfg.workspace.ai.providers[candidate_provider]
+                                selected_model = profile.model or provider_config.model
                             identity = AnalysisIdentity(
                                 provider=candidate_provider,
                                 model=selected_model,
                                 profile=profile_name,
                                 prompt_version=PROMPT_VERSION,
                                 source_content_hash=content_hash,
+                                result_sha256=(
+                                    captured_web_analysis.result_sha256 if captured_web_analysis else ""
+                                ),
                             )
                             paper_id = safe_component(
                                 (
@@ -368,7 +384,7 @@ def import_paper(
                             )
                             # The active web model depends on the account's currently visible menu.
                             stored = None
-                            if candidate_provider != "chatgpt-web":
+                            if candidate_provider != "chatgpt-web" or captured_web_analysis is not None:
                                 stored = load_reusable_analysis(
                                     cfg.root,
                                     paper_id=paper_id,
@@ -486,6 +502,9 @@ def import_paper(
             "system_content_hash": content_hash, "system_pipeline_version": "0.1.0", "system_requires_manual_review": not bool(metadata.paper_pdf_url) or bool(unmatched_topics), "system_error": "",
             "extraction": extraction,
         })
+        if captured_web_analysis is not None and captured_web_analysis.result_sha256:
+            record["ai_analysis_publisher"] = captured_web_analysis.publisher
+            record["web_result_sha256"] = captured_web_analysis.result_sha256
         if pdf_path.exists() and not reuse_local_assets:
             try:
                 refresh_record_visuals(cfg.root, record)

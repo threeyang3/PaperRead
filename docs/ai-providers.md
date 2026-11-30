@@ -4,6 +4,12 @@ PaperFlow supports `codex`, `claude`, `chatgpt-web`, `openai-api`, and determini
 one interface: availability, model listing, config validation, analysis, and
 provenance.
 
+Signed-in Gemini and DeepSeek sessions and GPT Pro producers can supply a
+versioned JSON result for the same local reading workflow. Select a staged
+PDF and prompt in the Obsidian Control Center. Any reader with the matching
+paper can then import the result from a file or a ReadPaper checkout without a
+provider login or API key. [Producer and consumer guide](web-analysis-exchange.md)
+
 Profiles independently select provider, model, timeout, reasoning effort,
 fallback, Feed reuse, and reanalysis policy for triage, full analysis, fallback
 analysis, and reanalysis. An empty model means the user's CLI default.

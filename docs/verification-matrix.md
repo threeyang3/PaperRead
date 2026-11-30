@@ -1,5 +1,13 @@
 # PaperFlow verification matrix
 
+## 2026-11-30 ReadPaper and portable web results
+
+The Windows reading Vault can open the existing ReadPaper catalog. A second
+Workspace imported the real π0.5 ChatGPT answer from a local repository file
+and reproduced its model and six analysis sections in the two reading clients.
+The portable installer now contains the matching clients and a POSIX installer.
+[Acceptance and remaining live-platform coverage](audits/readpaper-portability-2026-11-30.md)
+
 ## 2026-11-29 native full workflow
 
 - The latest remote main revision was merged and the same paper was verified
@@ -296,18 +304,13 @@ current working tree's test count.
 
 ## Portability assessment
 
-PaperFlow's Python application is distributed as a wheel and sdist, while the
-current Offline Installer Bundle and Obsidian runtime bootstrap target Windows
-x64. Moving the Workspace to another Windows machine is supported through the
-documented installer, versioned resources, migration checks, and
-`workspace export-user-data` / `workspace import-user-data`.
-
-The data model and Python package are designed to be portable, but macOS and
-Linux are not yet turnkey targets: the Obsidian plugin currently defaults to a
-Windows virtual-environment path and no platform-specific portable archives are
-built for those systems. Reproduction on any machine also requires Obsidian
-Desktop and the official Form Flow integration; Codex or Claude Code is
-optional when Mock or non-AI workflows are used.
+The current development bundle contains the Core wheel, Windows and POSIX
+installers, Obsidian ZIP, Zotero XPI and setup guides. Python 3.11+ and its
+platform-specific dependencies are separate installations. On Windows and
+macOS the Obsidian plugin discovers the Vault-local interpreter for that OS.
+Copy the private Vault, restore the Zotero library through Zotero, create a
+new environment and pair the clients with the new computer's Core.
+[Move an existing reading workspace](installation/move-workspace.md)
 
 ## Reproduction sequence
 

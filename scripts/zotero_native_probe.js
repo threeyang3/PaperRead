@@ -92,7 +92,7 @@ async function importIntoCore(window, bridge, command) {
     requireCheck(job.status === "completed" && job.provider === "mock", `Core analysis failed: ${job.error || job.status}`);
     return true;
   }, "Core analysis", 60000);
-  await command("attach-ai-markdown", "已新增 1 个附件");
+  await until(async () => (await attachments(item, ".analysis.md")).length === 1, "automatic Markdown after selected item analysis");
   await command("attach-ai-markdown", "1 个已是最新");
   requireCheck((await attachments(item, ".analysis.md")).length === 1, "Zotero Markdown attachment was duplicated");
 

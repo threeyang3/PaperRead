@@ -16,6 +16,32 @@ const fs = require("fs");
 const http = require("node:http");
 const path = require("path");
 
+const WINDOWS_VAULT_PYTHON = ".paperflow/.venv/Scripts/python.exe";
+const POSIX_VAULT_PYTHON = ".paperflow/.venv/bin/python";
+
+function installedVaultPython(root, relativePath, platform) {
+  const nativePath = platform === "win32" ? WINDOWS_VAULT_PYTHON : POSIX_VAULT_PYTHON;
+  const relative = String(relativePath || "").replaceAll("\\", "/");
+  const custom = relative && ![WINDOWS_VAULT_PYTHON, POSIX_VAULT_PYTHON].includes(relative);
+  for (const candidate of custom ? [relative, nativePath] : [nativePath]) {
+    const file = path.resolve(root, candidate);
+    const inside = path.relative(root, file);
+    if (inside && inside !== ".." && !inside.startsWith(".." + path.sep) &&
+        !path.isAbsolute(inside) && fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+  }
+  return "";
+}
+
+function resolveWorkspacePython(root, settings, platform = process.platform) {
+  const configured = String(settings.pythonExecutable || "python");
+  // An old absolute interpreter path can go stale when a vault moves. A
+  // working explicit interpreter or a command selected via PATH takes priority.
+  const absolute = path.posix.isAbsolute(configured) || path.win32.isAbsolute(configured);
+  if (settings.preferVaultPython === false &&
+      (!absolute || fs.statSync(configured, { throwIfNoEntry: false })?.isFile())) return configured;
+  return installedVaultPython(root, settings.pythonRelativePath, platform) || configured;
+}
+
 function windowsProcessTreeCommand(pid) {
   const value = Number(pid);
   if (!Number.isSafeInteger(value) || value <= 0) {
@@ -683,6 +709,22 @@ const AI_PROFILE_OPTIONS = [
   ["reanalysis", "Reanalysis"]
 ];
 
+const WEB_ANALYSIS_PROVIDERS = [
+  ["chatgpt-web", "ChatGPT"], ["gemini-web", "Gemini"], ["deepseek-web", "DeepSeek"]
+];
+
+function webAnalysisOptions() {
+  return [...WEB_ANALYSIS_PROVIDERS,
+    ["attached-edge", text("ChatGPT（已连接的 Edge）", "ChatGPT (attached Edge)")]];
+}
+
+function webProviderName(value) {
+  if (!WEB_ANALYSIS_PROVIDERS.some(([provider]) => provider === value)) {
+    throw new Error(text("请选择网页 AI", "Select a web AI provider"));
+  }
+  return value;
+}
+
 function aiProviderOptions() {
   return [
     ["codex", "Codex"],
@@ -749,6 +791,26 @@ function controlCommands(action, payload = {}) {
       if (provider !== "configured") command.push("--provider", providerName(provider));
       return [command];
     }
+    case "web-prepare":
+      if (payload.allowPdfUpload !== true) throw new Error(text("请确认此论文的 PDF 上传许可", "Confirm PDF upload permission for this paper"));
+      if (payload.provider === "attached-edge") {
+        return [["paper", "analyze", cleanText(payload.paperUid, "Paper UID", 300), "--edge-prepare", "--allow-pdf-upload"]];
+      }
+      return [["paper", "analyze", cleanText(payload.paperUid, "Paper UID", 300),
+        "--web-prepare", webProviderName(payload.provider), "--allow-pdf-upload"]];
+    case "web-result":
+      return [["paper", "analyze", cleanText(payload.paperUid, "Paper UID", 300),
+        payload.provider === "attached-edge" ? "--edge-result" : "--web-result", cleanText(payload.resultFile, "Result JSON", 4096)]];
+    case "readpaper-sync":
+      return [["readpaper", "sync", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
+        "--vault", cleanText(payload.vault, "Vault", 4096)]];
+    case "readpaper-add":
+      return [["readpaper", "add-paper", cleanText(payload.paperUid, "Paper UID", 300),
+        "--repository", cleanText(payload.repository, "ReadPaper", 4096), "--vault", cleanText(payload.vault, "Vault", 4096)]];
+    case "readpaper-import":
+      return [["readpaper", "import-analysis", cleanText(payload.paperUid, "Paper UID", 300),
+        "--provider", webProviderName(payload.provider), "--repository", cleanText(payload.repository, "ReadPaper", 4096),
+        "--vault", cleanText(payload.vault, "Vault", 4096)]];
     case "annotation-create": {
       const kind = String(payload.kind || "highlight");
       const motivation = String(payload.motivation || ANNOTATION_MOTIVATIONS[kind] || "");
@@ -1000,13 +1062,15 @@ const DEFAULT_SETTINGS = {
   },
   pythonExecutable: "python",
   preferVaultPython: true,
-  pythonRelativePath: ".paperflow/.venv/Scripts/python.exe",
+  pythonRelativePath: "",
   controlCenter: {
     paperValue: "",
     paperPriority: 3,
     paperUseAi: true,
     analyzePaperUid: "",
     analyzeProvider: "configured",
+    webProvider: "chatgpt-web",
+    readpaperRepository: "",
     aiProfile: "full_analysis",
     aiProvider: "codex",
     aiModel: "",
@@ -1752,16 +1816,7 @@ class PaperFlowAutomationPlugin extends Plugin {
     }
 
     const root = this.vaultRoot();
-    const vaultPython = path.resolve(root, this.settings.pythonRelativePath);
-    const relativePython = path.relative(root, vaultPython);
-    const validVaultPython =
-      !relativePython.startsWith("..") &&
-      !path.isAbsolute(relativePython) &&
-      fs.existsSync(vaultPython);
-    const python =
-      this.settings.preferVaultPython && validVaultPython
-        ? vaultPython
-        : String(this.settings.pythonExecutable || "python");
+    const python = resolveWorkspacePython(root, this.settings);
     const source = "";
 
     this.runningJob = kind;
@@ -1866,16 +1921,7 @@ class PaperFlowAutomationPlugin extends Plugin {
       return { code: 75, stdout: "", stderr: message };
     }
     const root = this.vaultRoot();
-    const vaultPython = path.resolve(root, this.settings.pythonRelativePath);
-    const relativePython = path.relative(root, vaultPython);
-    const validVaultPython =
-      !relativePython.startsWith("..") &&
-      !path.isAbsolute(relativePython) &&
-      fs.existsSync(vaultPython);
-    const python =
-      options.pythonOverride || (this.settings.preferVaultPython && validVaultPython
-        ? vaultPython
-        : String(this.settings.pythonExecutable || "python"));
+    const python = options.pythonOverride || resolveWorkspacePython(root, this.settings);
     const source = "";
     const started = Date.now();
     const output = [];
@@ -2209,11 +2255,7 @@ class PaperFlowSetupModal extends Modal {
     this.plugin = plugin;
     this.stage = "environment";
     this.probe = probeSetupRuntime;
-    const local = path.resolve(plugin.vaultRoot(), plugin.settings.pythonRelativePath);
-    const relative = path.relative(plugin.vaultRoot(), local);
-    const safeLocal = !relative.startsWith("..") && !path.isAbsolute(relative);
-    this.python = safeLocal && fs.existsSync(local) && fs.statSync(local).isFile()
-      ? local : plugin.settings.pythonExecutable || "python";
+    this.python = resolveWorkspacePython(plugin.vaultRoot(), plugin.settings);
     this.busy = false;
     this.closed = false;
     this.message = "";
@@ -2261,6 +2303,13 @@ class PaperFlowSetupModal extends Modal {
     return core;
   }
 
+  rememberPython() {
+    const settings = this.plugin.settings;
+    const local = installedVaultPython(this.plugin.vaultRoot(), settings.pythonRelativePath, process.platform);
+    settings.preferVaultPython = Boolean(local && path.resolve(this.python) === local);
+    settings.pythonExecutable = settings.preferVaultPython ? "python" : this.python;
+  }
+
   async initialize() {
     // Persist the safe first-run default before starting a write operation.
     // Closing the modal or app must not leave a new vault's scheduler enabled.
@@ -2270,8 +2319,7 @@ class PaperFlowSetupModal extends Modal {
     }
     this.result = await this.command("onboard-apply", { digest: this.plan.digest });
     if (this.result.errors?.length) throw new Error(this.result.errors.join("\n"));
-    this.plugin.settings.pythonExecutable = this.python;
-    this.plugin.settings.preferVaultPython = false;
+    this.rememberPython();
     if (this.result.initialized) this.plugin.settings.enabled = false;
     await this.plugin.loadWorkspaceTimezone();
     await this.plugin.saveSettings();
@@ -2330,7 +2378,8 @@ class PaperFlowSetupModal extends Modal {
       input.addEventListener("input", () => { this.python = input.value.trim(); });
       this.button(el, text("检测并预览", "Check and preview"), () => this.preview(), true);
       el.createEl("p", { text: text("尚未安装 Core？安装发行包后，回到这里重新检测。两个插件本身不包含 Python 与 AI 服务。", "Install the Core release first if needed. The plugins do not bundle Python or an AI service.") });
-      el.createEl("a", { text: text("打开 Core 安装说明", "Core installation guide"), attr: { href: "https://github.com/threeyang3/PaperRead/blob/main/docs/installation/windows.md" } });
+      const guide = { win32: "windows", darwin: "macos", linux: "linux" }[process.platform] || "linux";
+      el.createEl("a", { text: text("打开 Core 安装说明", "Core installation guide"), attr: { href: `https://github.com/threeyang3/PaperRead/blob/main/docs/installation/${guide}.md` } });
     } else if (this.stage === "preview") {
       el.createEl("h3", { text: text("确认初始化内容", "Review initialization") });
       el.createEl("p", { text: text(`将创建 ${this.plan.changes.length} 项配置、模板、Base 和入门页。保留已有笔记；执行前备份配置。`, `Create ${this.plan.changes.length} configuration, template, Base and welcome files. Existing notes stay intact; configuration is backed up first.`) });
@@ -2358,8 +2407,7 @@ class PaperFlowSetupModal extends Modal {
       el.createEl("p", { text: text("手动录入请安装并启用 Form Flow；PDF++ 可选，用于 Obsidian PDF 选区标注。", "Install and enable Form Flow for manual entry. PDF++ is optional for PDF selection annotations.") });
       this.button(el, text("准备手动录入表单", "Prepare manual entry form"), () => this.prepareForm());
       this.button(el, text("配置 AI / 导入论文", "Configure AI / import papers"), async () => {
-        this.plugin.settings.pythonExecutable = this.python;
-        this.plugin.settings.preferVaultPython = false;
+        this.rememberPython();
         await this.plugin.saveSettings();
         await this.plugin.activateControlCenter(); this.close();
       }, true);
@@ -2510,6 +2558,22 @@ class PaperFlowControlCenterView extends ItemView {
     setIcon(button, icon);
     button.createSpan({ text: label });
     button.addEventListener("click", () => {
+      if (action === "web-prepare") {
+        const request = payload();
+        const provider = webAnalysisOptions().find(([name]) => name === request.provider)?.[1];
+        if (!String(request.paperUid || "").trim() || !provider) {
+          new Notice(text("请填写 Paper UID 并选择网页 AI。", "Enter a Paper UID and select a web AI."));
+          return;
+        }
+        new PaperFlowConfirmModal(this.app, {
+          title: text(`允许将此论文交给 ${provider}？`, `Allow sharing this paper with ${provider}?`),
+          body: text(`PaperFlow 会为 ${request.paperUid} 暂存 PDF 和提示词，供已登录的网页会话使用。`,
+            `PaperFlow will stage the PDF and prompt for ${request.paperUid} for use in a signed-in web session.`),
+          confirmLabel: text("允许并准备文件", "Allow and stage files"),
+          onConfirm: () => this.plugin.runControlAction(action, { ...request, allowPdfUpload: true })
+        }).open();
+        return;
+      }
       if (action === "git-push" || action === "update-apply") {
         const update = action === "update-apply";
         new PaperFlowConfirmModal(this.app, {
@@ -2543,7 +2607,7 @@ class PaperFlowControlCenterView extends ItemView {
         }).open();
         return;
       }
-      void this.plugin.runControlAction(action, payload());
+      void this.plugin.runControlAction(action, payload()).catch(() => {});
     });
     return button;
   }
@@ -3001,7 +3065,6 @@ class PaperFlowControlCenterView extends ItemView {
       badge.createEl("strong", { text: value });
     }
 
-    this.renderAutomationOrchestrator(container);
     this.renderTaskShelf(container);
 
     const quick = container.createDiv({ cls: "paperflow-quick-strip" });
@@ -3075,6 +3138,7 @@ class PaperFlowControlCenterView extends ItemView {
         "Feed subscriptions, publishing, migration, and maintenance"
       )
     });
+    this.renderAutomationOrchestrator(advanced);
     const advancedGrid = advanced.createDiv({
       cls: "paperflow-control-grid"
     });
@@ -3166,6 +3230,39 @@ class PaperFlowControlCenterView extends ItemView {
       "activity",
       "status"
     );
+    const web = body.createEl("details");
+    web.createEl("summary", { text: text("网页 AI 与 ReadPaper 仓库", "Web AI and ReadPaper repository") });
+    this.selectInput(web, "webProvider", text("网页 AI / 回传方式", "Web AI / result format"), webAnalysisOptions());
+    const paper = () => ({
+      paperUid: String(this.control().analyzePaperUid || "").trim(), provider: this.control().webProvider
+    });
+    web.createEl("p", { text: text(
+      "将暂存文件交给桌面 Agent。写回带 Edge 任务编号的回包请选择「ChatGPT（已连接的 Edge）」。其他三项使用可存入 ReadPaper 的通用格式。",
+      "Give the staged files to your desktop agent. Choose ChatGPT (attached Edge) for replies with an Edge job ID. The other three choices use the portable ReadPaper format."
+    ) });
+    this.button(this.buttonRow(web), text("准备本篇 PDF 和提示词", "Stage this PDF and prompt"), "file-up", "web-prepare", paper);
+    const result = this.label(web, text("网页回传 JSON 文件路径", "Returned JSON file path")).label.createEl("input");
+    result.type = "text";
+    this.button(this.buttonRow(web), text("校验并写回本篇论文", "Validate and apply to this paper"), "file-check", "web-result",
+      () => ({ ...paper(), resultFile: result.value }));
+    this.textInput(web, "readpaperRepository", text("本机 ReadPaper 仓库目录", "Local ReadPaper repository"), "",
+      { description: text("从目录复制 Paper UID，可把归档 PDF 加入当前库，再导入网页分析。",
+        "Copy a Paper UID from the catalog to add the archived PDF to this vault and import its web analysis.") });
+    const repo = () => ({ repository: this.control().readpaperRepository, vault: this.plugin.vaultRoot() });
+    const actionsRepo = this.buttonRow(web);
+    const sync = actionsRepo.createEl("button", { cls: "paperflow-action", text: text("同步并打开论文目录", "Sync and open paper catalog") });
+    sync.addEventListener("click", async () => {
+      try {
+        const run = await this.plugin.runControlAction("readpaper-sync", repo());
+        if (run.code !== 0) return;
+        const { index_path } = JSON.parse(run.stdout);
+        if (index_path) await this.app.workspace.openLinkText(index_path, "", true);
+      } catch (error) { new Notice(String(error.message || error)); }
+    });
+    this.button(actionsRepo, text("从档案加入这篇论文", "Add this archived paper"), "file-plus", "readpaper-add",
+      () => ({ ...paper(), ...repo() }));
+    this.button(actionsRepo, text("导入本篇仓库分析", "Import this paper’s repository analysis"), "file-down", "readpaper-import",
+      () => ({ ...paper(), ...repo(), provider: this.control().webProvider === "attached-edge" ? "chatgpt-web" : this.control().webProvider }));
   }
 
   renderAiCard(grid) {
@@ -3707,6 +3804,7 @@ class PaperFlowAutomationSettingTab extends PluginSettingTab {
 
 module.exports = PaperFlowAutomationPlugin;
 module.exports.__test = {
+  resolveWorkspacePython,
   probeSetupRuntime,
   PaperFlowSetupModal,
   PAPER_PROPERTY_LABELS_ZH,

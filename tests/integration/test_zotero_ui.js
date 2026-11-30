@@ -73,6 +73,17 @@ async function main() {
   assert.equal(columns[0].dataProvider({ key: "A" }), "已完成");
   assert.equal(published.length, 1);
   assert.equal(published[0].key, "A");
+  ui.statusProvider = async () => ({
+    linked: true, mapping: { status: "complete", ai: "旧状态", analysis_model: "old-model" },
+    analysis_status: "complete", analysis_provider: "chatgpt-web", analysis_model: "gpt-6-2-thinking"
+  });
+  await ui.refreshItem("B");
+  assert.equal(columns[0].dataProvider({ key: "B" }), "已完成");
+  assert.equal(ui._value("B", "analysis_model"), "gpt-6-2-thinking");
+  assert.equal(ui._value("B", "analysis_provider"), "chatgpt-web");
+  ui.statusProvider = async () => ({ linked: true, mapping: { status: "complete" }, analysis_status: "not-analyzed" });
+  await ui.refreshItem("B");
+  assert.equal(columns[0].dataProvider({ key: "B" }), "待分析");
   ui.stop();
   console.log("PaperFlow Zotero UI adapter tests passed");
 }

@@ -49,9 +49,9 @@ Community, and Publish Contributions. The reading workspace arranges the PDF,
 private Annotation index, private Review, and read-only Community Note. These
 entrances do not imply that Agent settings follow collection or analysis.
 
-Above the task shelf, the automation orchestrator presents three independent
-tracks: enabled-source synchronization, confirmation-authorized source-host
-publishing, and release discovery/verified staging. Each track shows its
+Expand **Advanced tools** below the reading and analysis tasks to manage
+enabled-source synchronization, source-host publishing, and release discovery
+and staging. Each automation track shows its
 interval and most recent run. Applying a staged update still requires a
 dedicated confirmation.
 
@@ -71,6 +71,11 @@ interval, or request an immediate sync. Changes are shared with
   and optional immediate AI analysis.
 - **Analyze a paper:** reanalyze an imported Paper UID using the saved Agent
   configuration or an explicitly selected provider.
+  Expand **Web AI and ReadPaper repository** to stage a single PDF for a
+  signed-in ChatGPT, Gemini, or DeepSeek web session, or apply the returned
+  JSON. For a job-bound ChatGPT reply from an attached Edge session, select
+  **ChatGPT (attached Edge)** for preparation and return. The same panel opens the local ReadPaper catalog, imports an archived
+  PDF by UID, and consumes a result already saved by the selected provider.
 - **Agent settings:** choose the profile, Codex/Claude/ChatGPT Web/OpenAI-compatible API/Mock provider, model,
   Codex reasoning effort, timeout, fallback, Feed-analysis reuse, and
   reanalysis policy. Saving is one atomic backend operation and never reads or

@@ -21,7 +21,7 @@ async function main() {
   };
   const reader = new readerSandbox.PaperFlowReaderIntegration(zotero, {
     clientProvider: () => ({
-      itemWorkspace: async () => ({ ok: true, item_key: "ITEM0001", paper: { paper_uid: "arxiv:2504.16054", paper_title_display: "π₀.₅" }, analysis: { status: "complete" } }),
+      itemWorkspace: async () => ({ ok: true, item_key: "ITEM0001", paper: { paper_uid: "arxiv:2504.16054", paper_title_display: "π₀.₅" }, analysis: { status: "complete", provider: "chatgpt-web", model: "gpt-6-2-thinking" } }),
     }),
   });
   assert.equal(JSON.stringify(reader.capabilities()), JSON.stringify({ publicReader: true, itemSelection: true, itemPane: false }));
@@ -30,6 +30,10 @@ async function main() {
   const state = await reader.refresh("ITEM0001");
   assert.equal(state.paper.paper_title_display, "π₀.₅");
   reader.render(); // Safe no-op without a DOM container.
+  const rows = [];
+  const doc = { createElement: () => ({ append(...nodes) { rows.push(nodes.map(node => node.textContent)); } }) };
+  reader.mount({ ownerDocument: doc, append() {}, appendChild() {} });
+  assert.ok(rows.some(([label, value]) => label === "模型" && value === "gpt-6-2-thinking"));
 
   const fallback = new readerSandbox.PaperFlowReaderIntegration({
     getMainWindow: () => ({ ZoteroPane: { getSelectedItems: () => [selected], selectItem: () => {} } }),

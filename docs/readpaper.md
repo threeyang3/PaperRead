@@ -1,0 +1,33 @@
+# 在本机阅读 ReadPaper 档案
+
+ReadPaper 是论文档案。它用 `paper_uid` 关联目录、原文、中文精读和历次讨论。PaperFlow 在本机读取这个目录，并将选定论文与 Obsidian 和 Zotero 关联。初次使用时，将档案检出到 Vault 之外的目录。[公共论文档案](https://github.com/threeyang3/ReadPaper)
+
+```sh
+git clone https://github.com/threeyang3/ReadPaper.git ReadPaper
+```
+
+## 打开已有精读和讨论
+
+在 Obsidian 控制中心打开 **网页 AI 与 ReadPaper 仓库**，选择本机 checkout 并打开目录。也可以运行下面的命令。
+
+```text
+paperflow readpaper sync --repository "<ReadPaper checkout>" --vault "<Vault>"
+```
+
+新目录位于 Vault 配置的 Dashboard 文件夹，文件名为 `ReadPaper.md`。每篇有精读、讨论和原文入口。有归档 PDF 时，PaperFlow 核验文件头与目录中的 SHA-256，再提供本地 PDF 链接。已有相同 UID 的本机论文会出现 Paper Hub 链接。有些条目仅保存来源链接或摘要阅读记录，目录按档案声明单独展示 PDF 状态和解读范围。
+
+Git 更新 checkout 后重新同步即可刷新目录。在另一台电脑重新选择该机的 checkout 可以重建本地链接。若编辑过生成的目录，先将个人版本另存，PaperFlow 会保留已有编辑。
+
+## 将归档 PDF 加入阅读库
+
+例如档案中的 Active 6D Pose Estimation 收录了可校验的 arXiv v2 原文。选择它的 UID 并点击 **从档案加入这篇论文**，或运行下面的命令。
+
+```text
+paperflow readpaper add-paper arxiv:2503.03726 --repository "<ReadPaper checkout>" --vault "<Vault>"
+```
+
+PaperFlow 使用已有 PDF 建立本机论文和 Paper Hub，保留来源的版本与哈希。重复选取同一版本可复用现有论文。Zotero 可通过 PaperFlow 的 Core 导入命令打开该 UID，继续阅读和标注。`link-only` 或 `missing` 条目可直接看已有笔记；要做全文分析，先通过通常的论文导入流程取得对应版本的 PDF。
+
+## 消费网页分析
+
+生产者可以是具有相应网页和仓库权限的 GPT Pro 插件，也可以是网页会话。目标论文目录下的 `notes/paperflow/<provider>.json` 存放标准回传。阅读端选择同一论文和提供方，点 **导入本篇仓库分析**。PaperFlow 会校验协议、UID、版本、PDF 哈希和模型，再更新本机的当前分析。Zotero 可从同一条目的 PaperFlow 菜单附加当前 AI Markdown。旧档案里的精读和讨论可继续阅读，无须转换。[生产者提示词、三种网页来源与结果协议](web-analysis-exchange.md)
