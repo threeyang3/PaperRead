@@ -1199,16 +1199,34 @@ async function main() {
   assert.equal(plugin.activeChild, null);
   assert.equal(plugin.settings.runtime.activeJob, null);
 
-  const bounded = await plugin.spawnPaperFlow(
-    process.execPath,
-    "",
-    childRoot,
-    [
-      "-e",
-      "process.stdout.write('token=abcdefghijklmnop\\n' + 'x'.repeat(24000))"
-    ],
-    { action: "bounded-output", timeoutSeconds: 5 }
-  );
+  const createLogStream = fs.createWriteStream;
+  let logStream;
+  let bounded;
+  try {
+    fs.createWriteStream = (...args) => {
+      logStream = createLogStream(...args);
+      const end = logStream.end.bind(logStream);
+      // Make the final flush asynchronous even on fast local filesystems.
+      logStream.end = (...endArgs) => {
+        setImmediate(() => end(...endArgs));
+        return logStream;
+      };
+      return logStream;
+    };
+    bounded = await plugin.spawnPaperFlow(
+      process.execPath,
+      "",
+      childRoot,
+      [
+        "-e",
+        "process.stdout.write('token=abcdefghijklmnop\\n' + 'x'.repeat(24000))"
+      ],
+      { action: "bounded-output", timeoutSeconds: 5 }
+    );
+    assert.equal(logStream.writableFinished, true, "job completed before the log finished");
+  } finally {
+    fs.createWriteStream = createLogStream;
+  }
   assert.ok(bounded.stdout.length <= 16000);
   const fullLog = fs.readFileSync(bounded.logPath, "utf8");
   assert.match(fullLog, /token=\[REDACTED\]/);

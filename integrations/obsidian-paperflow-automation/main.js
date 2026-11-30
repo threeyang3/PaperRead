@@ -2024,6 +2024,10 @@ class PaperFlowAutomationPlugin extends Plugin {
         encoding: "utf8",
         flags: "a"
       });
+      const logClosed = new Promise(done => {
+        log.once("error", done);
+        log.once("close", () => done());
+      });
       let child;
       try {
         child = spawn(python, args, {
@@ -2090,30 +2094,10 @@ class PaperFlowAutomationPlugin extends Plugin {
           force: true
         });
       }, Math.max(1, timeoutSeconds * 1000));
-      const clearActive = () => {
+      const finish = async (error, code, signal) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
-        log.end();
-        if (this.activeChild === child) {
-          this.activeChild = null;
-          this.activeJob = null;
-          this.settings.runtime.activeJob = null;
-        }
-      };
-      child.once("error", (error) => {
-        if (settled) return;
-        settled = true;
-        const stdoutTail = stdoutRedactor.flush();
-        const stderrTail = stderrRedactor.flush();
-        stdout = append(stdout, stdoutTail);
-        stderr = append(stderr, stderrTail);
-        writeLog("stdout", stdoutTail);
-        writeLog("stderr", stderrTail);
-        clearActive();
-        reject(error);
-      });
-      child.once("close", (code, signal) => {
-        if (settled) return;
-        settled = true;
         const stdoutTail = stdoutRedactor.flush();
         const stderrTail = stderrRedactor.flush();
         stdout = append(stdout, stdoutTail);
@@ -2121,7 +2105,17 @@ class PaperFlowAutomationPlugin extends Plugin {
         writeLog("stdout", stdoutTail);
         writeLog("stderr", stderrTail);
         const abortReason = this.activeJobAbortReason;
-        clearActive();
+        log.end();
+        const logError = await logClosed;
+        if (this.activeChild === child) {
+          this.activeChild = null;
+          this.activeJob = null;
+          this.settings.runtime.activeJob = null;
+        }
+        if (error || logError) {
+          reject(error || logError);
+          return;
+        }
         const exitCode = abortReason === "timeout"
           ? 124
           : abortReason
@@ -2137,7 +2131,9 @@ class PaperFlowAutomationPlugin extends Plugin {
           abortReason,
           logPath
         });
-      });
+      };
+      child.once("error", error => finish(error));
+      child.once("close", (code, signal) => finish(null, code, signal));
     });
   }
 }
