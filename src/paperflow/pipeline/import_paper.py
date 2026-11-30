@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from paperflow.ai.edge_handoff import CapturedWebAnalysis
 from paperflow.ai.factory import make_adapter
 from paperflow.ai.providers import make_provider
 from paperflow.config import Config, ensure_layout
@@ -175,6 +176,7 @@ def import_paper(
     metadata_override: PaperMetadata | None = None,
     reuse_local_assets: bool = False,
     user_intent: ImportUserIntent | None = None,
+    captured_web_analysis: CapturedWebAnalysis | None = None,
 ) -> dict[str, Any]:
     ensure_layout(cfg)
     db = Database(cfg.root / ".paperflow/state/paperflow.db")
@@ -256,12 +258,16 @@ def import_paper(
                     f"Local paper record is missing: {json_path}"
                 )
             existing_record = json.loads(json_path.read_text(encoding="utf-8"))
+            if captured_web_analysis is not None:
+                pdf_path = captured_web_analysis.pdf.path
             if not pdf_path.exists():
                 raise FileNotFoundError(
                     f"Local PDF is missing: {pdf_path}"
                 )
-            content_hash = existing_record.get("system_content_hash") or sha256_bytes(
-                pdf_path.read_bytes()
+            content_hash = (
+                captured_web_analysis.pdf.sha256
+                if captured_web_analysis is not None
+                else existing_record.get("system_content_hash") or sha256_bytes(pdf_path.read_bytes())
             )
             if text_path.exists():
                 extraction = existing_record.get("extraction") or {
@@ -289,9 +295,12 @@ def import_paper(
         targets = (
             _analysis_targets(cfg, provider, analysis_profile, analysis_model) if run_ai else []
         )
+        if captured_web_analysis is not None:
+            targets = targets[:1]
         used_provider, used_profile, _ = targets[0] if targets else ("", "", None)
         model = ""
         analyzed_at: str | None = None
+        analysis_reused = False
         failure_checkpoint = (
             json_path,
             metadata.model_dump(mode="json")
@@ -367,12 +376,17 @@ def import_paper(
                                     identity=identity,
                                 )
                             if stored is None:
-                                adapter = make_provider(
-                                    candidate_provider, cfg.root, provider_config
-                                )
-                                result = adapter.analyze(metadata, text_path, profile)
-                                if adapter.actual_model:
-                                    selected_model = adapter.actual_model
+                                if captured_web_analysis is None:
+                                    adapter = make_provider(
+                                        candidate_provider, cfg.root, provider_config
+                                    )
+                                    result = adapter.analyze(metadata, text_path, profile)
+                                    actual_model = adapter.actual_model
+                                else:
+                                    result = captured_web_analysis.analysis
+                                    actual_model = captured_web_analysis.model
+                                if actual_model:
+                                    selected_model = actual_model
                                     identity = identity.model_copy(update={"model": selected_model})
                                     stored = load_reusable_analysis(
                                         cfg.root,
@@ -382,6 +396,7 @@ def import_paper(
                                     )
                             if stored is not None:
                                 analysis = stored["analysis"]
+                                analysis_reused = True
                                 analyzed_at = str(
                                     stored.get("analyzed_at")
                                     or analysis.get("ai_analyzed_at")
@@ -490,18 +505,16 @@ def import_paper(
         if unmatched_topics:
             review_path = cfg.path("manual_review_folder") / f"{safe_slug(metadata.paper_uid)}-topics.md"
             atomic_write(review_path, "---\ntype: paper-topic-review\npaper_uid: " + metadata.paper_uid + "\nstatus: pending\ncreated_at: " + iso_utc() + "\n---\n\n# Topic 人工审核\n\n以下 AI 候选主题未自动创建：\n\n" + "\n".join(f"- {value}" for value in unmatched_topics) + "\n")
+        existing_frontmatter: dict[str, Any] = {}
         if note_path.exists():
             existing_frontmatter, _ = read_note(note_path)
-            for key, value in existing_frontmatter.items():
-                if key.startswith("user_"):
-                    record[key] = value
             if existing_frontmatter.get("system_imported_at"):
                 record["system_imported_at"] = existing_frontmatter["system_imported_at"]
         # The aggregate compatibility record is persisted after rendering, so
         # merge the durable user sidecar into the caller-owned record here.
         # render_paper also merges it for the Markdown projection, but its
         # local mapping must not be relied on to update this JSON projection.
-        record.update(merge_user_data(cfg.root, record))
+        record.update(merge_user_data(cfg.root, record, existing_frontmatter))
         record["note_path"] = note_path.relative_to(cfg.root).as_posix()
         record["json_path"] = json_path.relative_to(cfg.root).as_posix()
         if cfg.workspace is not None:
@@ -547,7 +560,15 @@ def import_paper(
             text_path.unlink(missing_ok=True)
         db.set_import_job(job_id, paper_uid, "completed", "completed")
         logger.info("Paper import completed", extra={"run_id": job_id, "paper_uid": paper_uid, "stage": "completed"})
-        return {"status": "updated" if decision.action == "update" else "imported", "paper_uid": metadata.paper_uid, "note_path": record["note_path"], "record": record}
+        payload = {
+            "status": "updated" if decision.action == "update" else "imported",
+            "paper_uid": metadata.paper_uid,
+            "note_path": record["note_path"],
+            "record": record,
+        }
+        if captured_web_analysis is not None:
+            payload["analysis_reused"] = analysis_reused
+        return payload
     except Exception as exc:
         if failure_checkpoint is not None and not preserve_existing_record:
             checkpoint_path, checkpoint = failure_checkpoint

@@ -19,11 +19,23 @@ never opens, copies, or rewrites Codex/Claude credential files or global
 configuration. Only staged metadata and selected paper text are given to an AI
 process.
 
-`chatgpt-web` is a separate, consent-gated browser Provider. It drives a
-Vault-external dedicated Edge profile with Playwright, uploads only a staged
-PDF copy, selects the strongest recognizable visible model, validates
-`paper-analysis-v3`, and pauses for user takeover rather than guessing when
-login, CAPTCHA, or the model menu is incompatible.
+`chatgpt-web` supports a handoff to an existing signed-in Edge session attached
+to Codex desktop. The normal paper command stages the PDF and `paper-analysis-v3`
+prompt after you explicitly approve the upload.
+
+```text
+paperflow paper analyze arxiv:2504.16054 --edge-prepare --allow-pdf-upload --vault <vault>
+paperflow paper analyze arxiv:2504.16054 --edge-result <result.json> --vault <vault>
+```
+
+Between these calls, the Codex desktop Edge extension uploads the staged copy
+and captures the completed ChatGPT response and observed model. PaperFlow
+validates the result before writing the analysis and its provenance. See the
+[workflow and privacy guide](ChatGPT网页分析与隐私.md) for the result format.
+
+The `chatgpt-web` provider also supports the Vault-external dedicated Edge
+profile with Playwright. That route uses its saved upload consent and pauses
+when sign-in, CAPTCHA, or the model menu needs attention.
 
 Tool access is a fixed safety contract rather than an arbitrary user setting:
 Codex runs with `--sandbox read-only`, while Claude runs with `--tools ""`.

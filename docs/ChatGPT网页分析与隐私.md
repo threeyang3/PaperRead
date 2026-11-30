@@ -1,6 +1,28 @@
 # ChatGPT 网页分析与隐私
 
-`chatgpt-web` 与 OpenAI API 是两个独立 Provider。PaperFlow 使用本机 Playwright 和 Microsoft Edge，不读取或保存账号密码。
+`chatgpt-web` 与 OpenAI API 是两个独立 Provider。网页分析使用 Edge 中的 ChatGPT 会话。
+
+## 在现有 Edge 会话中分析已入库的论文
+
+先将已登录 ChatGPT 的 Edge 通过官方 ChatGPT 扩展连接到 Codex 桌面端，并允许该扩展访问文件 URL。准备命令中的 `--allow-pdf-upload` 为本次上传提供明确授权。
+
+```powershell
+paperflow paper analyze arxiv:2504.16054 --edge-prepare --allow-pdf-upload --vault <Vault 路径>
+```
+
+命令返回 `awaiting-browser` 状态、`job_id`、`pdf_path`、`prompt_path` 和 `pdf_sha256`。Codex 在已连接的 Edge 中上传 `pdf_path` 指向的暂存副本，提交 `prompt_path` 中的提示词，等回复完成后确认网页显示的实际模型。
+
+在暂存目录中保存 UTF-8 的结果文件。`job_id` 对应本次准备命令，`conversation_url` 是这次分析的 ChatGPT 会话地址，`model` 是网页实际显示的模型，`response` 是网页回复 JSON 的字符串。
+
+```powershell
+paperflow paper analyze arxiv:2504.16054 --edge-result <结果文件路径> --vault <Vault 路径>
+```
+
+提交结果后，PaperFlow 校验输入身份、JSON 和文本质量，再写入分析及模型信息。Edge 只接触暂存附件和提示词，论文库的写回由 PaperFlow 执行。已有登录态下，网页操作可以在后台完成。
+
+## 使用独立 Edge 配置
+
+通过 `--provider chatgpt-web` 直接分析时，PaperFlow 使用本机 Playwright 和独立 Edge 配置。
 
 - 登录态位于 Vault 外的 `%LOCALAPPDATA%\PaperFlow\ChatGPTWeb`。
 - 浏览器只由 PaperFlow 选择并上传 `.paperflow/runtime/staging/<run_id>/paper.pdf`。

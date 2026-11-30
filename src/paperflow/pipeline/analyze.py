@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 from typing import Any
+from paperflow.ai.edge_handoff import CapturedWebAnalysis
 from paperflow.config import Config
 from paperflow.models import PaperMetadata
 from paperflow.paths.service import vault_paper_record_path
@@ -15,6 +16,7 @@ def analyze_uid(
     *,
     analysis_profile: str | None = None,
     analysis_model: str | None = None,
+    captured_web_analysis: CapturedWebAnalysis | None = None,
 ):
     if cancellation_token is not None:
         cancellation_token.raise_if_cancelled()
@@ -41,6 +43,7 @@ def analyze_uid(
         analysis_model=analysis_model,
         metadata_override=metadata,
         reuse_local_assets=True,
+        captured_web_analysis=captured_web_analysis,
         topic=str(retry_context.get("topic_hint") or ""),
         import_method=str(
             retry_context.get("import_method") or record.get("system_import_method") or "manual"

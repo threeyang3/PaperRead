@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from paperflow.ai.edge_handoff import load_edge_reply, prepare_edge_analysis
 from paperflow.config import Config, ensure_layout, load_config
 from paperflow.data.user_store import (
     merge_user_data,
@@ -20,7 +21,8 @@ from paperflow.paths.service import vault_paper_record_path
 from paperflow.pipeline.analyze import analyze_uid
 from paperflow.pipeline.import_paper import ImportUserIntent, import_paper
 from paperflow.pipeline.render import render_uid
-from paperflow.utils import atomic_json, safe_slug
+from paperflow.utils import atomic_json, safe_slug, sha256_bytes
+from paperflow.workspace import ProviderConfig
 
 
 @dataclass(frozen=True)
@@ -220,6 +222,44 @@ class PaperApplicationService:
         provider: str | None = None,
     ) -> dict[str, Any]:
         return self.analyze(paper_uid, provider=provider).to_dict()
+
+    def _edge_provider(self) -> ProviderConfig:
+        workspace = self.config.workspace
+        if workspace is None or "chatgpt-web" not in workspace.ai.providers:
+            raise ValueError("The attached Edge workflow requires a Workspace with chatgpt-web")
+        return workspace.ai.providers["chatgpt-web"]
+
+    def prepare_edge(
+        self, paper_uid: str, *, allow_pdf_upload: bool = False
+    ) -> dict[str, Any]:
+        if not (self._edge_provider().allow_pdf_upload or allow_pdf_upload):
+            raise PermissionError("PDF upload requires explicit --allow-pdf-upload consent")
+        with pipeline_lock(self.config.root):
+            return prepare_edge_analysis(self.config.root, paper_uid)
+
+    def complete_edge(self, paper_uid: str, result_path: Path) -> OperationResult:
+        self._edge_provider()
+        with pipeline_lock(self.config.root):
+            captured, reply, directory = load_edge_reply(self.config.root, paper_uid, result_path)
+            receipt_path = directory / "receipt.json"
+            receipt = {
+                "conversation_url": reply.conversation_url,
+                "model": captured.model,
+                "response_sha256": sha256_bytes(reply.response.encode("utf-8")),
+            }
+            if receipt_path.exists():
+                if json.loads(receipt_path.read_text(encoding="utf-8")) != receipt:
+                    raise ValueError("This Edge analysis job already accepted a different reply")
+            else:
+                atomic_json(receipt_path, receipt)
+            payload = analyze_uid(
+                self.config,
+                paper_uid,
+                "chatgpt-web",
+                analysis_model=captured.model,
+                captured_web_analysis=captured,
+            )
+        return self._operation_result(payload)
 
     def refresh(self, paper_uid: str) -> OperationResult:
         record = json.loads(self._record_path(paper_uid).read_text(encoding="utf-8"))

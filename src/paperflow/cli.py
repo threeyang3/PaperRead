@@ -2238,8 +2238,30 @@ def paper_analyze(
     paper_uid: str,
     provider: str | None = typer.Option(None, "--provider"),
     vault: Path | None = typer.Option(None, "--vault"),
+    edge_prepare: bool = typer.Option(
+        False, "--edge-prepare", help="Stage one PDF for the connected Edge browser."
+    ),
+    edge_result: Path | None = typer.Option(
+        None, "--edge-result", help="Apply a captured Edge reply envelope."
+    ),
+    allow_pdf_upload: bool = typer.Option(
+        False, "--allow-pdf-upload", help="Approve the PDF upload for this Edge job."
+    ),
 ):
-    _echo_json(_paper_analyze_impl(paper_uid, provider, vault))
+    if not edge_prepare and edge_result is None and not allow_pdf_upload:
+        _echo_json(_paper_analyze_impl(paper_uid, provider, vault))
+        return
+    if edge_prepare and edge_result is not None:
+        raise typer.BadParameter("Use --edge-prepare or --edge-result, not both.")
+    if allow_pdf_upload and not edge_prepare:
+        raise typer.BadParameter("--allow-pdf-upload applies to --edge-prepare.")
+    if provider not in {None, "chatgpt-web"}:
+        raise typer.BadParameter("The attached Edge workflow uses chatgpt-web.")
+    service = PaperApplicationService(vault)
+    if edge_result is None:
+        _echo_json(service.prepare_edge(paper_uid, allow_pdf_upload=allow_pdf_upload))
+    else:
+        _echo_json(service.complete_edge(paper_uid, edge_result).to_dict())
 
 
 @paper_app.command("render")
