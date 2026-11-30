@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from zotero_native_e2e import EXPECTED_MODEL, PROFILE_MARKER, ROOT, ZOTERO_UID
@@ -48,6 +49,48 @@ def install_plugin(archive, vault):
     return manifest["version"]
 
 
+def stage_probe(vault, options):
+    probe_id = "paperflow-native-smoke"
+    probe = vault / ".obsidian/plugins" / probe_id
+    probe.mkdir()
+    write_json(
+        probe / "manifest.json",
+        {
+            "id": probe_id,
+            "name": "PaperFlow native smoke",
+            "version": "1.0.0",
+            "minAppVersion": "1.12.7",
+            "author": "PaperFlow",
+            "description": "Check one Zotero fixture in the hosted runner.",
+            "isDesktopOnly": True,
+        },
+    )
+    shutil.copyfile(Path(__file__).with_suffix(".js"), probe / "main.js")
+    write_json(probe / "data.json", options)
+    write_json(vault / ".obsidian/community-plugins.json", [])
+
+
+@contextmanager
+def running_desktop(executable, stage):
+    with (stage / "desktop.log").open("ab") as log:
+        desktop = subprocess.Popen([str(executable)], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            yield desktop
+        finally:
+            if desktop.poll() is None:
+                desktop.terminate()
+                try:
+                    desktop.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    desktop.kill()
+                    desktop.wait()
+            if sys.exc_info()[0] is not None:
+                print(
+                    (stage / "desktop.log").read_bytes()[-2400:].decode(errors="replace"),
+                    file=sys.stderr,
+                )
+
+
 def run(app, profile, archive, stage, config):
     with (app / "Contents/Info.plist").open("rb") as plist:
         info = plistlib.load(plist)
@@ -66,7 +109,7 @@ def run(app, profile, archive, stage, config):
             "vaults": {vault_id: {"path": str(vault), "ts": int(time.time() * 1000), "open": True}},
         },
     )
-    report_path = ".paperflow/runtime/obsidian-native-" + vault_id + ".json"
+    report = stage / "probe-report.json"
 
     def command(*args, timeout=30):
         result = subprocess.run(
@@ -77,70 +120,65 @@ def run(app, profile, archive, stage, config):
             raise RuntimeError(f"Obsidian {args[0]} failed: {output[-1200:]}")
         return output
 
-    def wait_for_command(args, ready):
+    def wait_for_cli(desktop, args, expected_line):
         deadline = time.monotonic() + 65
         last = "waiting for Obsidian CLI"
         while time.monotonic() < deadline and desktop.poll() is None:
             try:
                 last = command(*args, timeout=8)
-                if ready(last):
+                if expected_line in last.splitlines():
                     return
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 last = str(error)
             time.sleep(1)
-        raise RuntimeError(f"Obsidian {args[0]} was not ready: {last[-1200:]}")
+        raise RuntimeError(f"Obsidian {args} never returned {expected_line!r}: {last[-1200:]}")
 
-    with (stage / "desktop.log").open("wb") as log:
-        desktop = subprocess.Popen([str(executable)], stdout=log, stderr=subprocess.STDOUT)
-        try:
-            wait_for_command(
-                ["vault", "info=path"], lambda output: str(vault) in output.splitlines()
-            )
-            # Trust just this empty plugin directory before staging the package.
-            command("plugins:restrict", "off")
-            version = install_plugin(archive, vault)
-            command("reload")
-            wait_for_command(
-                ["plugin", "id=paperflow-automation"],
-                lambda output: version in output,
-            )
-            command("plugin:enable", "id=paperflow-automation", "filter=community")
-            probe = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
-            options = {
-                "vault": str(vault),
-                "report": report_path,
-                "uid": ZOTERO_UID,
-                "model": EXPECTED_MODEL,
-                "version": version,
-            }
-            command("eval", f"code=void ({probe})(app, {json.dumps(options, ensure_ascii=False)})")
-            report = vault / report_path
-            deadline = time.monotonic() + 100
-            while not report.is_file() and time.monotonic() < deadline and desktop.poll() is None:
-                time.sleep(0.5)
-            if not report.is_file():
-                raise RuntimeError("The native Obsidian probe produced no report")
-            evidence = json.loads(report.read_text(encoding="utf-8"))
-            if not evidence["ok"]:
-                raise RuntimeError(f"Obsidian acceptance failed: {evidence['error']}")
-            evidence.update(
-                desktop_version=info["CFBundleShortVersionString"],
-                plugin_zip_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
-            )
-            write_json(profile / "obsidian-native-report.json", evidence)
-            return evidence
-        finally:
-            desktop.terminate()
-            try:
-                desktop.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                desktop.kill()
-                desktop.wait()
-            if sys.exc_info()[0] is not None:
-                print(
-                    (stage / "desktop.log").read_bytes()[-2400:].decode(errors="replace"),
-                    file=sys.stderr,
-                )
+    def trust_fixture(desktop):
+        wait_for_cli(desktop, ["vault", "info=path"], str(vault))
+        command("plugins:restrict", "off")
+        wait_for_cli(desktop, ["plugins:restrict"], "off")
+
+    # Register the empty plugin directory as trusted for this single test vault.
+    with running_desktop(executable, stage) as desktop:
+        trust_fixture(desktop)
+    version = install_plugin(archive, vault)
+    stage_probe(
+        vault,
+        {
+            "vault": str(vault),
+            "report": str(report),
+            "uid": ZOTERO_UID,
+            "model": EXPECTED_MODEL,
+            "version": version,
+            "pdf_sha256": hashlib.sha256((profile / "workflow.pdf").read_bytes()).hexdigest(),
+        },
+    )
+    # Obsidian discovers both manifests during a fresh process startup.
+    with running_desktop(executable, stage) as desktop:
+        trust_fixture(desktop)
+        for plugin_id, expected_version in (
+            ("paperflow-automation", version),
+            ("paperflow-native-smoke", "1.0.0"),
+        ):
+            wait_for_cli(desktop, ["plugin", f"id={plugin_id}"], f"version\t{expected_version}")
+            command("plugin:enable", f"id={plugin_id}", "filter=community")
+        deadline = time.monotonic() + 120
+        evidence = {"phase": "waiting for the native probe plugin to load"}
+        while time.monotonic() < deadline and desktop.poll() is None:
+            if report.exists():
+                evidence = json.loads(report.read_text(encoding="utf-8"))
+                if "ok" in evidence:
+                    break
+            time.sleep(0.5)
+        if not evidence.get("ok"):
+            detail = evidence.get("error", "no completed native result")
+            raise RuntimeError(f"Obsidian failed at {evidence['phase']}: {detail}")
+        evidence.update(
+            desktop_version=info["CFBundleShortVersionString"],
+            plugin_zip_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+        )
+        write_json(profile / "obsidian-native-report.json", evidence)
+        return evidence
 
 
 def main():
