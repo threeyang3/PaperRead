@@ -4,6 +4,25 @@ Use the ordered [documentation map](README.md) for the full set of current
 guides. For a complete Chinese walkthrough for both end users and project
 maintainers, see [PaperFlow 用户与维护者指南](维护者与用户指南.md).
 
+## Download PaperFlow
+
+- For a published version, download `PaperFlow-Offline-Installer-<version>.zip`
+  and `SHA256SUMS` from the same PaperRead release. The published v1.5.1
+  release provides the Obsidian ZIP and Zotero XPI as separate assets.
+  [GitHub Releases](https://github.com/threeyang3/PaperRead/releases)
+- For the web AI result exchange and ReadPaper development preview, sign in to
+  GitHub, open a successful **Build** for the preview revision, and download
+  **paperflow-dist** under **Artifacts**. Extract it to find the installer ZIP
+  and `SHA256SUMS`. The preview and a published release can share a version
+  number. [Preview changes](https://github.com/threeyang3/PaperRead/pull/23) · [Build runs](https://github.com/threeyang3/PaperRead/actions/workflows/build.yml)
+
+Verify the installer ZIP against its checksum, then extract it. Install Core
+from the wheel beside the installer script. The preview includes matching
+Obsidian and Zotero packages in `clients/`. Choose the instructions for your
+platform. [Windows](installation/windows.md) · [macOS](installation/macos.md) · [Linux](installation/linux.md)
+
+## Initialize a Vault
+
 The development preview also supports initialization from Obsidian's PaperFlow
 first-run wizard. Install Python/Core separately, open the intended Vault, enable
 the plugin, review its initialization preview, and follow the connection step.
@@ -11,7 +30,6 @@ New Vaults leave automation disabled. The frontend plugins do not bundle the
 runtime. See [Windows installation](installation/windows.md) for setup and scope.
 
 ```powershell
-uv tool install paperflow
 $vault = "D:/Obsidian/MyResearch"
 paperflow init --vault $vault --non-interactive
 paperflow doctor --vault $vault
@@ -43,7 +61,7 @@ append another note without replacing existing prose.
 
 Choose the primary reading front end after initialization:
 
-- Zotero 9+: install `integrations/zotero-paperflow`, start the loopback Core,
+- Zotero 9+: install the Zotero XPI from your PaperRead build, start the loopback Core,
   pair once, and use Zotero for bibliographic data, PDFs, and Reader annotations.
 - Obsidian: enable PaperFlow Automation and Form Flow, then use the Control
   Center, Bases, and native/PDF++ reading workspace.

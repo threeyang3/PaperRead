@@ -7,8 +7,9 @@ to verify the same paper on both machines.
 
 Five operations are deliberately separate:
 
-1. **Upgrade the application** with pipx, uv, pip, or the wheel inside a new
-   Offline Installer Bundle.
+1. **Upgrade the application** using the wheel in the new PaperRead installer
+   bundle. For the web AI exchange and ReadPaper development preview, use
+   the Core wheel and client plugins from the same build. [Download PaperFlow](getting-started.md#download-paperflow)
 2. **Upgrade the Workspace** with `paperflow update workspace` after reviewing
    `paperflow migrate plan`.
 3. **Sync public paper data** with `paperflow source sync`.
@@ -22,9 +23,9 @@ confirmation-gated: PaperFlow backs up the Workspace, validates the new runtime
 in isolation, preserves the previous runtime for rollback, then migrates the
 Workspace and upgrades versioned Obsidian resources.
 
-Package-manager installation remains supported and is the recovery path when a
-release changes dependencies in a way that the existing managed runtime cannot
-import.
+A fresh environment with the release's wheel installed by pip, pipx, or uv is
+the recovery path when the existing managed runtime cannot import changed
+dependencies.
 
 After upgrading an existing Workspace to PaperFlow 1.4.0, run
 `paperflow migrate workspace-v2 --apply` once to back up the Workspace,

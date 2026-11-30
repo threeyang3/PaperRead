@@ -5,9 +5,16 @@
 CI and tag-triggered Release call `.github/workflows/quality-gates.yml`; Release
 does not maintain a smaller parallel test list. The shared gate covers Python
 3.11-3.13 on Windows, Ubuntu and macOS, locked/latest-compatible dependencies,
-all Python tests, five Node integration entries, Ruff, format, Mypy, coverage,
+all Python tests, nine Node integration entries, Ruff, format, Mypy, coverage,
 pip-audit, Feed/migration contracts, build, packaging, wheel install and the
 real Windows Offline Installer smoke.
+
+For pull requests affecting readers or installation, the separate Build workflow
+passes the Windows-built ZIP to a macOS runner. It checks the bundle checksum,
+installs the bundled wheel in a new environment, and opens one disposable Vault
+with native Zotero and Obsidian. The client test uses a synthetic paper and a
+fixed model so it can check that the model survives the handoff. The daily
+Edge upload has its own [π0.5 acceptance record](audits/windows-full-workflow-2026-11-29.md#2026-11-30-日常库-edge-写回验收).
 
 The tag workflow checks that the tag version matches Python, Obsidian and
 Zotero manifests, and that the tag commit belongs to `main`. It then enters the
@@ -26,7 +33,10 @@ For PaperFlow 1.5.1 source release candidates, run:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
-node --test tests/integration/test_scheduler_core.js tests/integration/test_automation_plugin_lifecycle.js
+Get-ChildItem tests/integration/test_*.js | ForEach-Object {
+    node $_.FullName
+    if ($LASTEXITCODE -ne 0) { throw "Integration failed: $($_.Name)" }
+}
 .\.venv\Scripts\python.exe scripts/check_versions.py
 git diff --check
 .\.venv\Scripts\python.exe scripts/build_release.py

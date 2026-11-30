@@ -15,4 +15,6 @@
 
 - Windows 上的 Zotero 10.0.8 使用独立 Profile，通过原生 AddonManager 加载此次 XPI。阅读菜单分析后自动附加 Markdown，重复操作复用附件。PDF、标注镜像、反向导入和 Core 重启后续期均完成。
 - 在有中文及空格的新目录恢复一套含论文、AI 和私人笔记的 Workspace。新安装的 Core 与两端插件使用同一构建。重新配对后核对了 PDF、Raw、AI、Paper Hub、私人笔记及 Zotero Markdown 的模型名。该迁移样本的分析来自测试模型。
-- macOS 的命令行安装与插件逻辑由跨平台 CI 验证。Mac 上 Obsidian 和 Zotero 的原生窗口操作仍缺少实体设备验收。日常 Windows Zotero 的旧插件仍启用，新的同版本候选 XPI 通过隔离 Profile 的原生加载验收。
+- macOS 的命令行安装与插件逻辑已通过跨平台 CI。此次开发预览新增 `mac-native-reading` 检查，在托管 Mac 上使用 Windows 构建的同一份安装包，核对 Zotero 生成的 PDF、Markdown、模型名，以及 Obsidian 打开的同一条目。运行结果见该提交的 Build 检查。这项检查使用测试论文和固定模型。[开发预览与运行记录](https://github.com/threeyang3/PaperRead/pull/23/checks)
+- 日常 Windows Zotero 的旧插件仍启用。新的同版本候选 XPI 在独立 Profile 内通过原生加载、附件和续期检查。
+- 从日常库的正式入口后台启动 Core，使用 Zotero 插件所调用的本机 Markdown 接口取回 π0.5，HTTP 状态为 200。响应与 `zotero render-ai --dry-run` 的 SHA-256 均为 `a6fd5aab0db6973227e0a71fe01f576dac08822a6bda32242f44caa394d25fa9`。模型为 `gpt-6-2-thinking`，六个章节与 Edge 原始回复相符。七月的旧 Markdown 缺少渲染时的校验记录，已原样保留。此次复核未替换日常 Zotero 条目的已存附件。

@@ -1,4 +1,4 @@
-"""Run the native Zotero and Core workflow in a disposable Windows profile."""
+"""Run the native Zotero and Core workflow in a disposable test profile."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import random
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from time import monotonic, sleep
@@ -20,6 +21,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pymupdf
 
 from paperflow._version import __version__
+from paperflow.application import PaperApplicationService
+from paperflow.obsidian.frontmatter import read_note
 from paperflow.utils import sha256_file
 from paperflow.workspace import init_workspace, install_workspace_resources, load_workspace_settings
 from paperflow.workspace_v3 import verify_workspace_v3
@@ -33,6 +36,7 @@ PROFILE_MARKER = ".paperflow-native-e2e"
 ZOTERO_UID = "arxiv:2601.99999"
 REVERSE_URL = "https://example.invalid/paperflow-native-fixture.pdf"
 REVERSE_UID = "url:" + hashlib.sha256(REVERSE_URL.encode()).hexdigest()[:16]
+EXPECTED_MODEL = "deterministic-v1"
 
 
 def prepare_profile(root: Path, location: Path | None, reset: bool) -> Path:
@@ -51,10 +55,11 @@ def prepare_profile(root: Path, location: Path | None, reset: bool) -> Path:
                 raise ValueError(
                     "choose an empty test profile or pass --reset for a created profile"
                 )
-            if any((profile / name).exists() for name in ("parent.lock", ".parentlock", "lock")):
+            if any(os.path.lexists(profile / name) for name in ("parent.lock", ".parentlock", "lock")):
                 raise ValueError("a profile lock file is present; choose a fresh test profile")
             if any(
-                getattr(item.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                item.is_symlink()
+                or getattr(item.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 for item in profile.rglob("*")
             ):
                 raise ValueError("choose a fresh test profile instead of resetting linked files")
@@ -105,15 +110,21 @@ def prepare_zotero(profile: Path) -> Path:
 def zotero_executable(requested: Path | None) -> Path:
     if requested is not None:
         return requested.resolve(strict=True)
-    installed = shutil.which("zotero.exe")
+    installed = shutil.which("zotero.exe" if os.name == "nt" else "zotero")
     if installed:
         return Path(installed)
-    for base in filter(None, (os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA"))):
-        for relative in ("Zotero/zotero.exe", "Programs/Zotero/zotero.exe"):
-            target = Path(base) / relative
+    if sys.platform == "darwin":
+        for base in (Path("/Applications"), Path.home() / "Applications"):
+            target = base / "Zotero.app/Contents/MacOS/zotero"
             if target.is_file():
                 return target
-    raise FileNotFoundError("Zotero is not on PATH; pass -ZoteroPath to the launcher")
+    elif os.name == "nt":
+        for base in filter(None, (os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA"))):
+            for relative in ("Zotero/zotero.exe", "Programs/Zotero/zotero.exe"):
+                target = Path(base) / relative
+                if target.is_file():
+                    return target
+    raise FileNotFoundError("Zotero is not on PATH; pass --zotero with the executable path")
 
 
 def make_pdf(path: Path) -> None:
@@ -182,7 +193,7 @@ def run_zotero(executable: Path, profile: Path, options: dict, timeout: int) -> 
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             env={**os.environ, "MOZ_NO_REMOTE": "1"},
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         try:
             code = process.wait(timeout=timeout)
@@ -246,12 +257,20 @@ def run_workflow(executable: Path, xpi: Path, profile: Path, data: Path, timeout
                 vault / ".paperflow/data/annotations/zotero" / ZOTERO_UID.replace(":", "-")
             ),
             "sha256": digest,
+            "model": EXPECTED_MODEL,
         }
         first = run_zotero(executable, profile, {**options, "phase": "workflow"}, timeout)
         if sha256_file(profile / "extensions" / f"{ADDON_ID}.xpi") != sha256_file(xpi):
             raise RuntimeError("the installed XPI does not match the candidate package")
         if any(core.paper_pdf(uid).sha256 != digest for uid in (ZOTERO_UID, REVERSE_UID)):
             raise RuntimeError("the canonical PDF differs from the original fixture")
+        service = PaperApplicationService(vault)
+        for uid in (ZOTERO_UID, REVERSE_UID):
+            paper = service.inspect(uid)
+            for relative in (paper["paper_hub"]["path"], paper["ai"]["markdown_path"]):
+                frontmatter, _ = read_note(vault / relative)
+                if frontmatter.get("paper_uid") != uid or frontmatter.get("ai_analysis_model") != EXPECTED_MODEL:
+                    raise RuntimeError(f"Obsidian projection has the wrong UID or model: {relative}")
         report = verify_workspace_v3(vault)
         if not report["ok"]:
             raise RuntimeError(f"Workspace verification failed: {report}")

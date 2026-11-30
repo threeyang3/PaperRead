@@ -11,7 +11,17 @@ Portable 程序。安装前需要 Python 3.11+，并建议使用 `pipx` 或 `uv`
 
 ## 普通用户安装
 
-### Obsidian 首次向导（本地预览功能）
+正式版从 PaperRead 的发布页下载同一版本的 `PaperFlow-Offline-Installer-<version>.zip`
+和 `SHA256SUMS`。正式版 v1.5.1 的 Obsidian ZIP 和 Zotero XPI 在同一发布页单独下载。[GitHub Releases](https://github.com/threeyang3/PaperRead/releases)
+
+使用网页 AI 回传、ReadPaper 接入或首次设置向导时，请选配套的开发预览。登录 GitHub，
+打开预览提交对应的成功 **Build**，在 **Artifacts** 中下载 **paperflow-dist**。解压后，
+对照其中的 `SHA256SUMS` 核对安装包的 SHA-256，再解压安装包。预览可能与正式版共用
+版本号。请从同一次构建安装 Core 和两个客户端。[预览变更](https://github.com/threeyang3/PaperRead/pull/23) · [Build 构建记录](https://github.com/threeyang3/PaperRead/actions/workflows/build.yml)
+
+选择预览版后，先安装 Core 和两个客户端，再打开 Obsidian 向导。[安装步骤](#从安装包安装-core-和客户端)
+
+### Obsidian 首次向导（开发预览功能）
 
 安装新版 PaperFlow Obsidian 插件后，未初始化的资料库会自动打开首次向导。
 已有资料库可通过命令面板“PaperFlow：首次设置 / 初始化资料库”或插件设置
@@ -28,10 +38,6 @@ Portable 程序。安装前需要 Python 3.11+，并建议使用 `pipx` 或 `uv`
 
 两个插件不包含 Python/Core/AI 运行环境；缺少 Core 时向导提供安装指引。
 旧版 Core 即使版本号相同，也可能缺少 `workspace onboard`，需要使用支持该功能的新版构建。
-本功能已在本机代码中实现，尚未发布为正式 GitHub/PyPI 版本。
-
-本地配套预览包为 `dist/PaperFlow-First-Run-Preview-20261013.zip`，包含匹配的
-Core wheel、Obsidian 插件、Zotero 设置预览插件、安装说明及校验和。
 建议用独立 Python 环境安装 Core wheel，再在向导中选择该环境的 Python。
 复用同版本号旧环境时需明确 `--force-reinstall`；新 wheel 不代表运行中的旧 Core
 已更新，应先停止旧进程再升级。插件不包含 Python 和第三方依赖。
@@ -44,24 +50,7 @@ Core wheel、Obsidian 插件、Zotero 设置预览插件、安装说明及校验
 调试或脚本集成可使用只读命令 `paperflow workspace onboard --vault <path>`；
 执行初始化需加 `--apply --confirm-digest <预览摘要>`。不要对已有库使用强制初始化。
 
-联网环境优先使用隔离工具：
-
-```powershell
-pipx install paperflow
-# 或
-uv tool install paperflow
-```
-
-随后验证：
-
-```powershell
-paperflow --version
-paperflow --help
-paperflow init --non-interactive --vault "E:\My PaperFlow Vault"
-paperflow workspace info --vault "E:\My PaperFlow Vault"
-```
-
-## GitHub Release 离线安装
+## 从安装包安装 Core 和客户端
 
 当前开发构建在压缩包根目录提供 `clients/`，包含同一构建的 Obsidian 插件 ZIP 与
 Zotero XPI。已有资料库换机时见[恢复与重连步骤](move-workspace.md)。
@@ -89,9 +78,16 @@ python -m venv "$vault\.paperflow\.venv"
 .\install.ps1 -Method pip
 ```
 
-从 `clients/` 解压 Obsidian ZIP，保留 `paperflow-automation` 目录并放入
+解压所选构建的 Obsidian ZIP，保留 `paperflow-automation` 目录并放入
 资料库的 `.obsidian/plugins/`。升级前备份 `.obsidian` 并保留插件
 `data.json`。在 Zotero 的插件管理器中通过“从文件安装插件”选择所附 XPI。
+
+也可以在安装 Core 后用命令行初始化一个新库。
+
+```powershell
+paperflow init --non-interactive --vault "E:\My PaperFlow Vault"
+paperflow workspace info --vault "E:\My PaperFlow Vault"
+```
 
 ## 源码开发安装
 

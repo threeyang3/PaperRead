@@ -30,6 +30,15 @@ async function checkPdf(attachment) {
   requireCheck(hash === options.sha256, "Zotero PDF does not match the original fixture");
 }
 
+async function checkMarkdown(item, expectedUid) {
+  const files = await attachments(item, ".analysis.md");
+  requireCheck(files.length === 1, "Expected one Zotero Markdown attachment");
+  const content = await Zotero.File.getContentsAsync(await files[0].getFilePathAsync());
+  const fields = content.split(/\r?\n---\r?\n/, 1)[0].split(/\r?\n/);
+  requireCheck(fields.includes(`paper_uid: ${expectedUid}`), "Zotero Markdown has the wrong paper UID");
+  requireCheck(fields.includes(`analysis_model: ${options.model}`), "Zotero Markdown has the wrong model");
+}
+
 async function importFromCore(window, command) {
   const watcher = Components.classes["@mozilla.org/embedcomp/window-watcher;1"]
     .getService(Components.interfaces.nsIWindowWatcher);
@@ -64,6 +73,7 @@ async function importFromCore(window, command) {
     requireCheck(pdfs.length === 1 && (await attachments(item, ".analysis.md")).length === 1,
       "repeat import duplicated an attachment");
     await checkPdf(pdfs[0]);
+    await checkMarkdown(item, options.reverseUid);
   } finally {
     watcher.unregisterNotification(observer);
   }
@@ -94,7 +104,7 @@ async function importIntoCore(window, bridge, command) {
   }, "Core analysis", 60000);
   await until(async () => (await attachments(item, ".analysis.md")).length === 1, "automatic Markdown after selected item analysis");
   await command("attach-ai-markdown", "1 个已是最新");
-  requireCheck((await attachments(item, ".analysis.md")).length === 1, "Zotero Markdown attachment was duplicated");
+  await checkMarkdown(item, options.zoteroUid);
 
   const reader = await Zotero.Reader.open(pdf.id);
   requireCheck(reader?.itemID === pdf.id, "native Reader did not open the PDF");
@@ -112,8 +122,9 @@ async function importIntoCore(window, bridge, command) {
   requireCheck(annotation?.key, "Reader annotation was not saved");
   return until(async () => {
     try {
-      const path = `${options.annotationDir}\\${annotation.key}.json`;
-      const mirrored = JSON.parse(await Zotero.File.getContentsAsync(path));
+      const file = Zotero.File.pathToFile(options.annotationDir);
+      file.append(`${annotation.key}.json`);
+      const mirrored = JSON.parse(await Zotero.File.getContentsAsync(file));
       return mirrored.paper_uid === options.zoteroUid && mirrored.comment === "PaperFlow native test annotation";
     } catch (_) {
       return false;
@@ -123,7 +134,8 @@ async function importIntoCore(window, bridge, command) {
 
 async function run() {
   await Zotero.initializationPromise;
-  requireCheck(Zotero.DataDirectory.dir.toLowerCase() === options.data.toLowerCase(), "unexpected Zotero library data directory");
+  requireCheck(Zotero.File.pathToFile(Zotero.DataDirectory.dir).equals(Zotero.File.pathToFile(options.data)),
+    "unexpected Zotero library data directory");
   const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
   if (options.phase === "workflow") {
     const localFile = Zotero.File.pathToFile(options.xpi);
@@ -166,7 +178,8 @@ async function run() {
     bridge.changed();
     await importIntoCore(window, bridge, command);
     await importFromCore(window, command);
-    return { ok: true, zoteroVersion: Zotero.version, paired: true, analyzed: true, annotationMirrored: true, importedAndReused: true };
+    return { ok: true, zoteroVersion: Zotero.version, paired: true, analyzed: true, model: options.model,
+      annotationMirrored: true, importedAndReused: true };
   } finally {
     Zotero.alert = originalAlert;
   }
