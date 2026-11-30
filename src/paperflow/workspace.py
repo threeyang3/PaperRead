@@ -638,6 +638,13 @@ def dump_yaml(path: Path, value: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def initial_workspace_folders(paths: WorkspacePaths) -> list[str]:
+    configured = {rule["root"] for rule in paths.model_dump().values()}
+    return sorted(configured | {
+        "20 Topics", "30 Reading Notes", "90 System/Forms", "90 System/Templates", "90 System/Taxonomy",
+    })
+
+
 def init_workspace(
     vault: Path,
     *,
@@ -663,9 +670,7 @@ def init_workspace(
     local_file = root / ".paperflow/workspace.local.yaml"
     if not local_file.exists():
         dump_yaml(local_file, {"ai": {"providers": {}}})
-    for rule in settings.paths.model_dump().values():
-        (root / rule["root"]).mkdir(parents=True, exist_ok=True)
-    for folder in ["20 Topics", "30 Reading Notes", "90 System/Forms", "90 System/Templates", "90 System/Taxonomy"]:
+    for folder in initial_workspace_folders(settings.paths):
         (root / folder).mkdir(parents=True, exist_ok=True)
     return workspace_file
 

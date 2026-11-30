@@ -293,7 +293,7 @@ def import_paper(
                 setattr(metadata, key, value)
         analysis = pending_analysis()
         targets: list[tuple[str, str, AIProfile | None]]
-        if captured_web_analysis is not None and captured_web_analysis.result_sha256:
+        if captured_web_analysis is not None and captured_web_analysis.publisher:
             # A producer has already performed the analysis. A consumer needs neither
             # that provider's account nor a matching local executable or profile.
             assert provider is not None
@@ -502,8 +502,9 @@ def import_paper(
             "system_content_hash": content_hash, "system_pipeline_version": "0.1.0", "system_requires_manual_review": not bool(metadata.paper_pdf_url) or bool(unmatched_topics), "system_error": "",
             "extraction": extraction,
         })
-        if captured_web_analysis is not None and captured_web_analysis.result_sha256:
+        if captured_web_analysis is not None and captured_web_analysis.publisher:
             record["ai_analysis_publisher"] = captured_web_analysis.publisher
+        if captured_web_analysis is not None and captured_web_analysis.result_sha256:
             record["web_result_sha256"] = captured_web_analysis.result_sha256
         if pdf_path.exists() and not reuse_local_assets:
             try:

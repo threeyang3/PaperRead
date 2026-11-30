@@ -1647,31 +1647,13 @@ class PaperFlowAutomationPlugin extends Plugin {
       this.settings.runtime = { ...this.settings.runtime, ...state };
     } catch (_error) {}
     try {
-      const session = JSON.parse(await fs.promises.readFile(path.join(root, ".paperflow/state/zotero-core-session.json"), "utf8"));
-      const url = new URL(session.base_url);
-      if (url.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return false;
-      // Renderer fetch is subject to CORS. Use the desktop plugin's Node HTTP
-      // client for this bounded, read-only loopback health probe.
-      return await new Promise((resolve) => {
-        const request = http.get(`${url.origin}/health`, (response) => {
-          if (response.statusCode !== 200) { response.resume(); resolve(false); return; }
-          let body = "";
-          response.setEncoding("utf8");
-          response.on("data", (chunk) => {
-            body += chunk;
-            if (body.length > 65536) { request.destroy(); resolve(false); }
-          });
-          response.on("error", () => resolve(false));
-          response.on("end", () => {
-            try {
-              const health = JSON.parse(body);
-              resolve(Boolean(health.ok && health.service === "paperflow-core" && health.status === "ready" && health.scheduler?.owner === "core" && !health.scheduler.error));
-            } catch (_error) { resolve(false); }
-          });
-        });
-        request.setTimeout(1500, () => { request.destroy(); resolve(false); });
-        request.on("error", () => resolve(false));
-      });
+      const port = await this.coreSessionPort();
+      const health = await this.coreRequest("/health", undefined, port);
+      if (health.service !== "paperflow-core" || health.status !== "ready" ||
+          health.scheduler?.owner !== "core" || health.scheduler.error) return false;
+      // Another vault's Core can occupy the same port after an unclean shutdown.
+      const authenticated = await this.coreRequest("/jobs?limit=1", undefined, port);
+      return Array.isArray(authenticated.jobs);
     } catch (_error) { return false; }
   }
 
@@ -1716,17 +1698,25 @@ class PaperFlowAutomationPlugin extends Plugin {
     return { enabled, minutes };
   }
 
-  async coreSubscriptionRequest(endpoint, data) {
+  async coreSessionPort() {
     const workspace = path.join(this.vaultRoot(), ".paperflow");
     const session = JSON.parse(await fs.promises.readFile(path.join(workspace, "state", "zotero-core-session.json"), "utf8"));
     const address = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/?$/.exec(session.base_url);
     const port = Number(address?.[1]);
     if (!port || port > 65535) throw new Error("Invalid PaperFlow Core loopback address");
+    return port;
+  }
 
-    const token = (await fs.promises.readFile(path.join(workspace, "runtime", "zotero-core-session.token"), "utf8")).trim();
-    if (!token) throw new Error("Missing PaperFlow Core session token");
+  async coreRequest(endpoint, data, port) {
+    port ??= await this.coreSessionPort();
     const body = data === undefined ? null : JSON.stringify(data);
-    const headers = { Authorization: `Bearer ${token}` };
+    const headers = {};
+    if (endpoint !== "/health") {
+      const tokenFile = path.join(this.vaultRoot(), ".paperflow/runtime/zotero-core-session.token");
+      const token = (await fs.promises.readFile(tokenFile, "utf8")).trim();
+      if (!token) throw new Error("Missing PaperFlow Core session token");
+      headers.Authorization = `Bearer ${token}`;
+    }
     if (body !== null) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = Buffer.byteLength(body);
@@ -2774,8 +2764,8 @@ class PaperFlowControlCenterView extends ItemView {
       const request = Promise.resolve(pending).then(async () => {
         let state = null;
         try {
-          if (endpoint) await this.plugin.coreSubscriptionRequest(endpoint, data);
-          state = await this.plugin.coreSubscriptionRequest(scheduleEndpoint);
+          if (endpoint) await this.plugin.coreRequest(endpoint, data);
+          state = await this.plugin.coreRequest(scheduleEndpoint);
         } catch {
           // Keep controls unavailable until a subsequent successful refresh.
         }

@@ -983,6 +983,7 @@ async function main() {
   const updates = [];
   let liveOwner = "core";
   let nextScheduleRead;
+  let redirectIdentity = false;
   let redirectSchedule = false;
   let redirectFollowed = false;
   const schedule = {
@@ -995,6 +996,16 @@ async function main() {
       probes += 1;
       assert.equal(request.headers.authorization, undefined);
       response.end(JSON.stringify({ ok: true, service: "paperflow-core", status: "ready", scheduler: { owner: liveOwner } }));
+      return;
+    }
+    if (request.url === "/jobs?limit=1") {
+      if (request.headers.authorization !== "Bearer test-core-token") {
+        response.writeHead(401).end();
+      } else if (redirectIdentity) {
+        response.writeHead(302, { Location: "/redirect-target" }).end();
+      } else {
+        response.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
       return;
     }
     assert.equal(request.headers.authorization, "Bearer test-core-token");
@@ -1031,6 +1042,21 @@ async function main() {
     await new Promise(resolve => healthServer.listen(0, "127.0.0.1", resolve));
     const address = `http://127.0.0.1:${healthServer.address().port}`;
     fs.writeFileSync(sessionFile, JSON.stringify({ base_url: address }));
+    // A stale session can point at a healthy Core belonging to a different vault.
+    fs.writeFileSync(tokenFile, "previous-vault-session\n");
+    const previousCheckDaily = plugin.checkDaily;
+    let dailyChecks = 0;
+    plugin.checkDaily = async () => { dailyChecks++; return true; };
+    await plugin.checkAutomationTracks();
+    assert.equal(dailyChecks, 1);
+    fs.writeFileSync(tokenFile, "test-core-token\n");
+    redirectIdentity = true;
+    assert.equal(await plugin.coreOwnsAutomation(), false);
+    assert.equal(redirectFollowed, false);
+    redirectIdentity = false;
+    await plugin.checkAutomationTracks();
+    assert.equal(dailyChecks, 1);
+    plugin.checkDaily = previousCheckDaily;
     assert.equal(await plugin.coreOwnsAutomation(), true);
     await plugin.runJob("daily", "schedule");
     assert.equal(plugin.runningJob, null);
@@ -1109,9 +1135,9 @@ async function main() {
     fs.writeFileSync(sessionFile, JSON.stringify({ base_url: "http://example.com" }));
     assert.equal(await plugin.coreOwnsAutomation(), false);
     assert.equal(probes, probeCount);
-    await assert.rejects(plugin.coreSubscriptionRequest(schedulePath), /loopback address/);
+    await assert.rejects(plugin.coreRequest(schedulePath), /loopback address/);
     fs.writeFileSync(sessionFile, JSON.stringify({ base_url: address.replace("127.0.0.1", "localhost") }));
-    await assert.rejects(plugin.coreSubscriptionRequest(schedulePath), /loopback address/);
+    await assert.rejects(plugin.coreRequest(schedulePath), /loopback address/);
   } finally {
     await new Promise(resolve => healthServer.close(resolve));
   }

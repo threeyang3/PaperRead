@@ -33,6 +33,8 @@ def test_first_run_preview_is_readonly_and_initialize_preserves_existing_notes(t
     assert hashes(tmp_path) == before
     result = initialize(tmp_path, plan["digest"])
     assert result["initialized"] and result["errors"] == []
+    assert {"10 Papers", "50 Inbox/Paper Requests", "90 System/Forms"} <= set(plan["folders"])
+    assert all((tmp_path / folder).is_dir() for folder in plan["folders"])
     assert hashes(tmp_path)["my-notes.md"] == before["my-notes.md"]
     assert (Path(result["backup"]) / "files/.obsidian/user-settings.json").exists()
     _, settings = load_workspace_settings(tmp_path)
@@ -55,6 +57,14 @@ def test_first_run_refuses_existing_generated_targets(tmp_path: Path, target: st
         initialize(tmp_path, plan["digest"])
     assert path.read_text() == "personal customization"
     assert not (tmp_path / ".paperflow/workspace.yaml").exists()
+
+
+def test_first_run_reports_conflicting_parent_of_an_empty_folder(tmp_path: Path):
+    inbox = tmp_path / "50 Inbox"
+    inbox.write_text("existing note")
+    plan = setup_plan(tmp_path)
+    assert plan["status"] == "conflict" and "50 Inbox" in plan["conflicts"]
+    assert inbox.read_text() == "existing note"
 
 
 def test_first_run_rejects_stale_preview_before_writes(tmp_path: Path):
@@ -101,26 +111,35 @@ def test_failed_staging_leaves_no_partial_workspace_and_can_retry(tmp_path: Path
     assert initialize(tmp_path, plan["digest"])["initialized"]
 
 
-@pytest.mark.parametrize("edit_generated", [False, True])
+@pytest.mark.parametrize("edit_generated", [None, "append", "truncate"])
 def test_failed_commit_rolls_back_generated_files_but_preserves_user_edits(tmp_path: Path, monkeypatch, edit_generated):
     original_open = Path.open
     marker = tmp_path / ".paperflow/workspace.yaml"
+    existing_library = tmp_path / "10 Papers"
+    existing_library.mkdir()
     template = tmp_path / "90 System/Templates/Paper Note Template.md"
     plan = setup_plan(tmp_path)
     def interrupted(path, mode="r", *args, **kwargs):
         if path == marker and mode == "xb":
-            if edit_generated:
+            if edit_generated == "append":
                 with original_open(template, "a", encoding="utf-8") as stream:
                     stream.write("\nuser-added personal text\n")
+            elif edit_generated == "truncate":
+                template.write_bytes(b"")
             raise OSError("commit interrupted")
         return original_open(path, mode, *args, **kwargs)
     monkeypatch.setattr(Path, "open", interrupted)
     with pytest.raises(RuntimeError, match="commit interrupted"):
         initialize(tmp_path, plan["digest"])
     assert not marker.exists()
+    assert existing_library.is_dir()
+    assert not (tmp_path / "50 Inbox/Paper Requests").exists()
     assert not (tmp_path / "00 Dashboard/Bases/Paper Library.base").exists()
-    if edit_generated:
+    if edit_generated == "append":
         assert "user-added personal text" in template.read_text(encoding="utf-8")
+        assert setup_plan(tmp_path)["status"] == "conflict"
+    elif edit_generated == "truncate":
+        assert template.read_bytes() == b""
         assert setup_plan(tmp_path)["status"] == "conflict"
     else:
         assert not template.exists()

@@ -18,7 +18,7 @@ from paperflow.application import PaperApplicationService
 from paperflow.config import ensure_layout, load_config
 from paperflow.database import Database
 from paperflow.doctor import run_doctor
-from paperflow.locking import FileLock
+from paperflow.locking import FileLock, pid_alive as _pid_alive
 from paperflow.obsidian.bases import rebuild_bases
 from paperflow.obsidian.frontmatter import read_note
 from paperflow.obsidian.automation_status import automation_status
@@ -308,38 +308,6 @@ def zotero_doctor(
     _echo_json(output)
     if not output["ok"]:
         raise typer.Exit(1)
-
-
-def _pid_alive(pid: object) -> bool:
-    try:
-        value = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if value <= 0:
-        return False
-    if os.name == "nt":
-        # os.kill(pid, 0) is not a harmless existence probe on Windows.
-        import ctypes
-        from ctypes import wintypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.OpenProcess(0x1000, False, value)
-        if not handle:
-            return ctypes.get_last_error() == 5  # Access denied: fail closed.
-        try:
-            exit_code = wintypes.DWORD()
-            return not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value == 259
-        finally:
-            kernel.CloseHandle(handle)
-    try:
-        os.kill(value, 0)
-    except (OSError, ProcessLookupError):
-        return False
-    return True
 
 
 def _is_core_service_pid(pid: object, root: Path) -> bool:

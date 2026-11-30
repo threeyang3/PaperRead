@@ -6,6 +6,7 @@ import json
 import tempfile
 import uuid
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -14,7 +15,7 @@ from paperflow.obsidian.bases import definitions, validate_bases
 from paperflow.paths.service import validate_path_settings
 from paperflow.security.paths import resolve_under
 from paperflow.workspace import (
-    _distribution_resource, default_workspace_dict, init_workspace,
+    _distribution_resource, default_workspace_dict, initial_workspace_folders, init_workspace, WorkspacePaths,
     install_workspace_resources, load_workspace_settings,
 )
 from paperflow.workspace_ops import create_workspace_backup
@@ -47,22 +48,21 @@ def setup_plan(vault: Path) -> dict:
                                hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in directory.rglob("*") if p.is_file()})
     targets.update(f"00 Dashboard/Bases/{name}" for name in definitions())
+    folders = initial_workspace_folders(WorkspacePaths.model_validate(default_workspace_dict()["paths"]))
+    directories = {resolve_under(root, *Path(folder).parts) for folder in folders}
     changes, conflicts = [], []
     for relative in sorted(targets):
         target = resolve_under(root, *Path(relative).parts)
         if target.exists():
             conflicts.append(relative)
-        for parent in target.parents:
+        directories.add(target.parent)
+        changes.append(relative)
+    for directory in directories:
+        for parent in (directory, *directory.parents):
             if parent == root:
                 break
             if parent.exists() and not parent.is_dir():
                 conflicts.append(parent.relative_to(root).as_posix())
-        changes.append(relative)
-    folders = sorted({p["root"] for p in default_workspace_dict()["paths"].values()})
-    for folder in folders:
-        target = resolve_under(root, *Path(folder).parts)
-        if target.exists() and not target.is_dir():
-            conflicts.append(folder)
     plan = {"status": "conflict" if conflicts else "new", "vault": str(root),
             "changes": changes, "folders": folders, "conflicts": sorted(set(conflicts)),
             "resource_hashes": resource_hashes,
@@ -83,6 +83,8 @@ def initialize(vault: Path, digest: str) -> dict:
             raise ValueError("Vault changed after preview; preview again")
         backup = create_workspace_backup(root, label=f"pre-onboarding-{uuid.uuid4().hex[:8]}")
         written: dict[Path, bytes] = {}
+        in_progress: Path | None = None
+        created_dirs: list[Path] = []
         try:
             with tempfile.TemporaryDirectory(prefix="stage-", dir=backup) as directory:
                 stage = Path(directory).resolve()
@@ -105,17 +107,36 @@ def initialize(vault: Path, digest: str) -> dict:
                     raise ValueError("Vault changed during initialization; preview again")
                 # Publish the Workspace marker last; no existing file is overwritten.
                 ordered = sorted(plan["changes"], key=lambda name: name == ".paperflow/workspace.yaml")
+                directories = {Path(folder) for folder in plan["folders"]}
+                directories.update(Path(name).parent for name in ordered)
+                directories.update(parent for folder in list(directories) for parent in folder.parents)
+                for relative_dir in sorted(directories - {Path(".")}, key=lambda p: (len(p.parts), p)):
+                    directory_path = resolve_under(root, *relative_dir.parts)
+                    try:
+                        directory_path.mkdir()
+                    except FileExistsError:
+                        if not directory_path.is_dir():
+                            raise
+                    else:
+                        created_dirs.append(directory_path)
                 for relative in ordered:
                     target = resolve_under(root, *Path(relative).parts)
                     payload = (stage / relative).read_bytes()
-                    target.parent.mkdir(parents=True, exist_ok=True)
                     with target.open("xb") as stream:
+                        in_progress = target
                         written[target] = payload
                         stream.write(payload)
+                    in_progress = None
         except Exception as exc:
             for target, payload in reversed(list(written.items())):
-                if target.is_file() and payload.startswith(target.read_bytes()):
-                    target.unlink()
+                if target.is_file():
+                    current = target.read_bytes()
+                    if current == payload or (target == in_progress and payload.startswith(current)):
+                        target.unlink()
+            for directory_path in reversed(created_dirs):
+                # A concurrent user edit can leave a new directory nonempty.
+                with suppress(OSError):
+                    directory_path.rmdir()
             raise RuntimeError(f"Initialization failed; unchanged generated files removed. Backup: {backup}. {exc}") from exc
         _, settings = load_workspace_settings(root)
         start = root / "00 Dashboard/PaperFlow Start.md"

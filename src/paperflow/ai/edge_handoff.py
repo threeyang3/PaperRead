@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from paperflow.data.records import AnalysisIdentity
+from paperflow.data.store import load_reusable_analysis
+from paperflow.paths.templates import safe_component
 from paperflow.text_quality import validate_text_quality
 from paperflow.utils import atomic_json, atomic_write, sha256_bytes, sha256_file
 from paperflow.workspace import StrictModel
@@ -114,4 +118,46 @@ def load_edge_reply(
     analysis = validate_analysis(value, schema)
     if analysis.ai_analysis_status != "complete":
         raise ValueError("The Edge reply is not a completed analysis")
-    return CapturedWebAnalysis(analysis, model, pdf), reply, directory
+    # A second job can return a different reading for exactly the same PDF and model.
+    digest = sha256_bytes(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    return CapturedWebAnalysis(analysis, model, pdf, result_sha256=digest), reply, directory
+
+
+def legacy_edge_result_applied(
+    root: Path, record: dict[str, Any], captured: CapturedWebAnalysis
+) -> bool:
+    """Old receipts predated result digests and were written before the pipeline completed."""
+    ai = root / ".paperflow/data/ai"
+    if not ai.is_dir() or not (record.get("layer_paths") or {}).get("ai"):
+        return False
+    paper_id = safe_component(
+        str(record.get("paper_arxiv_id") or record["paper_uid"]).replace(":", "_")
+    )
+    expected = captured.analysis.model_dump()
+    for profile in ai.iterdir():
+        if not profile.is_dir():
+            continue
+        identity = AnalysisIdentity(
+            provider="chatgpt-web",
+            profile=profile.name,
+            model=captured.model,
+            source_content_hash=captured.pdf.sha256,
+            prompt_version=PROMPT_VERSION,
+        )
+        saved = load_reusable_analysis(
+            root, paper_id=paper_id, source_version=captured.pdf.version, identity=identity
+        )
+        # import_paper normalizes the two topic fields using the Vault's taxonomy.
+        if (
+            saved
+            and saved.get("paper_uid") == record["paper_uid"]
+            and all(
+                saved["analysis"].get(key) == value
+                for key, value in expected.items()
+                if key not in {"ai_topic_primary", "ai_topics"}
+            )
+        ):
+            return True
+    return False

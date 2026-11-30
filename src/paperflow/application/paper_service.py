@@ -6,7 +6,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from paperflow.ai.edge_handoff import load_edge_reply, prepare_edge_analysis
+from paperflow.ai.edge_handoff import (
+    legacy_edge_result_applied,
+    load_edge_reply,
+    prepare_edge_analysis,
+)
 from paperflow.ai.web_exchange import load_web_result, prepare_web_exchange
 from paperflow.config import Config, ensure_layout, load_config
 from paperflow.data.user_store import (
@@ -276,10 +280,26 @@ class PaperApplicationService:
                 "response_sha256": sha256_bytes(reply.response.encode("utf-8")),
             }
             if receipt_path.exists():
-                if json.loads(receipt_path.read_text(encoding="utf-8")) != receipt:
+                saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+                applied = saved.pop("applied", None)
+                if saved != receipt:
                     raise ValueError("This Edge analysis job already accepted a different reply")
+                current = json.loads(self._record_path(paper_uid).read_bytes())
+                if applied is True or (
+                    applied is None
+                    and legacy_edge_result_applied(self.config.root, current, captured)
+                ):
+                    return self._operation_result(
+                        {
+                            "paper_uid": paper_uid,
+                            "status": "reused",
+                            "analysis_reused": True,
+                            "record": current,
+                            "note_path": current.get("note_path", ""),
+                        }
+                    )
             else:
-                atomic_json(receipt_path, receipt)
+                atomic_json(receipt_path, {**receipt, "applied": False})
             payload = analyze_uid(
                 self.config,
                 paper_uid,
@@ -287,6 +307,7 @@ class PaperApplicationService:
                 analysis_model=captured.model,
                 captured_web_analysis=captured,
             )
+            atomic_json(receipt_path, {**receipt, "applied": True})
         return self._operation_result(payload)
 
     def refresh(self, paper_uid: str) -> OperationResult:

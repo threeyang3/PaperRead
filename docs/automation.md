@@ -11,7 +11,9 @@ Inspect it with the same command without `--apply`. Legacy `schedule` commands
 continue to inspect or remove old pipeline tasks.
 
 The Obsidian plugin retains the background tracks below as a compatibility
-scheduler. It yields when it verifies that Core owns this Vault's scheduling.
+scheduler. It yields after it verifies a live Core session for this Vault and
+confirms that Core owns its schedule. If a worker exits during a job, the
+operating system releases its lock so another worker can retry the job.
 
 ## Subscription synchronization
 

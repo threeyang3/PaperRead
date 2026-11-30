@@ -36,7 +36,10 @@ paperflow paper analyze arxiv:2504.16054 --edge-result <result.json> --vault <va
 
 Between these calls, the Codex desktop Edge extension uploads the staged copy
 and captures the completed ChatGPT response and observed model. PaperFlow
-validates the result before writing the analysis and its provenance. See the
+validates the result before writing the analysis and its provenance. A fresh
+job that returns different content creates a separate revision, even when
+the model and PDF match. Replaying a completed job keeps the current reading.
+See the
 [workflow and privacy guide](ChatGPT网页分析与隐私.md) for the result format.
 
 The `chatgpt-web` provider also supports the Vault-external dedicated Edge

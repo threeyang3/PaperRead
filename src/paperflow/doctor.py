@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from paperflow.config import Config
 from paperflow.clock import WorkspaceClock
+from paperflow.locking import FileLock
 from paperflow.ai.providers import make_provider
 from paperflow.sync_safety import find_sync_conflicts
 from paperflow.pdf_resolver import resolve_current_pdf
@@ -141,11 +142,12 @@ def run_doctor(cfg: Config, network: bool = False) -> list[dict]:
             )
         )
     pipeline_lock = root / ".paperflow/runtime/pipeline.lock"
+    lock_held = FileLock(pipeline_lock).is_held()
     checks.append(
         (
             "Pipeline lock",
-            not pipeline_lock.exists(),
-            str(pipeline_lock) if pipeline_lock.exists() else "not held",
+            not lock_held,
+            str(pipeline_lock) if lock_held else "not held",
         )
     )
     checks.append(("UI locale", cfg.ui_locale.locale in {"zh-CN", "en"}, f"{cfg.ui_locale.locale} ({cfg.ui_locale.source})"))

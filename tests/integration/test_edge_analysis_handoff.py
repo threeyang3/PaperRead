@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pymupdf
@@ -8,12 +9,14 @@ import pytest
 from typer.testing import CliRunner
 
 from paperflow.ai.chatgpt_web_adapter import ChatGPTWebAdapter
+from paperflow.ai.edge_handoff import load_edge_reply
 from paperflow.ai.mock_adapter import MockAdapter
 from paperflow.application import PaperApplicationService
 from paperflow.cli import app
 from paperflow.data.user_store import merge_and_save_user_record
 from paperflow.models import PaperMetadata
 from paperflow.obsidian.frontmatter import read_note, write_note
+from paperflow.pipeline.analyze import analyze_uid
 from paperflow.utils import atomic_json, sha256_bytes
 from paperflow.workspace import (
     init_workspace,
@@ -161,3 +164,56 @@ def test_edge_handoff_rejects_invalid_input_and_writes_actual_model(
     atomic_json(capture, {**envelope, "model": "different-model"})
     assert runner.invoke(app, submit).exit_code != 0
     assert ai_path.read_bytes() == written_bytes
+
+    # A pre-upgrade installation stored a receipt before applying its reply and
+    # used an analysis identity without the output digest.
+    service = PaperApplicationService(vault)
+    legacy_job = service.prepare_edge(uid, allow_pdf_upload=True)
+    legacy_body = analysis.model_copy(update={"ai_summary_short": "A pre-upgrade reading."})
+    legacy = {**envelope, "job_id": legacy_job["job_id"], "response": legacy_body.model_dump_json()}
+    legacy_file = tmp_path / "legacy-reply.json"
+    atomic_json(legacy_file, legacy)
+    captured, _, directory = load_edge_reply(vault, uid, legacy_file)
+    atomic_json(
+        directory / "receipt.json",
+        {
+            "conversation_url": legacy["conversation_url"],
+            "model": actual_model,
+            "response_sha256": sha256_bytes(legacy["response"].encode()),
+        },
+    )
+    old = analyze_uid(
+        service.config,
+        uid,
+        "chatgpt-web",
+        analysis_model=actual_model,
+        captured_web_analysis=replace(captured, result_sha256=""),
+    )
+    old_path = vault / old["record"]["layer_paths"]["ai"]
+    assert "result_sha256" not in json.loads(old_path.read_bytes())["identity"]
+    assert service.complete_edge(uid, legacy_file).artifacts["analysis_reused"] is True
+    assert service.inspect(uid)["ai"]["path"] == old["record"]["layer_paths"]["ai"]
+
+    second_job = service.prepare_edge(uid, allow_pdf_upload=True)
+    revised = analysis.model_copy(
+        update={"ai_summary_short": "A fresh result from the same model."}
+    )
+    second = {**envelope, "job_id": second_job["job_id"], "response": revised.model_dump_json()}
+    second_file = tmp_path / "second-reply.json"
+    atomic_json(second_file, second)
+    accepted = service.complete_edge(uid, second_file).artifacts
+    assert accepted["analysis_reused"] is False
+    assert accepted["record"]["ai_summary_short"] == revised.ai_summary_short
+    assert accepted["record"]["ai_analysis_profile"] == written["identity"]["profile"]
+    second_path = vault / accepted["record"]["layer_paths"]["ai"]
+    assert second_path not in (old_path, ai_path)
+    assert ai_path.read_bytes() == written_bytes
+
+    # Both new and legacy completed jobs replay without replacing a newer reading.
+    atomic_json(capture, envelope)
+    history = {p: p.read_bytes() for p in ai_path.parent.glob("*.json")}
+    current_bytes = record_path.read_bytes()
+    for previous in (legacy_file, capture, second_file):
+        assert service.complete_edge(uid, previous).artifacts["analysis_reused"] is True
+        assert record_path.read_bytes() == current_bytes
+    assert {p: p.read_bytes() for p in ai_path.parent.glob("*.json")} == history
