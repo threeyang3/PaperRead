@@ -88,7 +88,8 @@ experiments/results, and task/hardware sections, with 12 only as a safety
 ceiling. Captions stay in the original
 language and collapse by default; every figure links back to its PDF page.
 
-The official public data source is separate from the application repository:
+New public analyses are stored in ReadPaper. For historical Feed subscriptions
+using ArXiv-data, the existing commands still apply. [Current archive and indexes](readpaper.md)
 
 ```powershell
 paperflow source add https://github.com/threeyang3/ArXiv-data.git --name arxiv-data

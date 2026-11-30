@@ -4,9 +4,16 @@
 
 ## 让 GPT Pro 从仓库开始
 
-下面这段可以直接作为生产任务。将方括号中的论文 UID、提供方和目标仓库换成这次任务的值，并把仓库写权限限定在目标论文的结果文件。三种提供方分别使用 `chatgpt-web`、`gemini-web`、`deepseek-web`。
+下面这段可以直接作为生产任务。用目标论文 UID 和提供方替换占位符。仓库写入限于 ReadPaper 中该论文的结果和相应的生成索引。三种提供方分别使用 `chatgpt-web`、`gemini-web`、`deepseek-web`。
 
-> 请在已授权的 [ReadPaper 仓库] 读取 catalog.json，按 paper_uid 精确定位 [论文 UID]。读取条目记录的 PDF 和版本，计算实际 PDF 的 SHA-256，有目录校验值时逐字核对。用 [提供方] 的网页会话分析这份 PDF。按所附 paper-analysis-v3 提示词完成中文分析，用 web-analysis-exchange-v1 schema 封装结果。provider 填真正分析全文的服务，model 填页面实际显示的模型名，producer 填 gpt-pro，analyzed_at 填完成时间并带时区。在论文 metadata.json 所在目录下保存 notes/paperflow/[提供方].json，并返回写入的仓库路径和提交号。缺少可用全文、实际模型、外部服务访问或必要权限时请明确指出；只能生成文件时返回 JSON 文件。保留已有精读笔记、交流记录和元数据。
+> 请在已授权的 threeyang3/ReadPaper 仓库读取 catalog.json，按 paper_uid 精确定位 [论文 UID]。读取条目记录的 PDF 和版本，计算实际 PDF 的 SHA-256，有目录校验值时逐字核对。用 [提供方] 的网页会话分析这份 PDF。按所附 paper-analysis-v3 提示词完成中文分析，用 web-analysis-exchange-v1 schema 封装结果。provider 填真正分析全文的服务，model 填页面实际显示的模型名，producer 填 gpt-pro，analyzed_at 填完成时间并带时区。在论文 metadata.json 所在目录下保存 notes/paperflow/[提供方].json。按下方索引命令重建并核验目录，一并提交结果与变更的索引后返回文件路径和提交号。缺少可用全文、实际模型、外部服务访问或必要权限时请明确指出；只能生成文件时返回 JSON 文件。保留已有精读笔记、交流记录和元数据。
+
+在数据仓库根目录运行以下命令。第一条刷新 `catalog.json` 与 `analysis-index.json`，第二条核对它们与源文件一致。只有 JSON 文件交付权限时，由接收该文件的仓库维护者执行这两步并提交。
+
+```sh
+python scripts/build_catalog.py --write
+python scripts/build_catalog.py --check
+```
 
 生产规范随 PaperFlow 版本交付，工具可以从同一个软件提交读取这些文件。完整 JSON Schema 中的相对引用指向同目录的 paper-analysis.schema.json。[交接提示词](../prompts/readpaper-web-exchange-v1.md) · [分析提示词](../prompts/paper-analysis-v3.md) · [交接 Schema](../schemas/web-analysis-exchange-v1.schema.json) · [分析正文 Schema](../schemas/paper-analysis.schema.json)
 

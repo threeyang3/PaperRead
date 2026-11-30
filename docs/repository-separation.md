@@ -1,17 +1,31 @@
 # Repository separation
 
-PaperFlow uses two public GitHub repositories with different responsibilities:
+Use ReadPaper for public paper analyses and PaperRead for the application.
 
 | Repository | Purpose | License | Update trigger |
 | --- | --- | --- | --- |
 | `threeyang3/PaperRead` | Python application, schemas, migrations, templates, Obsidian integrations, tests and releases | MIT | reviewed software changes |
-| `threeyang3/ArXiv-data` | generated Raw metadata, validated AI analyses, manifests and checksums | CC BY 4.0 | safety-gated data publication |
+| `threeyang3/ReadPaper` | Current paper catalog and analysis index, reading notes, archived Feed records and scoped web results | Preserve the licence and attribution of each source | Add the source and regenerate the indexes |
+| `threeyang3/ArXiv-data` | Historical Raw metadata, AI analyses, Feed manifests and checksums for existing subscribers | CC BY 4.0 | Historical snapshot |
 
 The split prevents a routine paper refresh from creating a software release and
 prevents application source changes from altering the subscribed data history.
 It also gives each artifact an accurate license and a stable URL.
 
-## Data boundary
+## Writing new analyses
+
+Write new public analyses to ReadPaper. Its root `analysis-index.json` associates
+each source file and its SHA-256 with a paper UID. Keep Markdown notes, original
+Feed provenance and web result envelopes in their documented formats. Run
+`python scripts/build_catalog.py --write` followed by
+`python scripts/build_catalog.py --check` in the data checkout, then commit the
+source and its updated indexes together. [Archive guide](readpaper.md)
+
+Use a dedicated checkout for the legacy Feed publisher. It replaces its
+managed `papers/` tree during a build. Running it against ReadPaper's
+`main` could remove the archive's notes and PDFs.
+
+## Historical subscription data
 
 `ArXiv-data` may contain only:
 
@@ -34,14 +48,14 @@ code only; they must not carry a real Vault outbox or user contribution.
 
 ## Branches and automation
 
-Both repositories use `main` as their default branch. PaperRead runs
+PaperRead runs
 cross-platform tests, build, migration and Feed-compatibility checks; tagged
 software releases remain a separate owner-authorized action. ArXiv-data runs
 its own validate-and-package workflow on pushes and pull requests. That
 workflow installs the validator from PaperRead `main`, validates all records
 and checksums, runs the public-data scan, and uploads a portable Feed ZIP.
 
-The canonical subscription endpoint remains:
+Existing clients can read the historical Feed at the same address.
 
 ```text
 https://github.com/threeyang3/ArXiv-data.git

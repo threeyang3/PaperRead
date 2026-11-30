@@ -1,10 +1,18 @@
 # 在本机阅读 ReadPaper 档案
 
-ReadPaper 是论文档案。它用 `paper_uid` 关联目录、原文、中文精读和历次讨论。PaperFlow 在本机读取这个目录，并将选定论文与 Obsidian 和 Zotero 关联。初次使用时，将档案检出到 Vault 之外的目录。[公共论文档案](https://github.com/threeyang3/ReadPaper)
+ReadPaper 是新公开分析的统一存放位置。它用 `paper_uid` 关联目录、原文、中文精读和历次讨论。PaperFlow 在本机读取这个目录，并将选定论文与 Obsidian 和 Zotero 关联。初次使用时，将档案检出到 Vault 之外的目录。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 ```sh
 git clone https://github.com/threeyang3/ReadPaper.git ReadPaper
 ```
+
+## 按论文查找分析
+
+根目录的 `catalog.json` 列出论文，`analysis-index.json`（`schema_version: 1`）列出分析资料。同一篇论文可以有多条记录。先按 `paper_uid` 查找，再按 `kind` 选择资料。`path` 是源文件在仓库中的相对路径，`sha256` 校验该文件。来源和内容字段包括 `provider`、`model`、`analyzed_at`、`source_version`、`pdf_sha256` 和 `sections`。
+
+精读和讨论保留原 Markdown。历史 Feed 记录保留当时的分析与已记录的来源信息。网页 AI 回传还记录所分析 PDF 的哈希和版本。索引只收录来源能证明的模型、时间和全文证据。
+
+现有 Feed 客户端仍可订阅 **ArXiv-data** 的历史数据。读取 ReadPaper 使用下文的 `readpaper` 命令。旧 Feed 发布器会按 Feed 格式替换整个 `papers/`。为保留档案中的精读笔记和获准分发的 PDF，请为旧发布器指定独立的 Feed 检出目录。[旧订阅的读取方式](subscribing-to-feeds.md)
 
 ## 打开已有精读和讨论
 

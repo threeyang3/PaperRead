@@ -41,8 +41,8 @@ Feed 订阅启用 `community` capability 后，会把通过哈希和隐私校验
 
 ## GitHub 提交流程
 
-当前个人仓库模式使用专用 branch → 草稿 pull request。源码仓库为
-`threeyang3/PaperRead`，数据和社区贡献仓库为 `threeyang3/ArXiv-data`。
+个人 Feed 的社区投稿使用专用 branch → 草稿 pull request。`threeyang3/ArXiv-data`
+保留历史贡献供订阅读取。新的公开论文分析统一存入 ReadPaper。[分析档案](readpaper.md)
 模式为 owner-only：快照 creator 和经过 GitHub `/user` 验证的当前账号都必须
 匹配目标仓库所有者；还必须有目标仓库的 push 权限。连接到某个 GitHub 账号
 不等于其有权以另一位 creator 的身份提交。公开 fork 投稿和组织 Team 授权
