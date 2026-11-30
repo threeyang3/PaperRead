@@ -19,6 +19,7 @@ paperflow paper analyze arxiv:2504.16054 --edge-result <结果文件路径> --va
 ```
 
 提交结果后，PaperFlow 校验输入身份、JSON 和文本质量，再写入分析及模型信息。Edge 只接触暂存附件和提示词，论文库的写回由 PaperFlow 执行。已有登录态下，网页操作可以在后台完成。
+同一 PDF、分析配置、提示词版本及模型已有完整结果时，PaperFlow 保留并复用该不可变记录，返回 `analysis_reused: true`。
 
 ## 使用独立 Edge 配置
 

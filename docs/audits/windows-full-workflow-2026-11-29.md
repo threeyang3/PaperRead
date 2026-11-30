@@ -175,3 +175,16 @@
 - 复读论文记录、不可变 AI 记录和 Paper Hub，均确认模型为 `gpt-6-2-thinking`，分析状态为 `complete`，
   提供方为 `chatgpt-web`。Zotero Markdown 投影和 Workspace v3 验证通过。原 PDF 的 SHA-256 保持为
   `6a1029fd8ab6944b74cf22f5e5d30e60bc15699d964b2900af799b807a34b64c`。所有写回均发生在验收 Vault。
+
+## 2026-11-30 日常库 Edge 写回验收
+
+- 使用日常 Vault 已安装的 `paperflow paper analyze` 入口，为现有 π0.5 `arXiv:2504.16054v1` 生成独立任务。
+  暂存 PDF 的 SHA-256 与现有原件一致。通过已连接的 Edge 在后台上传并提交生产提示词，得到新的真实网页分析。
+- 用同一 CLI 入口校验并提交本次回复。回复的 SHA-256 为
+  `c5e5c7d5acd82e95c255cad72aa7e29229d67fb1db923445f240f322d80396f5`。写回结果为 `complete`，
+  `analysis_reused` 为 `false`。论文记录、Paper Hub、独立 AI 笔记和不可变 AI 记录一致保存 `gpt-6-2-thinking`。
+  不可变记录的六个分析章节与新网页回复一致。
+- 原 PDF、Raw 历史、旧 AI 分析、用户数据、用户笔记和两条批注逐项校验通过。PDF 索引、现有笔记链接与 Bases 均通过检查。
+  全库检查仍列出 5 个此前记录的历史失败项缺少 Paper Hub，均为本次论文以外的条目。
+- 从干净检出重新构建测试制品后，完整 Python 回归为 453 通过、1 跳过，覆盖率 76.11%，关键覆盖率门禁通过。
+  9 套 JavaScript 集成测试通过。Windows 离线安装器测试报告 1 条子进程输出解码警告，测试通过。
