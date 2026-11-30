@@ -85,6 +85,7 @@ def validate_extra_args(provider: str, values: list[str]) -> list[str]:
 
 class AIProvider(ABC):
     name: str
+    actual_model: str = ""
 
     def __init__(self, root: Path, config: ProviderConfig):
         self.root = root
@@ -117,7 +118,7 @@ class AIProvider(ABC):
     ) -> Provenance:
         return Provenance(
             provider=self.name,
-            model=self.config.model,
+            model=self.actual_model or self.config.model,
             analysis_profile=profile_name,
             prompt_version=prompt_version,
             schema_version=schema_version,
@@ -302,6 +303,7 @@ class ChatGPTWebProvider(AIProvider):
         return list(self.config.model_preference or ["<strongest-visible>"])
 
     def analyze(self, metadata: Any, text_path: Path, profile: AIProfile) -> Any:
+        self.actual_model = ""
         adapter = ChatGPTWebAdapter(
             self.root,
             timeout=profile.timeout_seconds,
@@ -312,7 +314,7 @@ class ChatGPTWebProvider(AIProvider):
             model_preference=self.config.model_preference,
         )
         result = adapter.analyze(metadata, text_path)
-        self.config.model = adapter.actual_model
+        self.actual_model = adapter.actual_model
         return result
 
 

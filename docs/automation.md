@@ -1,13 +1,34 @@
 # Obsidian-native automation
 
-PaperFlow Automation 1.5.1 runs three independent background tracks while
-Obsidian Desktop is open. Windows Task Scheduler is not used.
+The development preview supports Core-owned scheduling independently of
+Obsidian Desktop. Core checks due work every 20 seconds, uses Asia/Shanghai
+dates, records completed runs durably, and avoids overlapping jobs. New Vaults
+created by the first-run wizard keep automation disabled until configured.
+
+On Windows, `paperflow zotero service autostart --vault <vault> --apply`
+registers a current-user login task that starts Core without a console window.
+Inspect it with the same command without `--apply`. Legacy `schedule` commands
+continue to inspect or remove old pipeline tasks.
+
+The Obsidian plugin retains the background tracks below as a compatibility
+scheduler. It yields after it verifies a live Core session for this Vault and
+confirms that Core owns its schedule. If a worker exits during a job, the
+operating system releases its lock so another worker can retry the job.
 
 ## Subscription synchronization
 
-The source-sync track runs `paperflow source sync --all` at the configured
-interval. `--all` means every source whose local subscription configuration is
-enabled; disabled sources are never contacted. Per-source trust can be:
+When Core owns scheduling, the Obsidian Control Center's subscription track and
+`paperflow source schedule` manage the same saved setting. On Windows, the
+[PaperFlow tray](installation/windows.md#管理订阅同步) also shows the last and
+next run in Beijing time and offers pause, resume, interval changes, and an
+immediate sync. Pausing affects future automatic runs. A manual sync can still
+run while automatic sync is paused.
+
+If Core is unavailable while configured as the owner, Obsidian's compatibility
+track uses the saved pause and interval settings. Change those settings after
+Core restarts. With Obsidian configured as the owner, the track uses the plugin's
+settings and runs `paperflow source sync --all`. Both schedulers read the enabled
+sources from local subscription configuration. Per-source trust can be:
 
 - `metadata-only`;
 - `metadata-and-ai`;
@@ -71,5 +92,6 @@ must use GitHub HTTPS download hosts.
 
 The daily workflow has first priority, followed by source synchronization,
 automatic publishing, and update checks. Only one PaperFlow job runs at a time.
-Missed daily work catches up after Obsidian starts; interval tracks become due
-after their last recorded run. Closing Obsidian stops all three tracks.
+Missed daily work catches up when the active scheduler resumes; interval tracks
+become due after their last recorded run. Closing Obsidian stops its compatibility
+tracks, while a separately running Core continues its enabled tracks.

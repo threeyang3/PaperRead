@@ -11,24 +11,49 @@ Portable 程序。安装前需要 Python 3.11+，并建议使用 `pipx` 或 `uv`
 
 ## 普通用户安装
 
-联网环境优先使用隔离工具：
+正式版从 PaperRead 的发布页下载同一版本的 `PaperFlow-Offline-Installer-<version>.zip`
+和 `SHA256SUMS`。正式版 v1.5.1 的 Obsidian ZIP 和 Zotero XPI 在同一发布页单独下载。[GitHub Releases](https://github.com/threeyang3/PaperRead/releases)
 
-```powershell
-pipx install paperflow
-# 或
-uv tool install paperflow
-```
+使用网页 AI 回传、ReadPaper 接入或首次设置向导时，请选配套的开发预览。登录 GitHub，
+打开预览提交对应的成功 **Build**，在 **Artifacts** 中下载 **paperflow-dist**。解压后，
+对照其中的 `SHA256SUMS` 核对安装包的 SHA-256，再解压安装包。预览可能与正式版共用
+版本号。请从同一次构建安装 Core 和两个客户端。[预览变更](https://github.com/threeyang3/PaperRead/pull/23) · [Build 构建记录](https://github.com/threeyang3/PaperRead/actions/workflows/build.yml)
 
-随后验证：
+选择预览版后，先安装 Core 和两个客户端，再打开 Obsidian 向导。[安装步骤](#从安装包安装-core-和客户端)
 
-```powershell
-paperflow --version
-paperflow --help
-paperflow init --non-interactive --vault "E:\My PaperFlow Vault"
-paperflow workspace info --vault "E:\My PaperFlow Vault"
-```
+### Obsidian 首次向导（开发预览功能）
 
-## GitHub Release 离线安装
+安装新版 PaperFlow Obsidian 插件后，未初始化的资料库会自动打开首次向导。
+已有资料库可通过命令面板“PaperFlow：首次设置 / 初始化资料库”或插件设置
+中的“打开向导”进入。向导只针对当前打开的本地资料库。
+
+1. 选择安装了支持向导功能的 PaperFlow Core 的 Python 可执行文件，点击“检测并预览”。
+2. 确认目录、配置、模板、Bases 与入门页；点击“初始化当前资料库”。已有同名目标
+   文件会阻止初始化，配置在写入前备份。已有 Workspace 会直接进入连接阶段。
+3. 启动或检查 Core，复制令牌，在 Zotero 设置 → PaperFlow 中配对。
+4. 安装并启用 Form Flow 后，点击“准备手动录入表单”；随后打开控制中心配置 AI，
+   手动导入第一篇论文。新资料库暂不启用自动调度，也不调用 AI 或发布远端内容。
+   向导会把录入脚本安装到 Form Flow 已配置的脚本目录，并按需重载 Form Flow。
+   准备完成后，可从 Form Flow 打开“添加论文”表单。
+
+两个插件不包含 Python/Core/AI 运行环境；缺少 Core 时向导提供安装指引。
+旧版 Core 即使版本号相同，也可能缺少 `workspace onboard`，需要使用支持该功能的新版构建。
+建议用独立 Python 环境安装 Core wheel，再在向导中选择该环境的 Python。
+复用同版本号旧环境时需明确 `--force-reinstall`；新 wheel 不代表运行中的旧 Core
+已更新，应先停止旧进程再升级。插件不包含 Python 和第三方依赖。
+
+初始化先暂存并验证所有生成文件，再发布 Workspace 配置；遇到可捕获的写入异常
+会清理未被用户修改的生成内容。断电或强制终止不保证自动回滚，残留冲突需要先
+保留现场并核对备份。重复准备 Form Flow 时，自定义表单持续进入合并复核，
+不会因旧状态记录而自动覆盖。
+
+调试或脚本集成可使用只读命令 `paperflow workspace onboard --vault <path>`；
+执行初始化需加 `--apply --confirm-digest <预览摘要>`。不要对已有库使用强制初始化。
+
+## 从安装包安装 Core 和客户端
+
+当前开发构建在压缩包根目录提供 `clients/`，包含同一构建的 Obsidian 插件 ZIP 与
+Zotero XPI。已有资料库换机时见[恢复与重连步骤](move-workspace.md)。
 
 1. 解压 `PaperFlow-Offline-Installer-<version>.zip`，不要只打开 ZIP 内文件。
 2. 在解压目录运行以下一种命令：
@@ -42,6 +67,27 @@ paperflow workspace info --vault "E:\My PaperFlow Vault"
 脚本会定位包内 wheel、检查所选工具、验证安装退出码，并实际执行
 `paperflow --version` 与 `paperflow --help`。`pipx`/`uv` 本身及 Python
 依赖仍须事先可用；离线机器应预先安装这些运行工具。
+
+如需库内独立环境，先在目标电脑创建并激活它，然后从解压目录安装。示例中
+Python 3.11+ 已在 PATH 中。
+
+```powershell
+$vault = "D:\Notes\ReadPaper"
+python -m venv "$vault\.paperflow\.venv"
+& "$vault\.paperflow\.venv\Scripts\Activate.ps1"
+.\install.ps1 -Method pip
+```
+
+解压所选构建的 Obsidian ZIP，保留 `paperflow-automation` 目录并放入
+资料库的 `.obsidian/plugins/`。升级前备份 `.obsidian` 并保留插件
+`data.json`。在 Zotero 的插件管理器中通过“从文件安装插件”选择所附 XPI。
+
+也可以在安装 Core 后用命令行初始化一个新库。
+
+```powershell
+paperflow init --non-interactive --vault "E:\My PaperFlow Vault"
+paperflow workspace info --vault "E:\My PaperFlow Vault"
+```
 
 ## 源码开发安装
 
@@ -65,6 +111,54 @@ paperflow doctor --vault "E:\My PaperFlow Vault"
 ```
 
 迁移前会建立正式备份；不得手工批量改写 Raw、AI 或生成的论文记录。
+
+## 可选：关闭 Obsidian 后继续调度
+
+从当前 Vault 的虚拟环境执行，避免使用另一套 Python 注册启动路径：
+
+```powershell
+& "E:\Develop\ArxivLearn\.paperflow\.venv\Scripts\python.exe" -m paperflow.cli config set obsidian.scheduler_owner core --vault "E:\Develop\ArxivLearn"
+& "E:\Develop\ArxivLearn\.paperflow\.venv\Scripts\python.exe" -m paperflow.cli zotero service autostart --apply --vault "E:\Develop\ArxivLearn"
+```
+
+该步骤注册当前用户的无窗口登录任务；以用户登录状态和已有 AI 登录凭据运行，
+不注册 SYSTEM 服务。它直接监督 Core 进程，异常退出重试三次。注册不会立即
+停止已有 Core；需要重启 Core 以加载新代码，或在下一次登录生效。
+移机、移动 Vault 或更换虚拟环境后重新注册；旧路径的任务应先 `--remove`。
+正式升级仍需先备份、校验发布物校验和，再升级应用和 Workspace。
+
+### 管理订阅同步
+
+Core 启动后，在 Windows 任务栏右下角点击 **PaperFlow** 托盘图标。
+如果系统收起了图标，可以先打开任务栏的 **显示隐藏的图标** 菜单。
+菜单显示同步状态和最近、下次同步时间，可暂停或恢复自动同步、调整间隔，
+也可立即同步已启用的订阅。暂停从下一次自动调度起生效，正在进行的同步可继续完成。
+重新启动 Core 后会保留调整。同步期间无须打开终端窗口。
+右键菜单底部的 **退出 PaperFlow** 会停止本次运行的 Core 和后台同步，并移除托盘图标。
+下次登录时，已注册的登录任务会照常启动 Core。
+Obsidian 的 **PaperFlow 控制中心 → 自动化 → 指定订阅同步** 也会显示和修改同一套设置。
+
+也可以在终端中查看状态、设置任意 1–1440 分钟间隔或立即同步：
+
+~~~powershell
+paperflow source schedule --vault "E:\Develop\ArxivLearn"
+paperflow source schedule --pause --vault "E:\Develop\ArxivLearn"
+paperflow source schedule --enable --interval 60 --vault "E:\Develop\ArxivLearn"
+paperflow source schedule --sync-now --vault "E:\Develop\ArxivLearn"
+~~~
+
+
+撤销这一项只需：
+
+```powershell
+paperflow zotero service autostart --remove --vault "E:\Develop\ArxivLearn"
+paperflow config set obsidian.scheduler_owner obsidian --vault "E:\Develop\ArxivLearn"
+```
+
+撤销登录任务不删除论文或用户数据，也不停止已经运行的 Core。
+若回滚到尚不认识 `scheduler_owner` 的旧应用，先用新应用运行
+`paperflow config unset obsidian.scheduler_owner --vault <vault>`，再降级；
+这样旧配置模型不会因为新选项而拒绝启动。
 
 ## 回滚与卸载
 

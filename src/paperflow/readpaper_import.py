@@ -1,0 +1,212 @@
+"""Import a verified archived ReadPaper PDF into a local reading workspace."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from paperflow.config import load_config
+from paperflow.data.user_store import merge_user_data, save_user_record
+from paperflow.locking import pipeline_lock
+from paperflow.models import PaperMetadata
+from paperflow.obsidian.frontmatter import read_note
+from paperflow.paths.service import preview_record_paths, vault_paper_record_path
+from paperflow.pipeline.import_paper import import_paper
+from paperflow.readpaper import _catalog, _entry_file, _object, _paper_folder
+from paperflow.security.paths import resolve_under
+from paperflow.sources.url_parser import ARXIV_RE, DOI_RE
+from paperflow.utils import sha256_bytes, sha256_file
+from paperflow.zotero.core_service import MAX_PDF_BYTES, PaperFlowCoreService
+
+
+def _metadata(entry: dict[str, Any], source: dict[str, Any]) -> PaperMetadata:
+    uid = entry["paper_uid"]
+    kind, identifier = uid.split(":", 1)
+    matched = (ARXIV_RE if kind == "arxiv" else DOI_RE).fullmatch(identifier)
+    if (
+        not matched
+        or (kind == "arxiv" and matched["version"])
+        or (kind == "doi" and matched["doi"] != identifier)
+    ):
+        raise ValueError(f"Invalid ReadPaper paper UID: {uid}")
+    declared = source.get("arxiv" if kind == "arxiv" else "doi")
+    if declared and str(declared).casefold() != identifier.casefold():
+        raise ValueError("ReadPaper metadata identifier differs from its catalog UID")
+    for key in ("title", "authors", "year", "arxiv_version"):
+        if entry.get(key) != source.get(key):
+            raise ValueError(f"ReadPaper catalog and metadata disagree on {key}")
+    version = str(entry.get("arxiv_version") or ("1" if kind == "doi" else ""))
+    if not re.fullmatch(r"v?[1-9][0-9]*", version):
+        raise ValueError("ReadPaper requires a positive source version")
+    authors, year, title = entry.get("authors"), entry.get("year"), entry.get("title")
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or type(year) is not int
+        or not 1000 <= year <= 9999
+    ):
+        raise ValueError("ReadPaper requires a paper title and a four-digit year")
+    if not isinstance(authors, list) or not all(
+        isinstance(author, str) and author.strip() for author in authors
+    ):
+        raise ValueError("Invalid ReadPaper authors")
+    urls = {
+        "source_url": source.get("source_url") or source.get("url") or "",
+        "source_pdf": source.get("source_pdf") or source.get("pdf_source_url") or "",
+    }
+    if any(url != (entry.get(key) or "") for key, url in urls.items()):
+        raise ValueError("ReadPaper catalog and metadata disagree on source URLs")
+    for url in (*urls.values(), source.get("project_url"), source.get("code_url")):
+        if url and (
+            not isinstance(url, str)
+            or urlsplit(url).scheme not in {"http", "https"}
+            or not urlsplit(url).hostname
+        ):
+            raise ValueError("Invalid ReadPaper source URL")
+    for url in urls.values():
+        parts = urlsplit(url)
+        if kind == "doi" and parts.hostname in {"doi.org", "dx.doi.org"}:
+            if unquote(parts.path.lstrip("/")).casefold() != identifier.casefold():
+                raise ValueError("ReadPaper DOI URL conflicts with the selected identity")
+        if kind == "arxiv" and parts.hostname in {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}:
+            linked = ARXIV_RE.fullmatch(
+                re.sub(r"^/(?:abs|pdf)/", "", parts.path).removesuffix(".pdf")
+            )
+            if (
+                not linked
+                or linked["id"].casefold() != identifier.casefold()
+                or (linked["version"] and int(linked["version"]) != int(version.removeprefix("v")))
+            ):
+                raise ValueError(
+                    "ReadPaper arXiv URL conflicts with the selected identity or version"
+                )
+    return PaperMetadata(
+        paper_uid=uid,
+        paper_source=kind,
+        paper_title=title,
+        paper_year=year,
+        paper_arxiv_id=identifier if kind == "arxiv" else "",
+        paper_doi=identifier if kind == "doi" else source.get("journal_doi", ""),
+        paper_arxiv_version=int(version.removeprefix("v")),
+        paper_authors=authors,
+        paper_first_author=authors[0] if authors else "",
+        paper_abstract=source.get("abstract") or "",
+        paper_abs_url=urls["source_url"],
+        paper_pdf_url=urls["source_pdf"],
+        paper_project_url=source.get("project_url") or "",
+        paper_code_url=source.get("code_url") or "",
+        paper_published_venue=source.get("journal") or source.get("venue") or "",
+        paper_updated_date=source.get("arxiv_updated") or None,
+    )
+
+
+def add_archived_paper(repository: Path, vault: Path, paper_uid: str) -> dict[str, Any]:
+    repository, vault = repository.resolve(), vault.resolve()
+    if not (vault / ".paperflow/workspace.yaml").is_file():
+        raise ValueError("Select an initialized PaperFlow Vault")
+    if repository.is_relative_to(vault) or vault.is_relative_to(repository):
+        raise ValueError("Keep the ReadPaper checkout and the PaperFlow Vault separate")
+    entry = _catalog(repository).get(paper_uid.casefold())
+    if entry is None or entry.get("pdf_state") != "archived":
+        raise ValueError(f"No archived ReadPaper PDF for {paper_uid}")
+    folder = _paper_folder(repository, entry)
+    source = _object(folder / "metadata.json")
+    metadata = _metadata(entry, source)
+    pdf = _entry_file(repository, entry.get("pdf_path"), folder, ".pdf")
+    if pdf.relative_to(folder).as_posix() != source.get("paper_file"):
+        raise ValueError("ReadPaper metadata and catalog select different PDFs")
+    cfg = load_config(vault)
+    limit = min(MAX_PDF_BYTES, int(cfg.section("arxiv")["max_pdf_size_mb"]) * 1024 * 1024)
+    if not 5 < pdf.stat().st_size <= limit:
+        raise ValueError("ReadPaper PDF exceeds the allowed size or is empty")
+    with pdf.open("rb") as stream:
+        content = stream.read(limit + 1)
+    digest = sha256_bytes(content)
+    if (
+        len(content) > limit
+        or not content.startswith(b"%PDF-")
+        or digest != entry.get("pdf_sha256")
+    ):
+        raise ValueError("Invalid ReadPaper PDF header, size or SHA-256")
+
+    uid = metadata.paper_uid
+    record_path = vault_paper_record_path(vault, uid)
+    snapshot = metadata.model_dump(mode="json")
+    assert cfg.workspace is not None
+    paths = preview_record_paths(vault, cfg.workspace, snapshot)
+    with pipeline_lock(vault):
+        record = _object(record_path) if record_path.exists() else {}
+        if record_path.exists() and (
+            record.get("paper_uid") != uid
+            or record.get("paper_arxiv_version", 1) != metadata.paper_arxiv_version
+            or record.get("system_content_hash") not in {None, "", digest}
+        ):
+            raise ValueError(
+                "Existing paper UID, source version or PDF hash conflicts with ReadPaper"
+            )
+        relative_pdf = record.get("paper_pdf_path") or paths["pdf"]["new_path"]
+        target = resolve_under(vault, *Path(relative_pdf).parts)
+        if target.suffix.lower() != ".pdf" or (target.exists() and sha256_file(target) != digest):
+            raise ValueError("Existing Vault PDF conflicts with ReadPaper")
+        note = record.get("note_path")
+        hub = resolve_under(vault, *Path(note or paths["note"]["new_path"]).parts)
+        frontmatter = {}
+        if hub.exists():
+            frontmatter, _ = read_note(hub)
+            if not record or frontmatter.get("paper_uid") != uid:
+                raise ValueError("The destination paper note belongs to a different record")
+        raw = (record.get("layer_paths") or {}).get("raw")
+        ready = bool(
+            note and hub.is_file() and raw and resolve_under(vault, *Path(raw).parts).is_file()
+        )
+        if not ready and (
+            (record.get("layer_paths") or {}).get("ai")
+            or record.get("ai_analysis_status") not in {None, "", "pending"}
+        ):
+            raise ValueError("Existing analyzed paper needs its projections repaired before import")
+        if (
+            record
+            and not ready
+            and any(
+                record.get(key) and value and record[key] != value
+                for key, value in snapshot.items()
+            )
+        ):
+            raise ValueError("Incomplete Vault record has conflicting bibliography")
+        core = PaperFlowCoreService(vault)
+        if not record:
+            core.import_paper({"paper": snapshot})
+        if not target.is_file() or not record.get("paper_pdf_path"):
+            # Reuse Core's atomic promotion for a local, already verified file.
+            # Its temporary file lives on the destination volume, including on Windows.
+            with TemporaryDirectory(dir=vault / ".paperflow/runtime") as stage:
+                part = Path(stage) / "source.pdf"
+                part.write_bytes(content)
+                result = core._store_pdf_upload(uid, "readpaper", part, digest, "")
+                if result["status"] not in {"stored", "reused"}:
+                    raise ValueError("Existing Vault PDF conflicts with ReadPaper")
+        if not ready:
+            if any(key.startswith("user_") for key in record):
+                # Older, partially imported aggregates can hold the only copy of a User field.
+                save_user_record(vault, record, merge_user_data(vault, record, frontmatter))
+            imported = import_paper(
+                cfg,
+                uid,
+                run_ai=False,
+                metadata_override=metadata,
+                import_method="readpaper",
+                reuse_local_assets=True,
+                force=True,
+            )
+            note = imported["note_path"]
+        return {
+            "status": "reused" if ready else "imported",
+            "paper_uid": uid,
+            "source_version": metadata.paper_arxiv_version,
+            "pdf_sha256": digest,
+            "pdf_path": target.relative_to(vault).as_posix(),
+            "note_path": note,
+        }

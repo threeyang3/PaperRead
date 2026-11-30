@@ -31,6 +31,9 @@
 
 ### AI 与自动化
 
+- [读取 ReadPaper 的论文、精读和讨论](readpaper.md)。
+- [GPT Pro、Gemini、DeepSeek 网页结果交换](web-analysis-exchange.md)。
+
 - [AI Provider](ai-providers.md)与 [ChatGPT Web 隐私](ChatGPT网页分析与隐私.md)。
 - [Obsidian Automation](automation.md)与[控制中心](control-center.md)。
 - [Zotero AI Markdown](zotero-ai-markdown.md)。

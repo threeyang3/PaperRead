@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import signal
@@ -17,9 +18,10 @@ from paperflow.application import PaperApplicationService
 from paperflow.config import ensure_layout, load_config
 from paperflow.database import Database
 from paperflow.doctor import run_doctor
-from paperflow.locking import FileLock
+from paperflow.locking import FileLock, pid_alive as _pid_alive
 from paperflow.obsidian.bases import rebuild_bases
 from paperflow.obsidian.frontmatter import read_note
+from paperflow.obsidian.automation_status import automation_status
 from paperflow.pipeline.analyze import analyze_uid
 from paperflow.pipeline.daily import run_daily
 from paperflow.pipeline.discover import discover as discover_papers
@@ -144,6 +146,7 @@ publish_app = typer.Typer(help="构建、验证和检查本地公共 Feed。", n
 source_app = typer.Typer(help="管理并同步只读公共 Feed 数据源。", no_args_is_help=True)
 update_app = typer.Typer(help="检查版本信息并迁移 Workspace；不修改程序安装。", no_args_is_help=True)
 paper_app = typer.Typer(help="导入、分析、渲染和验证论文。", no_args_is_help=True)
+readpaper_app = typer.Typer(help="读取本机 ReadPaper 论文档案与网页分析结果。", no_args_is_help=True)
 templates_app = typer.Typer(help="管理 Paper Workspace 模板集。", no_args_is_help=True)
 zotero_app = typer.Typer(
     help="检测并维护 PaperFlow 与 Zotero 的安全集成。真实 Zotero 写入必须经插件 API。",
@@ -161,6 +164,7 @@ app.add_typer(publish_app, name="publish")
 app.add_typer(source_app, name="source")
 app.add_typer(update_app, name="update")
 app.add_typer(paper_app, name="paper")
+app.add_typer(readpaper_app, name="readpaper")
 app.add_typer(templates_app, name="templates")
 app.add_typer(zotero_app, name="zotero")
 zotero_app.add_typer(zotero_service_app, name="service")
@@ -306,20 +310,6 @@ def zotero_doctor(
         raise typer.Exit(1)
 
 
-def _pid_alive(pid: object) -> bool:
-    try:
-        value = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if value <= 0:
-        return False
-    try:
-        os.kill(value, 0)
-    except (OSError, ProcessLookupError):
-        return False
-    return True
-
-
 def _is_core_service_pid(pid: object, root: Path) -> bool:
     """Verify a session PID command line before sending it a stop signal."""
     try:
@@ -336,6 +326,7 @@ def _is_core_service_pid(pid: object, root: Path) -> bool:
                 "powershell",
                 "-NoProfile",
                 "-Command",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
                 f"(Get-CimInstance Win32_Process -Filter \"ProcessId={value}\").CommandLine",
             ],
             capture_output=True,
@@ -345,10 +336,37 @@ def _is_core_service_pid(pid: object, root: Path) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     command_line = completed.stdout.decode("utf-8", errors="replace")
-    return (
-        "paperflow.cli zotero service serve" in command_line
-        and str(root) in command_line
-    )
+    if completed.returncode != 0 or not command_line.strip():
+        return False
+    import ctypes
+    from ctypes import wintypes
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    shell.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel.LocalFree.restype = wintypes.HLOCAL
+    count = ctypes.c_int()
+    argv = shell.CommandLineToArgvW(command_line.strip(), ctypes.byref(count))
+    if not argv:
+        return False
+    try:
+        arguments = [argv[index] for index in range(count.value)]
+    finally:
+        kernel.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
+    try:
+        module = arguments.index("-m")
+    except ValueError:
+        return False
+    if arguments[module + 1:module + 5] != ["paperflow.cli", "zotero", "service", "serve"]:
+        return False
+    roots = []
+    for index, argument in enumerate(arguments):
+        if argument in {"--vault", "--data-root"} and index + 1 < len(arguments):
+            roots.append(arguments[index + 1])
+        elif argument.startswith(("--vault=", "--data-root=")):
+            roots.append(argument.split("=", 1)[1])
+    return len(roots) == 1 and os.path.normcase(str(Path(roots[0]).resolve())) == os.path.normcase(str(root.resolve()))
 
 
 @zotero_service_app.command("serve")
@@ -364,11 +382,36 @@ def zotero_service_serve(
         port = settings.zotero.environment.core_service_port
     port = port or 23140
     service = PaperFlowCoreService(root, port=port)
+    if os.name == "nt":
+        _serve_windows_core(service)
+        return
     service.start(background=False)
     try:
         service.serve_forever()
     except KeyboardInterrupt:
         service.stop()
+
+
+def _serve_windows_core(service: PaperFlowCoreService) -> None:
+    from paperflow.scheduler.tray import start_tray
+
+    exit_requested = threading.Event()
+    service.start()
+    server_thread = service.thread
+    tray = None
+    try:
+        tray = start_tray(service, request_exit=exit_requested.set)
+        while not exit_requested.wait(0.5):
+            if server_thread is None or not server_thread.is_alive():
+                raise RuntimeError("PaperFlow Core HTTP server stopped unexpectedly")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            service.stop(timeout_seconds=None)
+        finally:
+            if tray is not None:
+                tray.stop()
 
 
 @zotero_service_app.command("start")
@@ -386,7 +429,13 @@ def zotero_service_start(
     session_path = state_root(root) / "zotero-core-session.json"
     existing = read_session(root)
     if existing and _pid_alive(existing.get("pid")):
-        _echo_json({"status": "already-running", "session_state": session_path.relative_to(root).as_posix()})
+        from paperflow.obsidian.onboarding import check_core
+        try:
+            verified = check_core(root)
+        except ValueError as exc:
+            raise typer.BadParameter("A recorded Core process exists but authentication failed; inspect duplicate instances before restarting") from exc
+        _echo_json({"status": "already-running", "base_url": verified["base_url"],
+                    "authenticated": True, "session_state": session_path.relative_to(root).as_posix()})
         return
     if existing:
         session_path.unlink(missing_ok=True)
@@ -406,8 +455,9 @@ def zotero_service_start(
     creationflags = 0
     if os.name == "nt":
         creationflags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            # DETACHED_PROCESS disables CREATE_NO_WINDOW and lets the venv
+            # redirector's child allocate a visible console on Windows.
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
     runtime = runtime_root(root)
@@ -419,7 +469,10 @@ def zotero_service_start(
         stdout=(runtime / "zotero-core-service.out.log").open("ab"),
         stderr=(runtime / "zotero-core-service.err.log").open("ab"),
         creationflags=creationflags,
-        close_fds=os.name != "nt",
+        # Modern Windows Python supports close_fds with redirected stdio.
+        # Inheriting Obsidian's pipes keeps the CLI's Node "close" event pending
+        # for the entire Core lifetime even though the launch command has exited.
+        close_fds=True,
     )
     session = None
     for _ in range(50):
@@ -455,6 +508,22 @@ def zotero_service_status(
     running = _pid_alive(session.get("pid"))
     state = "running" if verified else ("manual-review" if running else "stale")
     _echo_json({"status": state, "pid": session.get("pid"), "base_url": session.get("base_url"), "network_scope": "loopback-only"})
+
+
+@zotero_service_app.command("autostart")
+def zotero_service_autostart(
+    vault: Path | None = typer.Option(None, "--vault"),
+    core_root: Path | None = typer.Option(None, "--data-root"),
+    apply: bool = typer.Option(False, "--apply"),
+    remove: bool = typer.Option(False, "--remove"),
+):
+    """查看、注册或移除当前用户的 Windows 无窗口登录启动任务。"""
+    from paperflow.scheduler.autostart import manage_autostart
+    try:
+        _echo_json(manage_autostart(_service_root(vault, core_root), apply=apply,
+                                    remove=remove, standalone=core_root is not None))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @zotero_service_app.command("token")
@@ -1084,6 +1153,26 @@ def verify_workspace_v2_command(
             indent=2,
         )
     )
+
+
+@workspace_app.command("onboard")
+def workspace_onboard(
+    vault: Path = typer.Option(..., "--vault"),
+    apply_changes: bool = typer.Option(False, "--apply/--dry-run"),
+    confirm_digest: str = typer.Option("", "--confirm-digest"),
+    prepare_forms: bool = typer.Option(False, "--prepare-form"),
+    verify_core: bool = typer.Option(False, "--check-core"),
+):
+    """Preview or explicitly initialize the current Obsidian vault, locally."""
+    from paperflow.obsidian.onboarding import initialize, setup_plan, prepare_form, check_core
+    try:
+        if sum((apply_changes, prepare_forms, verify_core)) > 1:
+            raise ValueError("Choose initialization or form preparation separately")
+        result = check_core(vault) if verify_core else (prepare_form(vault) if prepare_forms else (initialize(vault, confirm_digest) if apply_changes else setup_plan(vault)))
+    except (OSError, ValueError, RuntimeError) as exc:
+        _echo_json({"status": "error", "error": str(exc)})
+        raise typer.Exit(1) from exc
+    _echo_json(result)
 
 
 @workspace_app.command("info")
@@ -1968,6 +2057,33 @@ def source_inspect(
     )
 
 
+@source_app.command("schedule")
+def source_schedule(
+    vault: Path | None = typer.Option(None, "--vault"),
+    core_root: Path | None = typer.Option(None, "--data-root"),
+    enabled: bool | None = typer.Option(None, "--enable/--pause", help="启用或暂停 Core 自动订阅同步。"),
+    interval: int | None = typer.Option(None, "--interval", min=1, max=1440, help="自动同步间隔（分钟）。"),
+    sync_now: bool = typer.Option(False, "--sync-now", help="立即请求一次同步。"),
+):
+    """查看或调整正在运行的 PaperFlow Core 订阅调度。"""
+    from paperflow.zotero.local_client import subscription_schedule_request
+
+    if sync_now and (enabled is not None or interval is not None):
+        raise typer.BadParameter("--sync-now 请与调度设置分开执行")
+    changes = {}
+    if enabled is not None:
+        changes["enabled"] = enabled
+    if interval is not None:
+        changes["interval_minutes"] = interval
+    try:
+        result = subscription_schedule_request(
+            _service_root(vault, core_root), changes=changes or None, sync_now=sync_now,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    _echo_json(result)
+
+
 @source_app.command("sync")
 def source_sync(
     name: str | None = typer.Argument(None),
@@ -2092,8 +2208,79 @@ def paper_analyze(
     paper_uid: str,
     provider: str | None = typer.Option(None, "--provider"),
     vault: Path | None = typer.Option(None, "--vault"),
+    edge_prepare: bool = typer.Option(
+        False, "--edge-prepare", help="Stage one PDF for the connected Edge browser."
+    ),
+    edge_result: Path | None = typer.Option(
+        None, "--edge-result", help="Apply a captured Edge reply envelope."
+    ),
+    web_prepare: str | None = typer.Option(None, "--web-prepare", help="Prepare a portable analysis request for chatgpt-web, gemini-web or deepseek-web."),
+    web_result: Path | None = typer.Option(None, "--web-result", help="Import a portable web analysis result."),
+    allow_pdf_upload: bool = typer.Option(
+        False, "--allow-pdf-upload", help="Approve the PDF upload for this Edge job."
+    ),
 ):
-    _echo_json(_paper_analyze_impl(paper_uid, provider, vault))
+    if web_prepare is not None or web_result is not None:
+        if edge_prepare or edge_result is not None or (web_prepare is not None and web_result is not None):
+            raise typer.BadParameter("Select a single preparation or result operation.")
+        if provider is not None or (web_result is not None and allow_pdf_upload):
+            raise typer.BadParameter("Use --web-prepare PROVIDER with --allow-pdf-upload, or --web-result FILE.")
+        service = PaperApplicationService(vault)
+        if web_result is not None:
+            _echo_json(service.import_web_result(paper_uid, web_result).to_dict())
+        else:
+            _echo_json(service.prepare_web_exchange(paper_uid, web_prepare, allow_pdf_upload=allow_pdf_upload))
+        return
+    if not edge_prepare and edge_result is None and not allow_pdf_upload:
+        _echo_json(_paper_analyze_impl(paper_uid, provider, vault))
+        return
+    if edge_prepare and edge_result is not None:
+        raise typer.BadParameter("Use --edge-prepare or --edge-result, not both.")
+    if allow_pdf_upload and not edge_prepare:
+        raise typer.BadParameter("--allow-pdf-upload applies to --edge-prepare.")
+    if provider not in {None, "chatgpt-web"}:
+        raise typer.BadParameter("The attached Edge workflow uses chatgpt-web.")
+    service = PaperApplicationService(vault)
+    if edge_result is None:
+        _echo_json(service.prepare_edge(paper_uid, allow_pdf_upload=allow_pdf_upload))
+    else:
+        _echo_json(service.complete_edge(paper_uid, edge_result).to_dict())
+
+
+@readpaper_app.command("sync")
+def readpaper_sync(
+    repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    from paperflow.readpaper import sync_catalog
+
+    _echo_json(sync_catalog(repository, resolve_vault_root(vault)))
+
+
+@readpaper_app.command("import-analysis")
+def readpaper_import_analysis(
+    paper_uid: str,
+    repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),
+    provider: str = typer.Option(..., "--provider"),
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    from paperflow.readpaper import repository_result
+
+    result = repository_result(repository, paper_uid, provider)
+    _echo_json(PaperApplicationService(vault).import_web_result(
+        paper_uid, result, expected_provider=provider
+    ).to_dict())
+
+
+@readpaper_app.command("add-paper")
+def readpaper_add_paper(
+    paper_uid: str,
+    repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    from paperflow.readpaper_import import add_archived_paper
+
+    _echo_json(add_archived_paper(repository, resolve_vault_root(vault), paper_uid))
 
 
 @paper_app.command("render")
@@ -2480,10 +2667,11 @@ def add_paper(value: str, priority: int = typer.Option(3, min=1, max=5), topic: 
     _echo_json(_paper_add_impl(value, priority, topic, ai, force_refresh, provider, vault))
 
 @app.command()
-def daily(discovery: bool = typer.Option(True, "--discover/--offline", help="使用 --offline 仅处理 Inbox 并生成简报，不访问 arXiv 或 AI。")):
+def daily(
+    discovery: bool | None = typer.Option(None, "--discover/--offline", help="覆盖资料库的自动发现设置。--offline 只处理 Inbox 并生成简报。"),
+):
     """处理 Inbox、发现近期 arXiv 论文、分层筛选、导入并生成每日简报。"""
-    c = cfg()
-    with FileLock(c.root / ".paperflow/runtime/pipeline.lock"): typer.echo(json.dumps(run_daily(c, discovery), ensure_ascii=False, default=str))
+    typer.echo(json.dumps(run_daily(cfg(), discovery), ensure_ascii=False, default=str))
 
 @app.command()
 def discover():
@@ -2531,26 +2719,18 @@ def validate():
     typer.echo(tr(cfg().ui_locale.locale, "validation.passed"))
 
 @app.command()
-def status():
+def status(vault: Path | None = typer.Option(None, "--vault")):
     """显示数据库、Inbox 与最近简报状态。"""
-    c = cfg(); db = Database(c.root / ".paperflow/state/paperflow.db")
+    c = load_config(vault); db = Database(c.root / ".paperflow/state/paperflow.db")
     try: data = db.stats()
     finally: db.close()
     data["pending_requests"] = len(list(c.path("request_folder").glob("*.md")))
     data["daily_briefs"] = len(list(c.path("daily_brief_folder").glob("*.md")))
     data["ui_locale"] = c.ui_locale.locale
     data["ui_locale_source"] = c.ui_locale.source
-    automation_path = c.root / ".obsidian/plugins/paperflow-automation/data.json"
-    if automation_path.exists():
-        automation = json.loads(automation_path.read_text(encoding="utf-8"))
-        data["obsidian_automation"] = {
-            "enabled": automation.get("enabled", False),
-            "daily_local_time": automation.get("dailyLocalTime"),
-            "inbox_interval_minutes": automation.get("inboxIntervalMinutes"),
-            "last_daily_at": automation.get("runtime", {}).get("lastDailyAt"),
-            "last_inbox_at": automation.get("runtime", {}).get("lastInboxAt"),
-            "last_inbox_exit_code": automation.get("runtime", {}).get("lastInboxExitCode"),
-        }
+    automation = automation_status(c.root)
+    if automation is not None:
+        data["obsidian_automation"] = automation
     typer.echo(json.dumps(data, ensure_ascii=False))
 
 @app.command()
@@ -2704,15 +2884,7 @@ def schedule_install_compatibility():
 @schedule_app.command("run-now", hidden=True, deprecated=True)
 def schedule_run_now_compatibility():
     """兼容旧脚本；直接运行每日流程，不调用 Windows 调度器。"""
-    c = cfg()
-    with FileLock(c.root / ".paperflow/runtime/pipeline.lock"):
-        typer.echo(
-            json.dumps(
-                run_daily(c, True),
-                ensure_ascii=False,
-                default=str,
-            )
-        )
+    typer.echo(json.dumps(run_daily(cfg()), ensure_ascii=False, default=str))
 
 
 @schedule_app.command("uninstall")

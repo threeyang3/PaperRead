@@ -4,15 +4,18 @@ import hashlib
 import json
 import shutil
 import subprocess
+import uuid
 from datetime import datetime
 from importlib.resources import as_file, files
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from packaging.version import Version
 from paperflow.models import ImportRequest
 from paperflow.obsidian.frontmatter import read_note
+from paperflow.security.paths import resolve_under
+from paperflow.utils import atomic_json
 
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -76,10 +79,54 @@ def _plugin_status(vault: Path, metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _plugin_configuration(
+    vault: Path, bundle: Path, metadata: dict[str, Any]
+) -> tuple[Path, bytes | None, dict[str, Any] | None, dict[str, str]]:
+    path = resolve_under(
+        vault, ".obsidian", "plugins", metadata["plugin_id"], "data.json"
+    )
+    snapshot = path.read_bytes() if path.is_file() else None
+    current = json.loads(snapshot) if snapshot is not None else {}
+    if not isinstance(current, dict):
+        raise ValueError("Expected a Form Flow settings object")
+    defaults = json.loads((bundle / "default-data.json").read_text(encoding="utf-8"))
+    settings = {**defaults, **current}
+    integrations = settings["formIntegrations"]
+    if not isinstance(integrations, dict):
+        raise ValueError("Expected a Form Flow formIntegrations object")
+    settings["formIntegrations"] = {**defaults["formIntegrations"], **integrations}
+
+    destinations = dict(metadata["files"])
+    original_script = PurePosixPath(destinations["scripts/paper-import-request.js"])
+    script_folder = settings["scriptFolder"]
+    if not isinstance(script_folder, str):
+        raise ValueError("Expected a Vault-relative Form Flow script folder")
+    folder_parts = PurePosixPath(script_folder.replace("\\", "/")).parts
+    if not folder_parts:
+        raise ValueError("Expected a Vault-relative Form Flow script folder")
+    script = resolve_under(
+        vault, *folder_parts, original_script.name, label="Form Flow script"
+    )
+    destinations["scripts/paper-import-request.js"] = script.relative_to(vault.resolve()).as_posix()
+    return path, snapshot, settings if current != settings else None, destinations
+
+
 def integration_status(vault: Path) -> dict[str, Any]:
     bundle, metadata = _metadata()
+    plugin = _plugin_status(vault, metadata)
+    destinations = metadata["files"]
+    configured = False
+    configuration_error = None
+    if plugin["installed"]:
+        try:
+            _, _, changes, destinations = _plugin_configuration(
+                vault, bundle, metadata
+            )
+            configured = changes is None
+        except (OSError, ValueError) as exc:
+            configuration_error = str(exc)
     files_status: list[dict[str, Any]] = []
-    for source_name, destination_name in metadata["files"].items():
+    for source_name, destination_name in destinations.items():
         source = bundle / source_name
         destination = vault / destination_name
         files_status.append(
@@ -97,15 +144,17 @@ def integration_status(vault: Path) -> dict[str, Any]:
                 ).exists(),
             }
         )
-    plugin = _plugin_status(vault, metadata)
     return {
         "integration": "form-flow",
         "integration_version": metadata["integration_version"],
         "plugin": plugin,
         "files": files_status,
+        "configured": configured,
+        "configuration_error": configuration_error,
         "healthy": plugin["installed"]
         and plugin["enabled"]
         and plugin["compatible"]
+        and configured
         and all(item["matches_bundle"] for item in files_status),
     }
 
@@ -161,20 +210,27 @@ def install_or_upgrade(vault: Path, *, mode: str = "install") -> dict[str, Any]:
             f"Form Flow {plugin['version']} is too old; "
             f">= {metadata['minimum_plugin_version']} is required."
         )
+    settings_path, original_settings, settings, destinations = _plugin_configuration(
+        vault, bundle, metadata
+    )
     state_path = vault / ".paperflow/state/integrations/form-flow.json"
     previous: dict[str, str] = {}
     if state_path.exists():
-        previous = json.loads(state_path.read_text(encoding="utf-8")).get(
-            "installed_hashes", {}
-        )
+        old_state = json.loads(state_path.read_text(encoding="utf-8"))
+        previous = dict(old_state.get("installed_hashes", {}))
+        # Older states recorded the user's hash on merge-review. That hash is
+        # not proof that the file is ours and must never authorize replacement.
+        for action in old_state.get("actions", []):
+            if action.get("action") == "merge-review":
+                previous.pop(action.get("path"), None)
     backup = (
         vault
         / ".paperflow/backups"
-        / f"form-flow-{datetime.now(BEIJING).strftime('%Y%m%d-%H%M%S')}"
+        / f"form-flow-{datetime.now(BEIJING).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
     )
     installed_hashes: dict[str, str] = {}
     actions: list[dict[str, str]] = []
-    for source_name, destination_name in metadata["files"].items():
+    for source_name, destination_name in destinations.items():
         source = bundle / source_name
         destination = vault / destination_name
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -206,7 +262,15 @@ def install_or_upgrade(vault: Path, *, mode: str = "install") -> dict[str, Any]:
                 "candidate": conflict.relative_to(vault).as_posix(),
             }
         )
-        installed_hashes[destination_name] = current_hash
+    configuration_changed = settings is not None and not any(
+        item["action"] == "merge-review" for item in actions
+    )
+    if configuration_changed:
+        shutil.copytree(vault / ".obsidian", backup / ".obsidian", symlinks=True)
+        actual_settings = settings_path.read_bytes() if settings_path.is_file() else None
+        if actual_settings != original_settings:
+            raise ValueError("Form Flow settings changed during setup; run preparation again")
+        atomic_json(settings_path, settings)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state = {
         "integration": "form-flow",
@@ -215,6 +279,12 @@ def install_or_upgrade(vault: Path, *, mode: str = "install") -> dict[str, Any]:
         "updated_at": datetime.now(BEIJING).isoformat(),
         "installed_hashes": installed_hashes,
         "actions": actions,
+        "configuration_changed": configuration_changed,
+        "reload_required": configuration_changed or any(
+            item["path"] == destinations["scripts/paper-import-request.js"]
+            and item["action"] in {"installed", "upgraded"}
+            for item in actions
+        ),
     }
     temporary_state = state_path.with_name(state_path.name + ".tmp")
     temporary_state.write_text(

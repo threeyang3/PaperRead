@@ -1,10 +1,14 @@
 # PaperFlow
 
-PaperFlow is a local-first, installable paper-learning workflow for arbitrary
-Obsidian Vaults. It discovers and imports papers, validates PDFs, records
-versioned source metadata, runs configurable Codex/Claude/ChatGPT Web/Mock analysis,
-preserves personal reading data, renders Obsidian notes and Bases, and can
-exchange privacy-scanned structured records through a Public Feed.
+PaperFlow connects Zotero's PDF reader to an Obsidian Vault through a local Core.
+You can read and annotate in Zotero, keep a private notebook in Obsidian, and
+reuse analyses already produced in a browser or saved in a ReadPaper archive.
+
+## 本机阅读与换机
+
+- 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。网页 AI 回传与 ReadPaper 接入当前随开发预览提供。已有库保留原论文、PDF、分析和私人笔记，在新电脑重新配对两个客户端。[获取正式版或开发预览](docs/getting-started.md#download-paperflow) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
+- 打开 Obsidian 控制中心的 **分析已导入论文 → 网页 AI 与 ReadPaper 仓库**。可打开已有精读和讨论，加入查验过的归档 PDF，或导入 GPT Pro 等生产者已存好的结构化结果。Zotero Reader 与 Obsidian 使用同一篇论文的当前分析。[ReadPaper 目录与论文](docs/readpaper.md) · [网页回传协议及生产者提示词](docs/web-analysis-exchange.md)
+- 新的公开论文分析统一写入 **ReadPaper**。在档案根目录按 `paper_uid` 查 `analysis-index.json`，可以找到精读笔记、历史 Feed 分析和网页 AI 结果。日常使用可以关闭 Feed 订阅和发布。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 The application and each Vault are separate:
 
@@ -18,34 +22,39 @@ The application and each Vault are separate:
 - Community Contributions are immutable opt-in public snapshots and
   subscription caches never become User or AI data.
 
-Public software and public data are also separate:
-
-- application code, releases, migrations, schemas, templates, and Obsidian
-  integrations live in
-  [`threeyang3/PaperRead`](https://github.com/threeyang3/PaperRead);
-- the versioned, privacy-scanned subscription Feed lives in
-  [`threeyang3/ArXiv-data`](https://github.com/threeyang3/ArXiv-data).
-
-The code is MIT licensed. Published data records use CC BY 4.0, while linked
-papers and third-party resources retain their original licenses.
+PaperRead distributes the MIT-licensed application. ReadPaper is the public
+archive for new analyses and retains each source's attribution and licence.
+Existing Feed clients can still subscribe to the historical CC BY 4.0
+ArXiv-data snapshot. [Repository guide](docs/repository-separation.md)
 
 ## Install and initialize
 
-Python 3.11 or newer is required.
+Install Python 3.11 or newer and the Core wheel from the PaperRead installer
+bundle. Use the matching development preview for web AI result import and
+ReadPaper integration. [Downloads and setup](docs/getting-started.md#download-paperflow)
+
+After installing Core, initialize a new Obsidian Vault and check your first paper.
 
 ```powershell
-pipx install .
 paperflow init --vault "D:\Notes\Research"
 paperflow doctor --vault "D:\Notes\Research"
 paperflow paper add "https://arxiv.org/abs/2504.16054" --vault "D:\Notes\Research"
 paperflow paper inspect "arxiv:2504.16054" --vault "D:\Notes\Research"
 ```
 
-For automation, PaperFlow uses the Vault's `PaperFlow Automation` Obsidian
-plugin while Obsidian is open. Manual paper entry remains the official Form
-Flow plugin (`form-flow`) 0.0.8 or newer. Windows Task Scheduler is not used;
-the visible `schedule` commands only remove or inspect legacy tasks. Hidden
-compatibility names cannot install tasks; `run-now` directly invokes PaperFlow.
+The current development preview adds a first-run wizard to the `PaperFlow
+Automation` Obsidian plugin. Install Python/Core separately, enable the plugin
+in the intended Vault, then preview initialization and connect Core and Zotero.
+The wizard preserves existing files and leaves automation disabled for new
+Vaults. See [Windows setup](docs/installation/windows.md) for the prerequisites
+and preview limitations. Manual paper entry remains official Form Flow
+(`form-flow`) 0.0.8 or newer.
+
+Core can own background scheduling independently of Obsidian. On Windows,
+`paperflow zotero service autostart` manages a current-user login task; legacy
+`schedule` commands still only inspect or remove old pipeline tasks. The
+Obsidian scheduler is retained for compatibility and yields to a verified Core
+owner. See [automation](docs/automation.md).
 
 Chinese Obsidian locales receive Chinese UI labels, dashboards, prompts, and
 generated explanation sections where practical. Original paper titles,

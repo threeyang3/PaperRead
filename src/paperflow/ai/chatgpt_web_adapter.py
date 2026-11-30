@@ -6,6 +6,7 @@ import re
 import shutil
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,12 @@ def _extract_json(text: str) -> dict[str, Any]:
     return json.loads(candidate)
 
 
+class _UserActionRequired(RuntimeError):
+    def __init__(self, detail: str, message: str):
+        super().__init__(message)
+        self.detail = detail
+
+
 class ChatGPTWebAdapter:
     provider = "chatgpt-web"
 
@@ -85,7 +92,7 @@ class ChatGPTWebAdapter:
                 "status": status,
                 "detail": detail,
                 "actual_model": self.actual_model,
-            "checked_at": iso_utc(),
+                "checked_at": iso_utc(),
             },
         )
 
@@ -108,6 +115,82 @@ class ChatGPTWebAdapter:
             record=record,
         ).path
 
+    def _send_and_read(self, page: Any, send: Any, timeout: int) -> str:
+        messages = page.locator('[data-message-author-role="assistant"]')
+        stop = page.locator('button[data-testid="stop-button"], button[aria-label*="stop" i]')
+        previous_count = messages.count()
+        send.click()
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            if stop.count() == 0 and messages.count() > previous_count:
+                response = messages.last.inner_text()
+                if response.strip():
+                    return response
+            page.wait_for_timeout(min(1000, remaining * 1000))
+        raise TimeoutError("ChatGPT Web analysis timed out")
+
+    def _interact(
+        self, context: Any, staged_pdf: Path, prompt: str
+    ) -> tuple[str, dict[str, Any]]:
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto(self.base_url, wait_until="domcontentloaded", timeout=120_000)
+        page_text = page.locator("body").inner_text().casefold()
+        if "verify you are human" in page_text or "captcha" in page_text:
+            raise _UserActionRequired(
+                "captcha", "ChatGPT requires human verification; take over the dedicated Edge window"
+            )
+        if page.locator('input[type="password"]').count():
+            raise _UserActionRequired(
+                "login", "ChatGPT login is required; sign in using the dedicated Edge profile"
+            )
+        model_button = page.locator(
+            'button[data-testid*="model"], button[aria-label*="model" i]'
+        ).first
+        if model_button.count() == 0:
+            raise _UserActionRequired("model-selector", "ChatGPT model selector was not found")
+        model_button.click()
+        menu_text = page.locator('[role="menu"], [role="listbox"]').last.inner_text()
+        selected = next(
+            (name for name in self.model_preference if name.casefold() in menu_text.casefold()),
+            "",
+        )
+        if not selected:
+            raise _UserActionRequired(
+                "strongest-model", "The strongest visible ChatGPT model could not be identified"
+            )
+        option = page.get_by_text(selected, exact=False).last
+        self.actual_model = option.inner_text().strip()
+        if not self.actual_model:
+            raise _UserActionRequired("strongest-model", "The selected ChatGPT model had no label")
+        option.click()
+
+        file_input = page.locator('input[type="file"]').last
+        if file_input.count() == 0:
+            attach = page.locator(
+                'button[aria-label*="attach" i], button[data-testid*="attach"]'
+            ).first
+            if attach.count() == 0:
+                raise RuntimeError("ChatGPT PDF upload control was not found")
+            attach.click()
+            file_input = page.locator('input[type="file"]').last
+        file_input.set_input_files(str(staged_pdf))
+        composer = page.locator('#prompt-textarea, textarea, [contenteditable="true"]').last
+        composer.fill(prompt)
+        send = page.locator(
+            'button[data-testid="send-button"], button[aria-label*="send" i]'
+        ).last
+        response = self._send_and_read(page, send, self.timeout)
+        try:
+            return response, _extract_json(response)
+        except ValueError:
+            composer.fill(
+                "The previous response was not valid JSON. Return only one "
+                "JSON object that conforms exactly to the requested schema; "
+                "do not add Markdown fences or commentary."
+            )
+            response = self._send_and_read(page, send, min(self.timeout, 600))
+            return response, _extract_json(response)
+
     def analyze(self, metadata: PaperMetadata, text_path: Path) -> Analysis:
         if not self.allow_pdf_upload:
             raise PermissionError(
@@ -122,135 +205,44 @@ class ChatGPTWebAdapter:
                 "Playwright is not installed; install paperflow[browser]"
             ) from exc
 
-        pdf = self._paper_pdf(metadata)
-        schema = schema_path(self.root)
-        prompt = prompt_path(self.root).read_text(encoding="utf-8")
-        prompt += (
-            "\n\nAnalyze the attached PDF. METADATA:\n"
-            + metadata.model_dump_json(indent=2)
-            + "\nReturn one schema-valid JSON object."
-        )
-        staging_root = runtime_root(self.root) / "staging"
-        staging_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=staging_root) as temporary:
-            staged_pdf = Path(temporary) / "paper.pdf"
-            shutil.copy2(pdf, staged_pdf)
-            response_text = ""
-            with sync_playwright() as playwright:
-                context = playwright.chromium.launch_persistent_context(
-                    str(self.browser_profile_dir),
-                    executable_path=str(self.browser_executable),
-                    headless=False,
-                    accept_downloads=False,
-                )
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(self.base_url, wait_until="domcontentloaded", timeout=120_000)
-                page_text = page.locator("body").inner_text().casefold()
-                if "verify you are human" in page_text or "captcha" in page_text:
-                    self._save_state("user-action-required", "captcha")
-                    context.close()
-                    raise RuntimeError(
-                        "ChatGPT requires human verification; take over the dedicated Edge window"
+        self.actual_model = ""
+        try:
+            pdf = self._paper_pdf(metadata)
+            schema = schema_path(self.root)
+            prompt = prompt_path(self.root).read_text(encoding="utf-8")
+            prompt += (
+                "\n\nAnalyze the attached PDF. METADATA:\n"
+                + metadata.model_dump_json(indent=2)
+                + "\nReturn one schema-valid JSON object."
+            )
+            staging_root = runtime_root(self.root) / "staging"
+            staging_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=staging_root) as temporary:
+                staged_pdf = Path(temporary) / "paper.pdf"
+                shutil.copy2(pdf, staged_pdf)
+                with sync_playwright() as playwright, closing(
+                    playwright.chromium.launch_persistent_context(
+                        str(self.browser_profile_dir),
+                        executable_path=str(self.browser_executable),
+                        headless=False,
+                        accept_downloads=False,
                     )
-                if page.locator('input[type="password"]').count():
-                    self._save_state("user-action-required", "login")
-                    context.close()
-                    raise RuntimeError(
-                        "ChatGPT login is required; sign in using the dedicated Edge profile"
-                    )
-                model_button = page.locator(
-                    'button[data-testid*="model"], button[aria-label*="model" i]'
-                ).first
-                if model_button.count() == 0:
-                    self._save_state("user-action-required", "model-selector")
-                    context.close()
-                    raise RuntimeError("ChatGPT model selector was not found")
-                model_button.click()
-                menu_text = page.locator('[role="menu"], [role="listbox"]').last.inner_text()
-                selected = next(
-                    (name for name in self.model_preference if name.casefold() in menu_text.casefold()),
-                    "",
-                )
-                if not selected:
-                    self._save_state("user-action-required", "strongest-model")
-                    context.close()
-                    raise RuntimeError("The strongest visible ChatGPT model could not be identified")
-                option = page.get_by_text(selected, exact=False).last
-                self.actual_model = option.inner_text().strip()
-                option.click()
-
-                file_input = page.locator('input[type="file"]').last
-                if file_input.count() == 0:
-                    attach = page.locator(
-                        'button[aria-label*="attach" i], button[data-testid*="attach"]'
-                    ).first
-                    if attach.count() == 0:
-                        context.close()
-                        raise RuntimeError("ChatGPT PDF upload control was not found")
-                    attach.click()
-                    file_input = page.locator('input[type="file"]').last
-                file_input.set_input_files(str(staged_pdf))
-                composer = page.locator(
-                    '#prompt-textarea, textarea, [contenteditable="true"]'
-                ).last
-                composer.fill(prompt)
-                send = page.locator(
-                    'button[data-testid="send-button"], button[aria-label*="send" i]'
-                ).last
-                send.click()
-                deadline = time.monotonic() + self.timeout
-                while time.monotonic() < deadline:
-                    stop = page.locator(
-                        'button[data-testid="stop-button"], button[aria-label*="stop" i]'
-                    )
-                    if stop.count() == 0 and page.locator('[data-message-author-role="assistant"]').count():
-                        break
-                    page.wait_for_timeout(1000)
-                else:
-                    context.close()
-                    raise TimeoutError("ChatGPT Web analysis timed out")
-                response_text = page.locator(
-                    '[data-message-author-role="assistant"]'
-                ).last.inner_text()
-                try:
-                    value = _extract_json(response_text)
-                except (ValueError, json.JSONDecodeError):
-                    composer = page.locator(
-                        '#prompt-textarea, textarea, [contenteditable="true"]'
-                    ).last
-                    composer.fill(
-                        "The previous response was not valid JSON. Return only one "
-                        "JSON object that conforms exactly to the requested schema; "
-                        "do not add Markdown fences or commentary."
-                    )
-                    page.locator(
-                        'button[data-testid="send-button"], '
-                        'button[aria-label*="send" i]'
-                    ).last.click()
-                    deadline = time.monotonic() + min(self.timeout, 600)
-                    previous_count = page.locator(
-                        '[data-message-author-role="assistant"]'
-                    ).count()
-                    while time.monotonic() < deadline:
-                        messages = page.locator(
-                            '[data-message-author-role="assistant"]'
-                        )
-                        stop = page.locator(
-                            'button[data-testid="stop-button"], '
-                            'button[aria-label*="stop" i]'
-                        )
-                        if stop.count() == 0 and messages.count() > previous_count:
-                            break
-                        page.wait_for_timeout(1000)
-                    response_text = page.locator(
-                        '[data-message-author-role="assistant"]'
-                    ).last.inner_text()
-                    value = _extract_json(response_text)
-                context.close()
+                ) as context:
+                    response_text, value = self._interact(context, staged_pdf, prompt)
             validate_text_quality(value, label="chatgpt-web-analysis")
-            self._save_state("ready", self.actual_model)
+            analysis = validate_analysis(value, schema)
             atomic_write(
                 ai_log_path(self.root, f"{iso_utc().replace(':', '-')}-chatgpt-web.txt"),
                 response_text,
             )
-            return validate_analysis(value, schema)
+        except _UserActionRequired as exc:
+            self._save_state("user-action-required", exc.detail)
+            raise
+        except TimeoutError:
+            self._save_state("failed", "timeout")
+            raise
+        except Exception:
+            self._save_state("failed", "analysis-failed")
+            raise
+        self._save_state("ready", self.actual_model)
+        return analysis

@@ -4,7 +4,7 @@ import hashlib
 import json
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
 
 from paperflow.versioning import VERSIONS
 
@@ -92,6 +92,16 @@ class AnalysisIdentity(BaseModel):
     prompt_version: str
     analysis_schema_version: int = VERSIONS.ai_analysis_schema_version
     source_content_hash: str
+    result_sha256: str = ""
+
+    @model_serializer(mode="wrap")
+    def serialize_identity(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        fields = handler(self)
+        # Local provider records created before the portable exchange have no output digest.
+        # Their serialized identity and existing immutable path must remain byte-for-byte stable.
+        if not self.result_sha256:
+            fields.pop("result_sha256", None)
+        return fields
 
     @property
     def analysis_id(self) -> str:
@@ -132,7 +142,7 @@ RAW_EXCLUDED = {
     "paper_has_dataset",
 }
 AI_SPECIAL = {"sections", "version_change_note"}
-DERIVED_KEYS = {"extraction", "note_path", "json_path", "layer_paths"}
+DERIVED_KEYS = {"extraction", "note_path", "json_path", "layer_paths", "web_result_sha256"}
 
 
 def split_legacy_record(
@@ -193,6 +203,7 @@ def split_legacy_record(
         prompt_version=str(record.get("ai_analysis_prompt_version") or "legacy"),
         analysis_schema_version=VERSIONS.ai_analysis_schema_version,
         source_content_hash=str(record.get("system_content_hash") or ""),
+        result_sha256=str(record.get("web_result_sha256") or ""),
     )
     ai = None
     if str(record.get("ai_analysis_status") or "").lower() == "complete":

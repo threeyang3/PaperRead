@@ -6,7 +6,23 @@ from typing import Any
 
 from paperflow.paths.templates import ALLOWED_VARIABLES, SafePathTemplate, resolve_inside, safe_component
 from paperflow.text_quality import display_title, short_title
+from paperflow.utils import safe_slug
 from paperflow.workspace import WorkspaceSettings
+
+
+def vault_paper_record_path(root: Path, paper_uid: str) -> Path:
+    """Find the Vault aggregate, including snapshots from older Zotero Core builds."""
+    directory = root / ".paperflow/data/papers"
+    component = safe_slug(paper_uid)
+    if ":" not in paper_uid:
+        component = safe_component(component, max_length=200)
+    path = directory / f"{component}.json"
+    if not path.is_file():
+        for legacy in (safe_component(paper_uid), safe_component(paper_uid.replace(":", "_"))):
+            candidate = directory / f"{legacy}.json"
+            if candidate.is_file():
+                return candidate
+    return path
 
 
 def record_variables(record: dict[str, Any], *, profile: str = "full_analysis") -> dict[str, Any]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 import uuid
 from paperflow.config import Config
+from paperflow.locking import FileLock, pipeline_lock
 from .daily_brief import write_daily_brief
 from .discover import discover
 from .import_paper import import_paper
@@ -12,7 +13,14 @@ from paperflow.retention import cleanup_ai_logs
 from paperflow.sync_safety import assert_no_sync_conflicts
 
 
-def run_daily(cfg: Config, discover_enabled: bool = True) -> dict:
+def run_daily(cfg: Config, discover_enabled: bool | None = None) -> dict:
+    if discover_enabled is None:
+        discover_enabled = cfg.section("discovery").get("enabled", True)
+    with pipeline_lock(cfg.root) as lock:
+        return _run_daily(cfg, discover_enabled, lock)
+
+
+def _run_daily(cfg: Config, discover_enabled: bool, lock: FileLock) -> dict:
     assert_no_sync_conflicts(cfg.root)
     run_id = str(uuid.uuid4())
     logger = configure_logging(cfg.root, "daily")
@@ -23,7 +31,7 @@ def run_daily(cfg: Config, discover_enabled: bool = True) -> dict:
     logger.info("Daily run started", extra={"run_id": run_id, "stage": "daily"})
     stats = {"imported": 0, "existing": 0, "updated": 0, "failed": 0, "manual": 0, "ai_filtered": 0, "manual_review": 0}
     papers, errors = [], []
-    first = process_inbox(cfg)
+    first = process_inbox(cfg, held_lock=lock)
     stats["manual"] += first["processed"]
     stats["failed"] += first["failed"]
     try:
@@ -43,7 +51,7 @@ def run_daily(cfg: Config, discover_enabled: bool = True) -> dict:
     except Exception as exc:
         stats["failed"] += 1
         errors.append(f"discovery: {exc}")
-    last = process_inbox(cfg)
+    last = process_inbox(cfg, held_lock=lock)
     stats["manual"] += last["processed"]
     stats["failed"] += last["failed"]
     brief = write_daily_brief(cfg, run_id, stats, papers, errors)

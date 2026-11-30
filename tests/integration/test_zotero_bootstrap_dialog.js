@@ -215,3 +215,54 @@ assert.equal(rootUriSandbox.loadCoreClient(), RootUriCoreClient);
 assert.deepEqual(loadedUris, ["file:///plugin-root/src/core-client.js"]);
 
 console.log("PaperFlow Zotero rootURI subscript loader tests passed");
+
+async function testAnalysisQueuesOnlyVerifiedAttachments() {
+  const statuses = new Map([
+    ["arxiv:2607.00001", "manual-review"],
+    ["arxiv:2607.00002", "reused"],
+    ["arxiv:2607.00003", "stored"],
+  ]);
+  const attachmentHash = "a".repeat(64);
+  const enqueued = [];
+  const projections = [];
+  rootUriSandbox.scheduleProjectionJob = (itemKey, jobId) => projections.push([itemKey, jobId]);
+  let message = "";
+  rootUriSandbox.notify = (value) => { message = value; };
+  rootUriSandbox.loadZoteroApi = () => class {
+    selectedItems() {
+      return [...statuses.keys()].map((uid, index) => ({ uid, key: `ZOTERO${index}` }));
+    }
+    paperSnapshot(item) { return { paper_uid: item.uid }; }
+    async pdfAttachment() {
+      return { bytes: new Uint8Array(768 * 1024 + 1), sha256: attachmentHash, filename: "paper.pdf" };
+    }
+  };
+  rootUriSandbox.configuredCore = () => ({
+    async importPaper() {},
+    async uploadPdfChunk(uid, chunk, options) {
+      assert.equal(options.sha256, attachmentHash);
+      if (options.offset + chunk.byteLength < options.total) return { status: "staging" };
+      return {
+        status: statuses.get(uid),
+        sha256: uid === "arxiv:2607.00003" ? "b".repeat(64) : attachmentHash,
+      };
+    },
+    async enqueueAnalysis(job) { enqueued.push(job); return { job_id: "selected-analysis-job" }; },
+  });
+
+  await rootUriSandbox.analyzeSelectedItems();
+
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].paper_uid, "arxiv:2607.00002");
+  assert.equal(enqueued[0].source_content_hash, attachmentHash);
+  assert.deepEqual(projections, [["ZOTERO1", "selected-analysis-job"]]);
+  assert.match(message, /已排队 1 篇/);
+  assert.match(message, /1 篇 PDF 与 Core 版本不同，待审核/);
+  assert.match(message, /1 篇未能验证或排队/);
+  console.log("PaperFlow Zotero selected PDF staging tests passed");
+}
+
+testAnalysisQueuesOnlyVerifiedAttachments().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

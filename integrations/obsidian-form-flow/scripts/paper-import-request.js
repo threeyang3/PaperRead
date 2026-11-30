@@ -21,7 +21,17 @@ async function entry() {
   const yaml = obsidian.stringifyYaml(data).trimEnd();
   const note = String(form["备注"] ?? "");
   const content = `---\n${yaml}\n---\n\n# 论文导入请求\n\n## 用户备注\n\n${note}\n`;
-  const path = `50 Inbox/Paper Requests/${stamp}-${requestId}.md`;
+  const requestFolder = "50 Inbox/Paper Requests";
+  for (const folder of ["50 Inbox", requestFolder]) {
+    if (app.vault.getAbstractFileByPath(folder) instanceof obsidian.TFolder) continue;
+    try {
+      await app.vault.createFolder(folder);
+    } catch (error) {
+      // Another request can create the folder while this form is submitting.
+      if (!(app.vault.getAbstractFileByPath(folder) instanceof obsidian.TFolder)) throw error;
+    }
+  }
+  const path = `${requestFolder}/${stamp}-${requestId}.md`;
   await app.vault.create(path, content);
   new Notice(`论文导入请求已创建：${requestId}`);
 }

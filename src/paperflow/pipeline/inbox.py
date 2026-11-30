@@ -4,6 +4,7 @@ from pathlib import Path
 from paperflow.application import AddPaperRequest, PaperApplicationService
 from paperflow.config import Config
 from paperflow.database import Database
+from paperflow.locking import FileLock, pipeline_lock
 from paperflow.obsidian.form_flow import parse_request, request_path_is_safe
 from paperflow.obsidian.frontmatter import read_note, write_note
 from paperflow.utils import iso_utc
@@ -24,7 +25,14 @@ def _resolve(cfg: Config, request: str | None) -> list[Path]:
     raise FileNotFoundError(f"Request not found in safe inbox: {request}")
 
 
-def process_inbox(cfg: Config, request: str | None = None) -> dict[str, int]:
+def process_inbox(
+    cfg: Config, request: str | None = None, *, held_lock: FileLock | None = None,
+) -> dict[str, int]:
+    with pipeline_lock(cfg.root, held_lock) as lock:
+        return _process_inbox(cfg, request, lock)
+
+
+def _process_inbox(cfg: Config, request: str | None, lock: FileLock) -> dict[str, int]:
     assert_no_sync_conflicts(cfg.root)
     stats = {"processed": 0, "failed": 0, "skipped": 0}
     logger = configure_logging(cfg.root, "inbox")
@@ -64,7 +72,8 @@ def process_inbox(cfg: Config, request: str | None = None) -> dict[str, int]:
                         user_note=note,
                         source_request_id=item.request_id,
                         import_method="form-flow",
-                    )
+                    ),
+                    held_lock=lock,
                 )
                 frontmatter["status"] = "completed"
                 frontmatter["processed_at"] = iso_utc()

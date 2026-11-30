@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pymupdf
+import pytest
+from typer.testing import CliRunner
+
+from paperflow.ai.mock_adapter import MockAdapter
+from paperflow.application import PaperApplicationService
+from paperflow.cli import app
+from paperflow.data.records import AnalysisIdentity
+from paperflow.data.user_store import merge_and_save_user_record
+from paperflow.models import PaperMetadata
+from paperflow.obsidian.frontmatter import read_note, write_note
+from paperflow.utils import atomic_json, sha256_bytes
+from paperflow.workspace import init_workspace, install_workspace_resources, load_workspace_settings
+from paperflow.zotero.core_service import PaperFlowCoreService
+
+
+def _vault(root: Path, metadata: PaperMetadata, data: bytes) -> PaperFlowCoreService:
+    init_workspace(root)
+    install_workspace_resources(root, load_workspace_settings(root)[1])
+    core = PaperFlowCoreService(root, port=0)
+    core.import_paper(metadata.model_dump(mode="json"))
+    core.stage_pdf_chunk(
+        metadata.paper_uid,
+        data,
+        offset="0",
+        total=str(len(data)),
+        expected_sha256=sha256_bytes(data),
+        filename="selected.pdf",
+    )
+    return core
+
+
+def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Path) -> None:
+    uid = "arxiv:2606.00123"
+    metadata = PaperMetadata(
+        paper_uid=uid,
+        paper_arxiv_id="2606.00123",
+        paper_year=2026,
+        paper_title="Selected PDF for the portable analysis protocol",
+        paper_abs_url="https://arxiv.org/abs/2606.00123v1",
+        paper_pdf_url="https://arxiv.org/pdf/2606.00123v1",
+    )
+    with pymupdf.open() as document:
+        document.new_page().insert_text((42, 52), "A public test fixture")
+        pdf = document.tobytes()
+    producer = tmp_path / "producer"
+    consumer = tmp_path / "consumer"
+    _vault(producer, metadata, pdf)
+    reader = _vault(consumer, metadata, pdf)
+    service = PaperApplicationService(consumer)
+    prior = service.analyze(uid, provider="mock").artifacts["record"]
+    previous_ai = consumer / prior["layer_paths"]["ai"]
+    previous_ai_bytes = previous_ai.read_bytes()
+    raw = consumer / prior["layer_paths"]["raw"]
+    raw_bytes = raw.read_bytes()
+    merge_and_save_user_record(consumer, prior, {"user_added_tags": ["mine"]})
+    hub = consumer / prior["note_path"]
+    fields, body = read_note(hub)
+    fields["user_rating"] = 4
+    private_note = r"Keep this equation $\pi(a|s)$, a literal \1 and C:\Users\me."
+    body = body.replace("<!-- USER_NOTES_START -->", f"<!-- USER_NOTES_START -->\n{private_note}")
+    write_note(hub, fields, body)
+
+    runner = CliRunner()
+    command = ["paper", "analyze", uid]
+    prepared = runner.invoke(
+        app, [*command, "--web-prepare", "gemini-web", "--vault", str(producer)]
+    )
+    assert prepared.exit_code != 0
+    assert not list((producer / ".paperflow/runtime/staging").rglob("prompt.txt"))
+
+    analysis = MockAdapter().analyze(metadata, tmp_path / "unused").model_dump(mode="json")
+    checkout = tmp_path / "checkout"
+    paper_dir = checkout / "papers" / "example"
+    result_path = paper_dir / "notes" / "paperflow"
+    atomic_json(paper_dir / "metadata.json", {"id": uid})
+    atomic_json(
+        checkout / "catalog.json",
+        {
+            "schema_version": 1,
+            "papers": [{"paper_uid": uid, "metadata_path": "papers/example/metadata.json"}],
+        },
+    )
+    submit = [*command, "--vault", str(consumer), "--web-result"]
+    for provider, model in (
+        ("gemini-web", "Gemini test model"),
+        ("deepseek-web", "DeepSeek test model"),
+        ("chatgpt-web", "GPT test model"),
+    ):
+        prepared = runner.invoke(
+            app,
+            [*command, "--vault", str(producer), "--web-prepare", provider, "--allow-pdf-upload"],
+        )
+        assert prepared.exit_code == 0, prepared.output or repr(prepared.exception)
+        request = json.loads(prepared.stdout)
+        assert Path(request["pdf_path"]).read_bytes() == pdf
+        prompt = Path(request["prompt_path"]).read_text(encoding="utf-8")
+        assert provider in prompt and request["pdf_sha256"] in prompt and uid in prompt
+        assert private_note not in prompt and str(producer) not in prompt
+        assert "paper-analysis.schema.json" not in prompt  # schema inlined
+        envelope = {
+            key: request[key]
+            for key in (
+                "protocol",
+                "paper_uid",
+                "source_version",
+                "pdf_sha256",
+                "prompt_version",
+                "provider",
+            )
+        } | {
+            "model": model,
+            "producer": "gpt-pro",
+            "analyzed_at": "2026-11-30T11:12:13+08:00",
+            "analysis": analysis,
+        }
+        path = result_path / f"{provider}.json"
+        atomic_json(path, envelope)
+        result = runner.invoke(
+            app,
+            [
+                "readpaper",
+                "import-analysis",
+                uid,
+                "--provider",
+                provider,
+                "--repository",
+                str(checkout),
+                "--vault",
+                str(consumer),
+            ],
+        )
+        assert result.exit_code == 0, result.output or repr(result.exception)
+        record = json.loads(result.stdout)["record"]
+        immutable = consumer / record["layer_paths"]["ai"]
+        original = immutable.read_bytes()
+        saved = json.loads(original)
+        assert saved["identity"]["provider"] == provider
+        assert saved["identity"]["model"] == model
+        assert saved["identity"]["source_content_hash"] == sha256_bytes(pdf)
+        assert saved["identity"]["result_sha256"] == record["web_result_sha256"]
+        assert saved["analyzed_at"] == "2026-11-30T03:12:13+00:00"
+        assert (
+            saved["publisher"] == "gpt-pro"
+            and saved["analysis"]["sections"] == analysis["sections"]
+        )
+        assert record["user_rating"] == 4 and "mine" in record["user_added_tags"]
+        assert model in reader.ai_markdown(uid)["content"]
+        assert read_note(hub)[0]["ai_analysis_model"] == model and private_note in read_note(hub)[1]
+        assert previous_ai.read_bytes() == previous_ai_bytes and raw.read_bytes() == raw_bytes
+
+        # Reformatting a checked-out JSON file must not create an AI revision.
+        path.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+        repeated = runner.invoke(app, [*submit, str(path)])
+        assert repeated.exit_code == 0, repeated.output or repr(repeated.exception)
+        assert json.loads(repeated.stdout)["analysis_reused"] is True
+        assert immutable.read_bytes() == original
+        changed = {**analysis, "ai_summary_short": "A corrected reading from the same model."}
+        atomic_json(path, {**envelope, "analysis": changed})
+        revised = service.import_web_result(uid, path).artifacts["record"]
+        assert revised["ai_summary_short"] == changed["ai_summary_short"]
+        assert revised["layer_paths"]["ai"] != record["layer_paths"]["ai"]
+        assert immutable.read_bytes() == original
+
+    assert not list((consumer / ".paperflow/runtime/staging").rglob("prompt.txt"))
+    untouched = {p: p.read_bytes() for p in (hub, consumer / record["json_path"], previous_ai)}
+    with pytest.raises(ValueError, match="provider"):
+        service.import_web_result(uid, path, expected_provider="gemini-web")
+    invalid_packets: list[dict[str, Any]] = [
+        {"pdf_sha256": "a" * 64},
+        {"paper_uid": "arxiv:2504.16054"},
+        {"source_version": 3},
+        {"model": "未知"},
+        {"provider": "mock"},
+        {"protocol": "paperflow.web-analysis.v2"},
+        {"analyzed_at": "2026-11-30T11:12:13"},
+        {"analysis": {"summary": "partial"}},
+        {"analysis": {**analysis, "ai_analysis_status": "pending"}},
+        {"user_rating": 1},
+    ]
+    for change in invalid_packets:
+        atomic_json(path, {**envelope, **change})
+        with pytest.raises(ValueError):
+            service.import_web_result(uid, path)
+        assert all(p.read_bytes() == data for p, data in untouched.items())
+
+    # A producer cannot bypass an additional local requirement by passing the wire schema.
+    local_schema_path = consumer / ".paperflow/schemas/paper-analysis.schema.json"
+    local_schema = json.loads(local_schema_path.read_bytes())
+    local_schema["properties"]["ai_summary_short"]["maxLength"] = 1
+    atomic_json(local_schema_path, local_schema)
+    atomic_json(path, envelope)
+    with pytest.raises(ValueError, match="Local Workspace analysis schema"):
+        service.import_web_result(uid, path)
+    assert all(p.read_bytes() == data for p, data in untouched.items())
+
+
+def test_pre_exchange_ai_identity_and_immutable_path_are_stable() -> None:
+    previous_format = {
+        "provider": "chatgpt-web",
+        "model": "test",
+        "profile": "web_analysis",
+        "prompt_version": "paper-analysis-v3",
+        "source_content_hash": "a" * 64,
+        "analysis_schema_version": 1,
+    }
+    serialized = json.dumps(previous_format, sort_keys=True, separators=(",", ":")).encode()
+    identity = AnalysisIdentity.model_validate(previous_format)
+    assert identity.model_dump(mode="json") == previous_format
+    assert identity.analysis_id == sha256_bytes(serialized)[:24]

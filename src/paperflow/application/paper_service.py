@@ -6,6 +6,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from paperflow.ai.edge_handoff import (
+    legacy_edge_result_applied,
+    load_edge_reply,
+    prepare_edge_analysis,
+)
+from paperflow.ai.web_exchange import load_web_result, prepare_web_exchange
 from paperflow.config import Config, ensure_layout, load_config
 from paperflow.data.user_store import (
     merge_user_data,
@@ -13,13 +19,15 @@ from paperflow.data.user_store import (
     save_user_record,
 )
 from paperflow.database import Database
-from paperflow.locking import FileLock
+from paperflow.locking import FileLock, pipeline_lock
 from paperflow.obsidian.artifacts import artifact_path
 from paperflow.obsidian.frontmatter import read_note, write_note
+from paperflow.paths.service import vault_paper_record_path
 from paperflow.pipeline.analyze import analyze_uid
 from paperflow.pipeline.import_paper import ImportUserIntent, import_paper
 from paperflow.pipeline.render import render_uid
-from paperflow.utils import atomic_json, safe_slug
+from paperflow.utils import atomic_json, safe_slug, sha256_bytes
+from paperflow.workspace import ProviderConfig
 
 
 @dataclass(frozen=True)
@@ -102,7 +110,7 @@ class PaperApplicationService:
         ensure_layout(self.config)
 
     def _record_path(self, paper_uid: str) -> Path:
-        return self.config.root / ".paperflow/data/papers" / f"{safe_slug(paper_uid)}.json"
+        return vault_paper_record_path(self.config.root, paper_uid)
 
     def _operation_result(self, payload: dict[str, Any]) -> OperationResult:
         paper_uid = str(payload.get("paper_uid") or "")
@@ -153,9 +161,9 @@ class PaperApplicationService:
             db.close()
         return bool(note_path and note_path.is_file())
 
-    def add(self, request: AddPaperRequest) -> OperationResult:
+    def add(self, request: AddPaperRequest, *, held_lock: FileLock | None = None) -> OperationResult:
         intent = request.import_intent()
-        with FileLock(self.config.root / ".paperflow/runtime/pipeline.lock"):
+        with pipeline_lock(self.config.root, held_lock):
             payload = import_paper(
                 self.config,
                 request.source,
@@ -219,6 +227,88 @@ class PaperApplicationService:
         provider: str | None = None,
     ) -> dict[str, Any]:
         return self.analyze(paper_uid, provider=provider).to_dict()
+
+    def _edge_provider(self) -> ProviderConfig:
+        workspace = self.config.workspace
+        if workspace is None or "chatgpt-web" not in workspace.ai.providers:
+            raise ValueError("The attached Edge workflow requires a Workspace with chatgpt-web")
+        return workspace.ai.providers["chatgpt-web"]
+
+    def prepare_edge(
+        self, paper_uid: str, *, allow_pdf_upload: bool = False
+    ) -> dict[str, Any]:
+        if not (self._edge_provider().allow_pdf_upload or allow_pdf_upload):
+            raise PermissionError("PDF upload requires explicit --allow-pdf-upload consent")
+        with pipeline_lock(self.config.root):
+            return prepare_edge_analysis(self.config.root, paper_uid)
+
+    def prepare_web_exchange(
+        self, paper_uid: str, provider: str, *, allow_pdf_upload: bool = False
+    ) -> dict[str, Any]:
+        if self.config.workspace is None:
+            raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
+        with pipeline_lock(self.config.root):
+            return prepare_web_exchange(
+                self.config.root, paper_uid, provider, allow_pdf_upload=allow_pdf_upload
+            )
+
+    def import_web_result(
+        self, paper_uid: str, result_path: Path, *, expected_provider: str | None = None
+    ) -> OperationResult:
+        if self.config.workspace is None:
+            raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
+        with pipeline_lock(self.config.root):
+            provider, captured = load_web_result(self.config.root, paper_uid, result_path)
+            if expected_provider is not None and expected_provider != provider:
+                raise ValueError("Web result provider does not match the selected repository file")
+            payload = analyze_uid(
+                self.config,
+                paper_uid,
+                provider,
+                captured_web_analysis=captured,
+            )
+        return self._operation_result(payload)
+
+    def complete_edge(self, paper_uid: str, result_path: Path) -> OperationResult:
+        self._edge_provider()
+        with pipeline_lock(self.config.root):
+            captured, reply, directory = load_edge_reply(self.config.root, paper_uid, result_path)
+            receipt_path = directory / "receipt.json"
+            receipt = {
+                "conversation_url": reply.conversation_url,
+                "model": captured.model,
+                "response_sha256": sha256_bytes(reply.response.encode("utf-8")),
+            }
+            if receipt_path.exists():
+                saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+                applied = saved.pop("applied", None)
+                if saved != receipt:
+                    raise ValueError("This Edge analysis job already accepted a different reply")
+                current = json.loads(self._record_path(paper_uid).read_bytes())
+                if applied is True or (
+                    applied is None
+                    and legacy_edge_result_applied(self.config.root, current, captured)
+                ):
+                    return self._operation_result(
+                        {
+                            "paper_uid": paper_uid,
+                            "status": "reused",
+                            "analysis_reused": True,
+                            "record": current,
+                            "note_path": current.get("note_path", ""),
+                        }
+                    )
+            else:
+                atomic_json(receipt_path, {**receipt, "applied": False})
+            payload = analyze_uid(
+                self.config,
+                paper_uid,
+                "chatgpt-web",
+                analysis_model=captured.model,
+                captured_web_analysis=captured,
+            )
+            atomic_json(receipt_path, {**receipt, "applied": True})
+        return self._operation_result(payload)
 
     def refresh(self, paper_uid: str) -> OperationResult:
         record = json.loads(self._record_path(paper_uid).read_text(encoding="utf-8"))

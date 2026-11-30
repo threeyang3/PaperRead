@@ -19,6 +19,7 @@ from typing import Any
 from ruamel.yaml import YAML
 
 from paperflow.ai.mock_adapter import MockAdapter
+from paperflow.ai.schema_validation import validate_analysis
 from paperflow.data.records import AIAnalysisRecord, AnalysisIdentity
 from paperflow.models import PaperMetadata
 from paperflow.paths.templates import safe_component
@@ -134,7 +135,7 @@ def _text_for_analysis(root: Path, record: dict[str, Any]) -> str:
         if not pdf.is_file():
             continue
         try:
-            import fitz
+            import pymupdf as fitz
 
             with fitz.open(pdf) as document:
                 pages = [
@@ -252,6 +253,7 @@ def analyze_standalone(
     provider = str(provider_override or policy.get("provider") or "mock").strip().lower()
     profile = str(profile_override or policy.get("profile") or "full_analysis").strip() or "full_analysis"
     model = str(model_override or policy.get("model") or "deterministic-v1").strip() or "deterministic-v1"
+    select_web_model = provider == "chatgpt-web"
     adapter = _make_standalone_adapter(root, policy, provider, model)
     staged_text = _text_for_analysis(root, record)
     source_hash = hashlib.sha256(
@@ -271,7 +273,7 @@ def analyze_standalone(
     target_root = _analysis_root(root, profile, paper_uid, int(record.get("paper_arxiv_version") or 1))
     target = target_root / f"{identity.analysis_id}.json"
     pointer = target_root / "current.json"
-    if target.is_file() and not force:
+    if not select_web_model and target.is_file() and not force:
         return {
             "status": "reused",
             "paper_uid": paper_uid,
@@ -291,25 +293,48 @@ def analyze_standalone(
     if cancellation_token is not None:
         cancellation_token.raise_if_cancelled(side_effects=True)
     validate_text_quality(analysis, label="standalone-ai")
+    if select_web_model:
+        # The account's available models can change between runs. A configured
+        # label alone cannot identify the revision to write or reuse.
+        model = str(getattr(adapter, "actual_model", "") or "").strip()
+        if not model:
+            raise ValueError("ChatGPT Web did not report the selected model")
+        identity = identity.model_copy(update={"model": model})
+        target = target_root / f"{identity.analysis_id}.json"
+
     now = iso_utc()
-    value = AIAnalysisRecord(
-        paper_uid=paper_uid,
-        analysis_id=identity.analysis_id,
-        identity=identity,
-        analyzed_at=now,
-        created_at=now,
-        publisher="",
-        status="complete",
-        analysis=analysis,
-    ).model_dump(mode="json")
+    status = "written"
+    if select_web_model and target.is_file():
+        value = json.loads(target.read_text(encoding="utf-8"))
+        saved = AIAnalysisRecord.model_validate(value)
+        if (
+            saved.paper_uid != paper_uid
+            or saved.analysis_id != identity.analysis_id
+            or saved.identity != identity
+            or saved.status != "complete"
+        ):
+            raise RuntimeError(f"immutable AI Raw record does not match the observed model: {target}")
+        validate_analysis(saved.analysis)
+        validate_text_quality(saved.analysis, label="standalone-ai")
+        status = "reused"
+    else:
+        value = AIAnalysisRecord(
+            paper_uid=paper_uid,
+            analysis_id=identity.analysis_id,
+            identity=identity,
+            analyzed_at=now,
+            created_at=now,
+            publisher="",
+            status="complete",
+            analysis=analysis,
+        ).model_dump(mode="json")
     guard = PermissionGuard(root)
     guard.authorize(target, "AI_VERSIONED")
     guard.authorize(pointer, "AI_VERSIONED")
     if cancellation_token is not None:
         cancellation_token.raise_if_cancelled(side_effects=True)
     if target.is_file():
-        existing = json.loads(target.read_text(encoding="utf-8"))
-        if existing != value:
+        if json.loads(target.read_text(encoding="utf-8")) != value:
             raise RuntimeError(f"immutable AI Raw record already exists: {target}")
     else:
         atomic_json(target, value)
@@ -323,7 +348,7 @@ def analyze_standalone(
         "updated_at": now,
     })
     return {
-        "status": "written",
+        "status": status,
         "paper_uid": paper_uid,
         "provider": provider,
         "model": model,

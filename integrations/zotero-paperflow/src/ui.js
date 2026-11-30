@@ -28,7 +28,7 @@ class PaperFlowZoteroUi {
       ["paperflow-sync", "PaperFlow 同步", "sync"],
     ];
     this.sections = [
-      ["AI 分析", [["状态", "ai"], ["模型", "analysis_model"], ["分析状态", "analysis_status"]], true],
+      ["AI 分析", [["状态", "ai"], ["服务", "analysis_provider"], ["模型", "analysis_model"]], true],
       ["阅读", [["状态", "reading"], ["位置", "reading_position"]], true],
       ["订阅", [["状态", "subscription"], ["来源", "subscription_source"], ["更新", "subscription_update"]], false],
       ["社区", [["状态", "community"], ["贡献数", "community_count"], ["更新", "community_update"]], false],
@@ -252,11 +252,13 @@ class PaperFlowZoteroUi {
       const value = await this.statusProvider(key);
       if (value && typeof value === "object") {
         const mapping = value.mapping && typeof value.mapping === "object" ? value.mapping : {};
-        const state = value.status || mapping.status || (value.linked ? "已关联" : "未关联");
+        const analysisStatus = value.analysis_status || mapping.analysis_status;
+        const statusLabels = { complete: "已完成", "not-analyzed": "待分析", pending: "待分析", failed: "失败" };
+        const previousAi = value.ai || mapping.ai || ((value.status || mapping.status) === "complete" ? "已完成" : "—");
         this.status.set(key, {
-          ...value,
           ...mapping,
-          ai: value.ai || mapping.ai || (state === "complete" ? "已完成" : "—"),
+          ...value,
+          ai: analysisStatus ? statusLabels[analysisStatus] || analysisStatus : previousAi,
           sync: value.sync || mapping.sync || (value.linked ? "已关联" : "未关联"),
           updated_at: value.updated_at || mapping.updated_at || new Date().toISOString(),
         });

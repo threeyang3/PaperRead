@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from paperflow.ai.web_inputs import CapturedWebAnalysis
 from paperflow.ai.factory import make_adapter
 from paperflow.ai.providers import make_provider
 from paperflow.config import Config, ensure_layout
@@ -12,7 +13,7 @@ from paperflow.data.store import load_reusable_analysis, persist_layer_records
 from paperflow.data.records import AnalysisIdentity
 from paperflow.data.user_store import merge_and_save_user_record, merge_user_data
 from paperflow.paths.templates import safe_component
-from paperflow.paths.service import preview_record_paths
+from paperflow.paths.service import preview_record_paths, vault_paper_record_path
 from paperflow.database import Database
 from paperflow.models import PaperMetadata
 from paperflow.logging_config import configure_logging
@@ -24,6 +25,7 @@ from paperflow.sources.url_parser import parse_input
 from paperflow.sources.web import fetch_generic
 from paperflow.clock import WorkspaceClock
 from paperflow.utils import atomic_json, atomic_write, iso_utc, safe_slug, sha256_bytes
+from paperflow.workspace import AIProfile
 from paperflow.taxonomy import canonicalize_topics
 from paperflow.text_quality import short_title
 from .deduplicate import decide
@@ -106,12 +108,76 @@ def _year_paths(cfg: Config, metadata: PaperMetadata) -> tuple[Path, Path, Path,
     return (
         note_path,
         pdf_path,
-        cfg.root / ".paperflow/data/papers" / f"{safe_slug(metadata.paper_uid)}.json",
+        vault_paper_record_path(cfg.root, metadata.paper_uid),
         cfg.root / ".paperflow/cache" / f"{safe_slug(metadata.paper_uid)}.txt",
     )
 
 
-def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "", run_ai: bool = True, force: bool = False, favorite: bool = False, queued: bool = False, user_tags: list[str] | None = None, user_note: str = "", user_note_source_id: str | None = None, import_method: str = "manual", provider: str | None = None, metadata_override: PaperMetadata | None = None, reuse_local_assets: bool = False, user_intent: ImportUserIntent | None = None) -> dict[str, Any]:
+def _analysis_targets(
+    cfg: Config,
+    provider: str | None,
+    analysis_profile: str | None,
+    analysis_model: str | None,
+) -> list[tuple[str, str, AIProfile | None]]:
+    """Resolve the selected profile and its specific fallback in execution order."""
+    if cfg.workspace is None:
+        options = cfg.section("analysis")
+        primary = provider or options["provider"]
+        targets: list[tuple[str, str, AIProfile | None]] = [(primary, "full_analysis", None)]
+        fallback = options.get("fallback_provider")
+        if fallback and fallback != primary:
+            targets.append((fallback, "full_analysis", None))
+        return targets
+
+    settings = cfg.workspace.ai
+    name = analysis_profile or settings.full_analysis_profile
+    profile = settings.profiles[name]
+    if provider and provider != profile.provider:
+        matching = None
+        if not analysis_profile:
+            matching = next(
+                (
+                    (key, item) for key, item in settings.profiles.items()
+                    if item.provider == provider
+                ),
+                None,
+            )
+        if matching is not None:
+            name, profile = matching
+        else:
+            profile = profile.model_copy(update={"provider": provider, "model": ""})
+    if analysis_model:
+        profile = profile.model_copy(update={"model": analysis_model})
+    targets = [(profile.provider, name, profile)]
+    fallback_name = profile.fallback_profile
+    fallback = settings.profiles.get(fallback_name)
+    if fallback is not None and fallback_name != name:
+        targets.append((fallback.provider, fallback_name, fallback))
+    return targets
+
+
+def import_paper(
+    cfg: Config,
+    value: str,
+    *,
+    priority: int = 3,
+    topic: str = "",
+    run_ai: bool = True,
+    force: bool = False,
+    favorite: bool = False,
+    queued: bool = False,
+    user_tags: list[str] | None = None,
+    user_note: str = "",
+    user_note_source_id: str | None = None,
+    import_method: str = "manual",
+    provider: str | None = None,
+    analysis_profile: str | None = None,
+    analysis_model: str | None = None,
+    metadata_override: PaperMetadata | None = None,
+    reuse_local_assets: bool = False,
+    user_intent: ImportUserIntent | None = None,
+    captured_web_analysis: CapturedWebAnalysis | None = None,
+) -> dict[str, Any]:
     ensure_layout(cfg)
     db = Database(cfg.root / ".paperflow/state/paperflow.db")
     logger = configure_logging(cfg.root)
@@ -192,12 +258,16 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
                     f"Local paper record is missing: {json_path}"
                 )
             existing_record = json.loads(json_path.read_text(encoding="utf-8"))
+            if captured_web_analysis is not None:
+                pdf_path = captured_web_analysis.pdf.path
             if not pdf_path.exists():
                 raise FileNotFoundError(
                     f"Local PDF is missing: {pdf_path}"
                 )
-            content_hash = existing_record.get("system_content_hash") or sha256_bytes(
-                pdf_path.read_bytes()
+            content_hash = (
+                captured_web_analysis.pdf.sha256
+                if captured_web_analysis is not None
+                else existing_record.get("system_content_hash") or sha256_bytes(pdf_path.read_bytes())
             )
             if text_path.exists():
                 extraction = existing_record.get("extraction") or {
@@ -222,14 +292,24 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
             if value and not getattr(metadata, key):
                 setattr(metadata, key, value)
         analysis = pending_analysis()
-        used_provider = provider or cfg.section("analysis")["provider"]
-        used_profile = (
-            cfg.workspace.ai.full_analysis_profile
-            if cfg.workspace
-            else "full_analysis"
-        )
+        targets: list[tuple[str, str, AIProfile | None]]
+        if captured_web_analysis is not None and captured_web_analysis.publisher:
+            # A producer has already performed the analysis. A consumer needs neither
+            # that provider's account nor a matching local executable or profile.
+            assert provider is not None
+            targets = [(provider, "web_exchange", None)]
+        else:
+            targets = (
+                _analysis_targets(cfg, provider, analysis_profile, analysis_model) if run_ai else []
+            )
+            if captured_web_analysis is not None:
+                targets = targets[:1]
+        used_provider, used_profile, _ = targets[0] if targets else ("", "", None)
         model = ""
         analyzed_at: str | None = None
+        if captured_web_analysis is not None and captured_web_analysis.analyzed_at:
+            analyzed_at = captured_web_analysis.analyzed_at
+        analysis_reused = False
         failure_checkpoint = (
             json_path,
             metadata.model_dump(mode="json")
@@ -268,43 +348,33 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
         if run_ai:
             db.set_import_job(job_id, paper_uid, "analysis_running", "analysis")
             analysis_cfg = cfg.section("analysis")
-            providers = [used_provider]
-            fallback = analysis_cfg.get("fallback_provider")
-            if fallback and fallback not in providers:
-                providers.append(fallback)
             retries = int(analysis_cfg.get("retry_invalid_output", 0))
             last_error: Exception | None = None
             completed = False
-            for candidate_provider in providers:
+            for candidate_index, (candidate_provider, profile_name, profile) in enumerate(targets):
                 for _attempt in range(retries + 1):
                     analysis_run_id = str(uuid.uuid4())
+                    selected_model = ""
                     try:
-                        if cfg.workspace:
-                            profile_name = cfg.workspace.ai.full_analysis_profile
-                            profile = cfg.workspace.ai.profiles[profile_name]
-                            if candidate_provider != profile.provider:
-                                matching = [
-                                    (name, value)
-                                    for name, value in cfg.workspace.ai.profiles.items()
-                                    if value.provider == candidate_provider
-                                ]
-                                if not matching:
-                                    raise ValueError(
-                                        "No AI profile configured for fallback "
-                                        f"provider {candidate_provider}"
-                                    )
-                                profile_name, profile = matching[0]
+                        if cfg.workspace is not None and (
+                            profile is not None or captured_web_analysis is not None
+                        ):
                             used_profile = profile_name
-                            provider_config = cfg.workspace.ai.providers[
-                                candidate_provider
-                            ]
-                            selected_model = profile.model or provider_config.model
+                            if captured_web_analysis is not None:
+                                selected_model = captured_web_analysis.model
+                            else:
+                                assert profile is not None
+                                provider_config = cfg.workspace.ai.providers[candidate_provider]
+                                selected_model = profile.model or provider_config.model
                             identity = AnalysisIdentity(
                                 provider=candidate_provider,
                                 model=selected_model,
                                 profile=profile_name,
                                 prompt_version=PROMPT_VERSION,
                                 source_content_hash=content_hash,
+                                result_sha256=(
+                                    captured_web_analysis.result_sha256 if captured_web_analysis else ""
+                                ),
                             )
                             paper_id = safe_component(
                                 (
@@ -312,14 +382,37 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
                                     or metadata.paper_uid
                                 ).replace(":", "_")
                             )
-                            stored = load_reusable_analysis(
-                                cfg.root,
-                                paper_id=paper_id,
-                                source_version=metadata.paper_arxiv_version,
-                                identity=identity,
-                            )
+                            # The active web model depends on the account's currently visible menu.
+                            stored = None
+                            if candidate_provider != "chatgpt-web" or captured_web_analysis is not None:
+                                stored = load_reusable_analysis(
+                                    cfg.root,
+                                    paper_id=paper_id,
+                                    source_version=metadata.paper_arxiv_version,
+                                    identity=identity,
+                                )
+                            if stored is None:
+                                if captured_web_analysis is None:
+                                    adapter = make_provider(
+                                        candidate_provider, cfg.root, provider_config
+                                    )
+                                    result = adapter.analyze(metadata, text_path, profile)
+                                    actual_model = adapter.actual_model
+                                else:
+                                    result = captured_web_analysis.analysis
+                                    actual_model = captured_web_analysis.model
+                                if actual_model:
+                                    selected_model = actual_model
+                                    identity = identity.model_copy(update={"model": selected_model})
+                                    stored = load_reusable_analysis(
+                                        cfg.root,
+                                        paper_id=paper_id,
+                                        source_version=metadata.paper_arxiv_version,
+                                        identity=identity,
+                                    )
                             if stored is not None:
                                 analysis = stored["analysis"]
+                                analysis_reused = True
                                 analyzed_at = str(
                                     stored.get("analyzed_at")
                                     or analysis.get("ai_analyzed_at")
@@ -343,19 +436,20 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
                                 )
                                 completed = True
                                 break
-                            adapter = make_provider(
-                                candidate_provider, cfg.root, provider_config
-                            )
-                            result = adapter.analyze(metadata, text_path, profile)
-                            selected_model = (
-                                adapter.config.model or selected_model
-                            )
                         else:
-                            adapter = make_adapter(candidate_provider, cfg.root, analysis_cfg["timeout_seconds"], analysis_cfg.get("model"))
+                            legacy_model = analysis_cfg.get("model")
+                            if candidate_index == 0 and analysis_model:
+                                legacy_model = analysis_model
+                            adapter = make_adapter(
+                                candidate_provider, cfg.root, analysis_cfg["timeout_seconds"], legacy_model
+                            )
                             result = adapter.analyze(metadata, text_path)
-                            selected_model = getattr(adapter, "model", "")
-                        if not completed:
-                            analysis = result.model_dump()
+                            selected_model = (
+                                getattr(adapter, "actual_model", "")
+                                or getattr(adapter, "model", "")
+                                or ""
+                            )
+                        analysis = result.model_dump()
                         model = selected_model
                         used_provider = candidate_provider
                         db.record_analysis(
@@ -375,7 +469,7 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
                             analysis_run_id,
                             metadata.paper_uid,
                             candidate_provider,
-                            getattr(locals().get("adapter", None), "model", ""),
+                            selected_model,
                             PROMPT_VERSION,
                             "failed",
                         )
@@ -408,6 +502,10 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
             "system_content_hash": content_hash, "system_pipeline_version": "0.1.0", "system_requires_manual_review": not bool(metadata.paper_pdf_url) or bool(unmatched_topics), "system_error": "",
             "extraction": extraction,
         })
+        if captured_web_analysis is not None and captured_web_analysis.publisher:
+            record["ai_analysis_publisher"] = captured_web_analysis.publisher
+        if captured_web_analysis is not None and captured_web_analysis.result_sha256:
+            record["web_result_sha256"] = captured_web_analysis.result_sha256
         if pdf_path.exists() and not reuse_local_assets:
             try:
                 refresh_record_visuals(cfg.root, record)
@@ -427,18 +525,16 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
         if unmatched_topics:
             review_path = cfg.path("manual_review_folder") / f"{safe_slug(metadata.paper_uid)}-topics.md"
             atomic_write(review_path, "---\ntype: paper-topic-review\npaper_uid: " + metadata.paper_uid + "\nstatus: pending\ncreated_at: " + iso_utc() + "\n---\n\n# Topic 人工审核\n\n以下 AI 候选主题未自动创建：\n\n" + "\n".join(f"- {value}" for value in unmatched_topics) + "\n")
+        existing_frontmatter: dict[str, Any] = {}
         if note_path.exists():
             existing_frontmatter, _ = read_note(note_path)
-            for key, value in existing_frontmatter.items():
-                if key.startswith("user_"):
-                    record[key] = value
             if existing_frontmatter.get("system_imported_at"):
                 record["system_imported_at"] = existing_frontmatter["system_imported_at"]
         # The aggregate compatibility record is persisted after rendering, so
         # merge the durable user sidecar into the caller-owned record here.
         # render_paper also merges it for the Markdown projection, but its
         # local mapping must not be relied on to update this JSON projection.
-        record.update(merge_user_data(cfg.root, record))
+        record.update(merge_user_data(cfg.root, record, existing_frontmatter))
         record["note_path"] = note_path.relative_to(cfg.root).as_posix()
         record["json_path"] = json_path.relative_to(cfg.root).as_posix()
         if cfg.workspace is not None:
@@ -461,19 +557,21 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
             if pdf_path.exists():
                 from paperflow.annotations.pdf_versions import build_pdf_index
 
-                existing = sorted(
-                    pdf_path.parent.glob("v*.pdf"),
-                    key=lambda item: int(item.stem.removeprefix("v")),
-                )
+                versions = {
+                    int(item.stem[1:]): item
+                    for item in pdf_path.parent.glob("v*.pdf")
+                    if item.is_file() and item.stem[1:].isdecimal()
+                }
+                versions[metadata.paper_arxiv_version] = pdf_path
                 build_pdf_index(
                     cfg.root,
                     metadata.paper_uid,
                     [
                         {
-                            "version": int(item.stem.removeprefix("v")),
+                            "version": version,
                             "path": item.relative_to(cfg.root).as_posix(),
                         }
-                        for item in existing
+                        for version, item in sorted(versions.items())
                     ],
                     current_version=metadata.paper_arxiv_version,
                 )
@@ -482,7 +580,15 @@ def import_paper(cfg: Config, value: str, *, priority: int = 3, topic: str = "",
             text_path.unlink(missing_ok=True)
         db.set_import_job(job_id, paper_uid, "completed", "completed")
         logger.info("Paper import completed", extra={"run_id": job_id, "paper_uid": paper_uid, "stage": "completed"})
-        return {"status": "updated" if decision.action == "update" else "imported", "paper_uid": metadata.paper_uid, "note_path": record["note_path"], "record": record}
+        payload = {
+            "status": "updated" if decision.action == "update" else "imported",
+            "paper_uid": metadata.paper_uid,
+            "note_path": record["note_path"],
+            "record": record,
+        }
+        if captured_web_analysis is not None:
+            payload["analysis_reused"] = analysis_reused
+        return payload
     except Exception as exc:
         if failure_checkpoint is not None and not preserve_existing_record:
             checkpoint_path, checkpoint = failure_checkpoint

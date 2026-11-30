@@ -6,6 +6,7 @@ from paperflow.models import PaperMetadata
 from paperflow.sources.arxiv import ArxivSource
 from paperflow.ai.relevance import screen_relevance
 from paperflow.clock import WorkspaceClock
+from paperflow.workspace import _distribution_resource
 
 
 def rule_score(paper: PaperMetadata, profile: dict) -> float:
@@ -21,19 +22,27 @@ def rule_score(paper: PaperMetadata, profile: dict) -> float:
 
 def discover(cfg: Config) -> tuple[list[PaperMetadata], dict]:
     yaml = YAML(typ="safe")
-    profiles = yaml.load((cfg.root / "90 System/Taxonomy/arxiv-query-profiles.yaml").read_text(encoding="utf-8"))["profiles"]
-    profile = profiles[cfg.section("discovery")["profile"]]
+    profile_path = cfg.root / "90 System/Taxonomy/arxiv-query-profiles.yaml"
+    if not profile_path.exists():
+        profile_path = _distribution_resource("taxonomy/arxiv-query-profiles.yaml")
+    profiles = yaml.load(profile_path.read_text(encoding="utf-8"))["profiles"]
+    discovery = cfg.section("discovery")
+    name = discovery["profile"]
+    if name not in profiles:
+        raise ValueError(f"Unknown arXiv discovery profile {name!r} in {profile_path.name}")
+    profile = profiles[name]
     query = " OR ".join(f"cat:{category}" for category in profile["include_categories"])
     section = cfg.section("arxiv")
     cache_dir = cfg.root / ".paperflow/cache/arxiv" if cfg.section("retention").get("keep_raw_api_responses", True) else None
     source = ArxivSource(section["timeout_seconds"], section["max_retries"], section["request_interval_seconds"], cache_dir=cache_dir)
-    papers = source.discover(query, cfg.section("discovery")["max_candidates"])
+    papers = source.discover(query, discovery["max_candidates"])
     cutoff = WorkspaceClock(str(cfg.timezone)).now().date() - timedelta(
-        days=cfg.section("discovery")["lookback_days"]
+        days=discovery["lookback_days"]
     )
     recent = [p for p in papers if p.paper_updated_date >= cutoff]
     scored = [(p, rule_score(p, profile)) for p in recent]
-    rule_selected = [p for p, score in scored if score >= cfg.section("discovery")["relevance_threshold"]]
+    threshold = discovery["relevance_threshold"]
+    rule_selected = [p for p, score in scored if score >= threshold]
     analysis = cfg.section("analysis")
     relevance = screen_relevance(
         cfg.root,
@@ -41,10 +50,10 @@ def discover(cfg: Config) -> tuple[list[PaperMetadata], dict]:
         analysis.get("relevance_provider", "codex"),
         analysis.get("relevance_model", analysis.get("model", "gpt-5.4")),
         min(int(analysis["timeout_seconds"]), 600),
-        cfg.section("discovery")["relevance_threshold"],
+        threshold,
     )
-    ai_selected = [paper for paper in rule_selected if relevance[paper.paper_uid]["recommended"] and relevance[paper.paper_uid]["score"] >= cfg.section("discovery")["relevance_threshold"]]
-    return ai_selected[:cfg.section("discovery")["max_full_analyses_per_run"]], {
+    ai_selected = [paper for paper in rule_selected if relevance[paper.paper_uid]["recommended"] and relevance[paper.paper_uid]["score"] >= threshold]
+    return ai_selected[:discovery["max_full_analyses_per_run"]], {
         "candidates": len(papers),
         "rule_filtered": len(rule_selected),
         "ai_filtered": len(ai_selected),
