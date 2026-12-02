@@ -7,6 +7,10 @@ on:
         description: Run the full release and compatibility matrix
         type: boolean
         default: true
+      native-reading:
+        description: Verify the Windows-built installer with native macOS reading clients
+        type: boolean
+        default: false
       docs-only:
         description: Validate documentation shipped in release archives
         type: boolean
@@ -90,6 +94,10 @@ jobs:
       - run: node tests/integration/test_zotero_core_client.js
       - run: node tests/integration/test_zotero_plugin_api.js
       - run: node tests/integration/test_zotero_ui.js
+      - run: node tests/integration/test_zotero_bootstrap_dialog.js
+      - run: node tests/integration/test_zotero_reader_control.js
+      - run: node tests/integration/test_zotero_job_status.js
+      - run: node tests/integration/test_zotero_preferences.js
 
   quality:
     if: ${{ !inputs.docs-only }}
@@ -113,7 +121,7 @@ jobs:
 
   release-build:
     needs: quality
-    if: inputs.full || github.event_name == 'workflow_dispatch'
+    if: inputs.full || inputs.native-reading || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,3 +176,24 @@ jobs:
       - run: python scripts/check_versions.py
       - run: python scripts/build_release.py
       - run: python -m pytest tests/packaging -q
+
+  mac-native-reading:
+    needs: release-build
+    if: inputs.native-reading
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/release-py312.txt
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: paperflow-release-dist
+          path: dist/
+      - name: Open the Windows-built reading workspace in native macOS clients
+        run: bash scripts/macos_native_reading.sh dist

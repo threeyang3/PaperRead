@@ -101,7 +101,7 @@ def _validate_pdf(
     )
 
 
-def _index_path(root: Path, paper_uid: str) -> Path:
+def pdf_index_path(root: Path, paper_uid: str) -> Path:
     return (
         root
         / ".paperflow/data/derived/pdf-index"
@@ -110,7 +110,7 @@ def _index_path(root: Path, paper_uid: str) -> Path:
 
 
 def _read_index(root: Path, paper_uid: str) -> dict[str, Any] | None:
-    path = _index_path(root, paper_uid)
+    path = pdf_index_path(root, paper_uid)
     if not path.exists():
         return None
     try:

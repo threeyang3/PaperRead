@@ -7,8 +7,6 @@ import sys
 import zipfile
 from pathlib import Path
 
-import pytest
-
 from paperflow._version import __version__ as VERSION
 
 
@@ -39,6 +37,12 @@ def test_offline_bundle_does_not_claim_true_portability() -> None:
         readme = archive.read(prefix + "OFFLINE-INSTALL.txt").decode("utf-8")
         assert prefix + "install.ps1" in names
         assert prefix + "uninstall.ps1" in names
+        shell = archive.read(prefix + "install.sh")
+        assert shell == (ROOT / "scripts/install.sh").read_text(encoding="utf-8").encode()
+        assert b"\r" not in shell
+        for client in (f"PaperFlow-Obsidian-{VERSION}.zip", f"PaperFlow-Zotero-{VERSION}.xpi"):
+            assert archive.read(prefix + "clients/" + client) == (DIST / client).read_bytes()
+        assert prefix + "docs/installation/move-workspace.md" in names
         assert prefix + "paperflow.cmd" not in names
     assert "not a self-contained portable runtime" in readme
     assert "no same-name command wrapper" in readme
@@ -61,12 +65,10 @@ def test_uninstall_does_not_delete_vault() -> None:
     assert "paperflow" in script
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="real launcher smoke is Windows-only")
-def test_windows_offline_installer_executes_console_script_without_recursion(
+def test_offline_installer_executes_console_script_outside_bundle(
     tmp_path: Path,
 ) -> None:
-    shell = shutil.which("pwsh") or shutil.which("powershell")
-    assert shell
+    windows = sys.platform == "win32"
     archive_path = _offline_archive()
     extraction = tmp_path / "包含 中文 and spaces"
     with zipfile.ZipFile(archive_path) as archive:
@@ -78,35 +80,46 @@ def test_windows_offline_installer_executes_console_script_without_recursion(
         check=True,
         timeout=120,
     )
-    scripts = environment / "Scripts"
+    scripts = environment / ("Scripts" if windows else "bin")
     env = dict(os.environ)
     env["PATH"] = str(scripts) + os.pathsep + env.get("PATH", "")
+    env.pop("PYTHONPATH", None)
+    if windows:
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        assert shell
+        install = [shell, "-NoProfile", "-File", str(bundle / "install.ps1"), "-Method", "pip"]
+    else:
+        install = ["sh", str(bundle / "install.sh"), "pip"]
     subprocess.run(
-        [shell, "-NoProfile", "-File", str(bundle / "install.ps1"), "-Method", "pip"],
-        cwd=bundle,
+        install,
+        cwd=tmp_path,
         env=env,
         check=True,
         timeout=180,
     )
     for argument in ("--version", "--help"):
         result = subprocess.run(
-            [str(scripts / "paperflow.exe"), argument],
-            cwd=bundle,
+            [str(scripts / ("paperflow.exe" if windows else "paperflow")), argument],
+            cwd=tmp_path,
             env=env,
             capture_output=True,
-            text=True,
             timeout=20,
         )
         assert result.returncode == 0, result.stderr
         if argument == "--version":
-            assert VERSION in result.stdout
+            assert VERSION.encode() in result.stdout
     vault = tmp_path / "do-not-delete-vault"
     vault.mkdir()
     marker = vault / "user-note.md"
     marker.write_text("private", encoding="utf-8")
+    uninstall = (
+        [shell, "-NoProfile", "-File", str(bundle / "uninstall.ps1"), "-Method", "pip"]
+        if windows
+        else [str(scripts / "python"), "-m", "pip", "uninstall", "-y", "paperflow"]
+    )
     subprocess.run(
-        [shell, "-NoProfile", "-File", str(bundle / "uninstall.ps1"), "-Method", "pip"],
-        cwd=bundle,
+        uninstall,
+        cwd=tmp_path,
         env=env,
         check=True,
         timeout=120,

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import respx
@@ -28,7 +30,7 @@ from paperflow.feed import (
     validate_feed,
 )
 from paperflow.feed.git_ops import normalize_github_repository_url
-from paperflow.feed.subscriber import _download_linked_pdf
+from paperflow.feed.subscriber import _acquire, _download_linked_pdf
 from paperflow.community.publisher import build_outbox, immutable_snapshot
 from paperflow.zotero.standalone_sync import sync_core_feed
 from paperflow.workspace import (
@@ -116,6 +118,15 @@ def _workspace(tmp_path: Path) -> tuple[Path, str]:
     ]:
         shutil.copy2(repository_root / "schemas" / name, schema_dir / name)
     return root, identity.analysis_id
+
+
+def test_remote_feed_clone_does_not_open_a_windows_console(tmp_path: Path) -> None:
+    destination = tmp_path / "feed"
+    with patch("paperflow.feed.subscriber.subprocess.run") as run:
+        run.return_value.returncode = 0
+        assert _acquire("https://example.test/feed.git", "main", destination) == destination
+
+    assert run.call_args.kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def test_build_validate_and_sync_feed_without_user_data(tmp_path: Path) -> None:

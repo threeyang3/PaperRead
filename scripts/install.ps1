@@ -55,4 +55,5 @@ if ($LASTEXITCODE -ne 0) { throw "paperflow --version failed after installation.
 if ($LASTEXITCODE -ne 0) { throw "paperflow --help failed after installation." }
 
 Write-Host "PaperFlow installed. No Vault was created and no AI credentials were read."
-Write-Host 'Next: paperflow init --vault "C:\path\to\your\Vault"'
+Write-Host 'Existing Vault: paperflow workspace onboard --vault "C:\path\to\your\Vault"'
+Write-Host 'New Vault: open the PaperFlow setup wizard in Obsidian.'

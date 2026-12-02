@@ -5,7 +5,7 @@
 CI and tag-triggered Release call `.github/workflows/quality-gates.yml`. Routine CI
 uses a reduced platform matrix; **Release explicitly requests the full gate**.
 The release gate still covers Python 3.11–3.13 on Windows, Ubuntu and macOS,
-locked/latest-compatible dependencies, all Python tests, five Node integration
+locked/latest-compatible dependencies, all Python tests, nine Node integration
 entries, Ruff, format, Mypy, coverage, pip-audit, Feed/migration contracts,
 build, packaging, wheel install, initialized-workspace/Doctor smoke and the
 real Windows Offline Installer smoke. Ubuntu/Python 3.13 is covered by the
@@ -18,7 +18,7 @@ quality/coverage job instead of a second identical full pytest job.
   Release has no cancellation group and still waits for all quality gates.
 - Routine application, test, schema, template and prompt changes run Linux
   Python 3.13 full pytest/coverage, static checks, version checks, dependency
-  audit and the five Linux Node integration entries. The full pytest includes
+  audit and the nine Linux Node integration entries. The full pytest includes
   the golden workflow, Feed, migrations, compatibility and packaging tests.
 - OS/path/storage integration, dependencies, installers/build tooling,
   workflows and unknown files additionally run the full compatibility matrix
@@ -39,6 +39,13 @@ quality/coverage job instead of a second identical full pytest job.
 - Validate locally and batch related changes before pushing. Dependencies are
   cached, but installs, audits and required checks still run. Do not repeatedly
   retry quota failures or deterministic test failures.
+
+For pull requests affecting readers or installation, CI
+passes the Windows-built ZIP to a macOS runner. It checks the bundle checksum,
+installs the bundled wheel in a new environment, and opens one disposable Vault
+with native Zotero and Obsidian. The client test uses a synthetic paper and a
+fixed model so it can check that the model survives the handoff. The daily
+Edge upload has its own [π0.5 acceptance record](audits/windows-full-workflow-2026-11-29.md#2026-11-30-日常库-edge-写回验收).
 
 The tag workflow checks that the tag version matches Python, Obsidian and
 Zotero manifests, and that the tag commit belongs to `main`. It then enters the

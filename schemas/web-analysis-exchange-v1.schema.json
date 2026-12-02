@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PaperFlow web analysis exchange v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol", "paper_uid", "source_version", "pdf_sha256", "prompt_version",
+    "provider", "model", "producer", "analyzed_at", "analysis"
+  ],
+  "properties": {
+    "protocol": {"const": "paperflow.web-analysis.v1"},
+    "paper_uid": {"type": "string", "minLength": 1},
+    "source_version": {"type": "integer", "minimum": 1},
+    "pdf_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "prompt_version": {"const": "paper-analysis-v3"},
+    "provider": {"enum": ["chatgpt-web", "gemini-web", "deepseek-web"]},
+    "model": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Model observed in the producing website's active session."},
+    "producer": {"enum": ["gpt-pro", "web-session"]},
+    "analyzed_at": {"type": "string", "format": "date-time"},
+    "analysis": {
+      "allOf": [
+        {"$ref": "paper-analysis.schema.json"},
+        {"properties": {"ai_analysis_status": {"const": "complete"}}}
+      ]
+    }
+  }
+}

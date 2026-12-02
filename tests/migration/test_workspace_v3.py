@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 from paperflow.cli import app
 from paperflow.data.compose import compose_record
 from paperflow.obsidian.frontmatter import read_note, write_note
+from paperflow.pdf_resolver import pdf_index_path
 from paperflow.workspace import dump_yaml, default_workspace_dict
 from paperflow.workspace_ops import create_workspace_backup
 from paperflow.workspace_v3 import (
@@ -243,3 +244,70 @@ def test_workspace_v3_reports_verification_failure(tmp_path: Path) -> None:
     )
     assert cli.exit_code == 1
     assert '"status": "verification-failed"' in cli.output
+
+
+def test_rebuild_pdf_indexes_only_writes_missing_verified_indexes(tmp_path: Path) -> None:
+    dump_yaml(tmp_path / ".paperflow/workspace.yaml", default_workspace_dict())
+    records = tmp_path / ".paperflow/data/papers"
+    records.mkdir(parents=True)
+    pdf_bytes = b"%PDF-1.7\nverified current PDF"
+
+    def paper(number: int, relative: str, expected_hash: str | None = None) -> str:
+        arxiv_id = f"2607.{number:05}"
+        uid = f"arxiv:{arxiv_id}"
+        pdf = tmp_path / relative
+        pdf.parent.mkdir(parents=True, exist_ok=True)
+        pdf.write_bytes(pdf_bytes)
+        record = {
+            "paper_uid": uid,
+            "paper_arxiv_id": arxiv_id,
+            "paper_arxiv_version": 2,
+            "paper_year": 2026,
+            "paper_pdf_path": relative,
+            "system_content_hash": expected_hash or hashlib.sha256(pdf_bytes).hexdigest(),
+        }
+        (records / f"arxiv_{arxiv_id}.json").write_text(json.dumps(record), encoding="utf-8")
+        return uid
+
+    versioned = "80 Attachments/Papers/2026/2607.00001/v2.pdf"
+    rebuilt_uid = paper(1, versioned)
+    historical = (tmp_path / versioned).with_name("v1.pdf")
+    historical.write_bytes(b"%PDF-1.7\nverified historical PDF")
+    historical.with_name("voice-notes.pdf").write_text("personal artifact", encoding="utf-8")
+    custom_path = "Library/PDFs/custom.pdf"
+    custom_uid = paper(2, custom_path)
+    (tmp_path / custom_path).with_name("v1.pdf").write_bytes(pdf_bytes)
+    conflicting_uid = paper(3, "80 Attachments/Papers/2026/2607.00003/v2.pdf", "0" * 64)
+    existing_uid = paper(4, "80 Attachments/Papers/2026/2607.00004/v2.pdf")
+    existing_index = pdf_index_path(tmp_path, existing_uid)
+    existing_index.parent.mkdir(parents=True)
+    existing_index.write_text("already present", encoding="utf-8")
+    note = tmp_path / "personal-note.md"
+    note.write_text("original personal note", encoding="utf-8")
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    command = ["migrate", "rebuild-pdf-indexes", "--vault", str(tmp_path)]
+
+    preview = CliRunner().invoke(app, command)
+    assert preview.exit_code == 1  # a conflict was reported, even during preview
+    plan = json.loads(preview.output)
+    assert plan["dry_run"] and not plan["written"]
+    assert {item["paper_uid"] for item in plan["planned"]} == {rebuilt_uid, custom_uid}
+    assert plan["conflicts"][0]["paper_uid"] == conflicting_uid
+    assert "SHA-256" in plan["conflicts"][0]["reason"]
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+    applied = CliRunner().invoke(app, [*command, "--apply"])
+    assert applied.exit_code == 1
+    assert len(json.loads(applied.output)["written"]) == 2
+    for path, content in before.items():
+        assert path.read_bytes() == content
+    rebuilt = json.loads(pdf_index_path(tmp_path, rebuilt_uid).read_text(encoding="utf-8"))
+    assert rebuilt["current_version"] == 2
+    assert [item["path"] for item in rebuilt["versions"]] == [historical.relative_to(tmp_path).as_posix(), versioned]
+    custom = json.loads(pdf_index_path(tmp_path, custom_uid).read_text(encoding="utf-8"))
+    assert [item["path"] for item in custom["versions"]] == [custom_path]
+    assert not pdf_index_path(tmp_path, conflicting_uid).exists()
+
+    repeated = CliRunner().invoke(app, [*command, "--apply"])
+    assert repeated.exit_code == 1
+    assert not json.loads(repeated.output)["written"]

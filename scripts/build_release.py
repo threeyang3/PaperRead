@@ -146,6 +146,7 @@ def main() -> None:
             "schemas",
             "templates",
             "prompts",
+            "taxonomy",
             "migrations",
             "integrations",
             "examples/minimal-config",
@@ -159,6 +160,10 @@ def main() -> None:
     shutil.copy2(wheel, offline_stage / wheel.name)
     shutil.copy2(ROOT / "scripts/install.ps1", offline_stage / "install.ps1")
     shutil.copy2(ROOT / "scripts/uninstall.ps1", offline_stage / "uninstall.ps1")
+    # Release builds run on Windows, where Git may check out text as CRLF.
+    (offline_stage / "install.sh").write_text(
+        (ROOT / "scripts/install.sh").read_text(encoding="utf-8"), encoding="utf-8", newline="\n",
+    )
     (offline_stage / "OFFLINE-INSTALL.txt").write_text(
         "PaperFlow Offline Installer Bundle\n\n"
         "This archive contains the wheel, installers, documentation, templates, "
@@ -169,17 +174,17 @@ def main() -> None:
         "  .\\install.ps1 -Method pipx\n"
         "  .\\install.ps1 -Method uv\n"
         "  .\\install.ps1 -Method pip\n\n"
+        "macOS and Linux (Python 3.11+): sh install.sh pipx, sh install.sh uv, "
+        "or sh install.sh pip in an activated virtual environment. Python and "
+        "third-party dependencies must already be available or installable.\n\n"
+        "The clients/ folder contains the matching Obsidian plugin ZIP and "
+        "Zotero XPI. For an existing Vault, follow docs/installation/move-workspace.md.\n\n"
         "After installation, run the installed `paperflow` console script "
         "directly. This bundle intentionally contains no same-name command "
         "wrapper.\n",
         encoding="utf-8",
     )
     (offline_stage / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
-    offline = DIST / f"PaperFlow-Offline-Installer-{VERSION}.zip"
-    zip_tree(offline, offline_stage, offline_stage.name)
-    audit_archive(offline)
-    shutil.rmtree(offline_stage)
-
     vault_stage = DIST / f"PaperFlow-Template-Vault-{VERSION}"
     if vault_stage.exists():
         shutil.rmtree(vault_stage)
@@ -189,6 +194,7 @@ def main() -> None:
         vault_stage / ".paperflow/workspace.yaml",
     )
     shutil.copytree(ROOT / "templates", vault_stage / "90 System/Templates")
+    shutil.copytree(ROOT / "taxonomy", vault_stage / "90 System/Taxonomy")
     shutil.copytree(
         ROOT / "integrations/obsidian-form-flow",
         vault_stage / "90 System/Forms/PaperFlow-Form-Flow-Bundle",
@@ -238,6 +244,14 @@ def main() -> None:
     zip_tree(zotero_plugin, zotero_stage)
     audit_archive(zotero_plugin)
     shutil.rmtree(zotero_stage)
+    clients = offline_stage / "clients"
+    clients.mkdir()
+    for plugin in (obsidian_plugin, zotero_plugin):
+        shutil.copy2(plugin, clients / plugin.name)
+    offline = DIST / f"PaperFlow-Offline-Installer-{VERSION}.zip"
+    zip_tree(offline, offline_stage, offline_stage.name)
+    audit_archive(offline)
+    shutil.rmtree(offline_stage)
     # Zotero 9 requires applications.zotero.update_url in the plugin manifest.
     # Publish a standards-compatible update manifest alongside the XPI so the
     # URL is useful after a GitHub Release is created.

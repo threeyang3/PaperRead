@@ -24,12 +24,9 @@ Published Feed repositories include a generated `.gitattributes` and normalize
 all checksummed text to LF. This is part of the checksum contract: a Feed must
 still validate after a Windows clone with `core.autocrlf=true`.
 
-The official application and data source use separate repositories:
-
-- `PaperRead` contains MIT-licensed application code and releases.
-- `ArXiv-data` contains the CC BY 4.0 public Feed only.
-
-Subscribe with:
+ReadPaper is the shared archive for new analyses. Use `paperflow readpaper sync`
+for its catalog. To read the historical CC BY 4.0 ArXiv-data Feed with an
+existing client, use the commands below. [ReadPaper archive guide](readpaper.md)
 
 ```powershell
 paperflow source add https://github.com/threeyang3/ArXiv-data.git --name arxiv-data

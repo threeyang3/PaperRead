@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -10,10 +11,13 @@ from ruamel.yaml import YAML
 
 from paperflow.annotations.pdf_versions import build_pdf_index
 from paperflow.config import load_config
+from paperflow.locking import FileLock
 from paperflow.obsidian.bases import rebuild_bases, validate_bases
 from paperflow.obsidian.frontmatter import read_note
+from paperflow.pdf_resolver import PdfResolutionError, pdf_index_path, resolve_current_pdf, resolve_pdf_version
 from paperflow.pipeline.render import render_uid
 from paperflow.paths.templates import safe_component
+from paperflow.security.artifacts import PermissionGuard
 from paperflow.utils import atomic_json, iso_beijing
 from paperflow.versioning import VERSIONS
 from paperflow.workspace import default_workspace_dict, dump_yaml, load_workspace_settings
@@ -423,6 +427,80 @@ def rollback_workspace_v3(
     return result
 
 
+def _plan_pdf_index_rebuild(root: Path) -> dict[str, Any]:
+    planned = []
+    conflicts = []
+    records_by_index: dict[Path, list[dict[str, Any]]] = {}
+    guard = PermissionGuard(root)
+    for _, record in _records(root):
+        if not record.get("paper_pdf_path"):
+            continue
+        index = pdf_index_path(root, record["paper_uid"])
+        if index.exists() and not index.is_symlink():
+            continue
+        records_by_index.setdefault(index, []).append(record)
+
+    for index, records in records_by_index.items():
+        relative_index = index.relative_to(root).as_posix()
+        if len(records) != 1:
+            conflicts.append({"index": relative_index, "reason": "Multiple paper records claim this index"})
+            continue
+        record = records[0]
+        uid = record["paper_uid"]
+        try:
+            if index.is_symlink():
+                raise ValueError("PDF index path is a symbolic link")
+            guard.authorize(index, "SYSTEM_MANAGED")
+            current = resolve_current_pdf(root, uid, record)
+            if current.relative_path != str(record["paper_pdf_path"]).replace("\\", "/"):
+                raise ValueError("Resolved PDF differs from the declared current PDF")
+            expected = str(record.get("system_content_hash") or "").casefold()
+            if expected and current.sha256 != expected:
+                raise ValueError("Current PDF SHA-256 differs from the paper record")
+            versions = {current.version: current}
+            if current.path == _target_pdf(root, record):
+                for candidate in current.path.parent.iterdir():
+                    match = re.fullmatch(r"v([1-9][0-9]*)\.pdf", candidate.name, re.IGNORECASE)
+                    if not match or not candidate.is_file() or candidate == current.path:
+                        continue
+                    version = int(match[1])
+                    if version in versions:
+                        raise ValueError(f"More than one PDF for version {version}")
+                    version_record = {**record, "paper_pdf_path": candidate.relative_to(root).as_posix()}
+                    versions[version] = resolve_pdf_version(root, uid, version, version_record)
+            planned.append({
+                "paper_uid": uid,
+                "index": relative_index,
+                "current_version": current.version,
+                "versions": [
+                    {"version": item.version, "path": item.relative_path, "sha256": item.sha256}
+                    for _, item in sorted(versions.items())
+                ],
+            })
+        except (OSError, ValueError, PdfResolutionError) as exc:
+            conflicts.append({"paper_uid": uid, "index": relative_index, "reason": str(exc)})
+    return {"ok": not conflicts, "dry_run": True, "planned": planned, "written": [], "conflicts": conflicts}
+
+
+def rebuild_pdf_indexes(root: Path, *, apply_changes: bool = False) -> dict[str, Any]:
+    """Restore absent derived PDF indexes without re-rendering or moving papers."""
+    root = root.resolve()
+    if not apply_changes:
+        return _plan_pdf_index_rebuild(root)
+    with FileLock(root / ".paperflow/runtime/pipeline.lock"):
+        result = _plan_pdf_index_rebuild(root)
+        result["dry_run"] = False
+        for item in result["planned"]:
+            index = root / item["index"]
+            if index.exists() or index.is_symlink():
+                continue
+            build_pdf_index(
+                root, item["paper_uid"], item["versions"], current_version=item["current_version"],
+            )
+            result["written"].append(item["index"])
+        return result
+
+
 def verify_workspace_v3(root: Path) -> dict[str, Any]:
     _, settings = load_workspace_settings(root)
     missing = []
@@ -438,10 +516,7 @@ def verify_workspace_v3(root: Path) -> dict[str, Any]:
         if not path.exists():
             missing.append(relative)
             continue
-        index = (
-            root / ".paperflow/data/derived/pdf-index"
-            / f"{record['paper_uid'].replace(':', '_')}.json"
-        )
+        index = pdf_index_path(root, record["paper_uid"])
         if not index.exists():
             missing.append(index.relative_to(root).as_posix())
             continue
@@ -465,12 +540,21 @@ def verify_workspace_v3(root: Path) -> dict[str, Any]:
                 legacy_relative = (
                     path.parent.with_suffix(".pdf").relative_to(root).as_posix()
                 )
+                targets = {
+                    match.split("|", 1)[0].split("#", 1)[0].strip()
+                    for match in re.findall(r"\[\[([^\]\n]+)\]\]", body)
+                }
+                current_targets = {relative, Path(relative).with_suffix("").as_posix()}
+                legacy_targets = {
+                    legacy_relative,
+                    Path(legacy_relative).with_suffix("").as_posix(),
+                }
                 if (
                     frontmatter.get("paper_pdf_path") != relative
-                    or f"[[{relative}" not in body
+                    or not targets.intersection(current_targets)
                     or (
                         legacy_relative != relative
-                        and legacy_relative in body
+                        and targets.intersection(legacy_targets)
                     )
                 ):
                     note_link_mismatches.append(note_relative)

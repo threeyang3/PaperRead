@@ -1,5 +1,27 @@
 # PaperFlow Control Center
 
+Zotero also provides a library-independent entry under **Tools → PaperFlow**.
+Its native **Settings → PaperFlow** pane manages the loopback Core URL,
+first-time pairing, authenticated connection checks, analysis profile and
+event debounce interval. An empty Zotero library can connect and import a
+paper from Core without a placeholder item. Provider/model settings remain
+owned by Core; connection credentials stay in local Zotero preferences.
+
+The native settings pane also lists recent durable jobs with Beijing times,
+paper identity and failure details. Retry creates a new job under the current
+machine configuration, retains the original failure, and links `retry_of`;
+repeated clicks reuse an active retry. Only failed/interrupted/cancelled/skipped
+jobs can be retried. Cancel waits for a running operation's safe boundary; a
+completed side effect can honestly report `completed-after-cancel-request`.
+
+The Zotero diagnostics tab shows the latest 20 jobs, distinguishing active,
+today's failed, historical failed and failures with unknown timestamps.
+Dates use Asia/Shanghai. Historical failures do not imply a broken connection;
+the connection badge requires access to the authenticated jobs API. To retry
+analysis, select the corresponding paper and use **Analyze current item** on
+the analysis tab. To restore a missing attachment, use **Attach AI Markdown**.
+The diagnostics tab also links directly to native PaperFlow settings.
+
 PaperFlow Automation 1.5.1 adds an Obsidian-native Control Center. It opens
 automatically after the Obsidian workspace is ready; this behavior can be
 disabled in the plugin settings. You can also open it from the left ribbon,
@@ -27,11 +49,16 @@ Community, and Publish Contributions. The reading workspace arranges the PDF,
 private Annotation index, private Review, and read-only Community Note. These
 entrances do not imply that Agent settings follow collection or analysis.
 
-Above the task shelf, the automation orchestrator presents three independent
-tracks: enabled-source synchronization, confirmation-authorized source-host
-publishing, and release discovery/verified staging. Each track shows its
+Expand **Advanced tools** below the reading and analysis tasks to manage
+enabled-source synchronization, source-host publishing, and release discovery
+and staging. Each automation track shows its
 interval and most recent run. Applying a staged update still requires a
 dedicated confirmation.
+
+When Core owns scheduling, the subscription track shows its status and last and
+next sync times in Beijing time. Use the track to pause, resume, change the
+interval, or request an immediate sync. Changes are shared with
+`paperflow source schedule` and the Windows tray.
 
 ## Available operations
 
@@ -44,7 +71,12 @@ dedicated confirmation.
   and optional immediate AI analysis.
 - **Analyze a paper:** reanalyze an imported Paper UID using the saved Agent
   configuration or an explicitly selected provider.
-- **Agent settings:** choose the profile, Codex/Claude/ChatGPT Web/Mock provider, model,
+  Expand **Web AI and ReadPaper repository** to stage a single PDF for a
+  signed-in ChatGPT, Gemini, or DeepSeek web session, or apply the returned
+  JSON. For a job-bound ChatGPT reply from an attached Edge session, select
+  **ChatGPT (attached Edge)** for preparation and return. The same panel opens the local ReadPaper catalog, imports an archived
+  PDF by UID, and consumes a result already saved by the selected provider.
+- **Agent settings:** choose the profile, Codex/Claude/ChatGPT Web/OpenAI-compatible API/Mock provider, model,
   Codex reasoning effort, timeout, fallback, Feed-analysis reuse, and
   reanalysis policy. Saving is one atomic backend operation and never reads or
   stores AI credentials.

@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from paperflow.obsidian.frontmatter import dump_frontmatter
-from paperflow.utils import atomic_json, atomic_write, iso_beijing
-from paperflow.zotero.store import data_root, standalone
+from paperflow.utils import atomic_json, atomic_write, iso_beijing, safe_slug
+from paperflow.zotero.store import data_root, paper_record_path, standalone
 from paperflow.security.artifacts import PermissionGuard
 
 
@@ -51,34 +51,34 @@ def _list(record: dict[str, Any], *keys: str) -> list[str]:
 
 
 def _paper_record(root: Path, paper_uid: str) -> dict[str, Any]:
-    safe = paper_uid.replace(":", "_")
-    candidates = [root / ".paperflow/data/papers" / f"{safe}.json", data_root(root) / "papers" / f"{safe}.json"]
-    for path in candidates:
-        if path.is_file():
-            value = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(value, dict):
-                # A standalone Core keeps the bibliographic paper record and
-                # append-only AI Raw separate.  Merge only the selected AI
-                # payload into this read model; never rewrite the source file.
-                if (root / "data").is_dir() and not (root / ".paperflow").exists():
-                    from paperflow.zotero.standalone_ai import load_current_analysis
+    path = paper_record_path(root, paper_uid)
+    if not path.is_file():
+        raise FileNotFoundError(f"paper record not found: {paper_uid}")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"paper record is invalid: {paper_uid}")
+    if standalone(root):
+        from paperflow.zotero.standalone_ai import load_current_analysis
 
-                    selected = load_current_analysis(root, paper_uid)
-                    if isinstance(selected, dict) and isinstance(selected.get("analysis"), dict):
-                        value = {
-                            **value,
-                            **selected["analysis"],
-                            "ai_analysis_provider": (selected.get("identity") or {}).get("provider", ""),
-                            "ai_analysis_model": (selected.get("identity") or {}).get("model", ""),
-                            "ai_analysis_profile": (selected.get("identity") or {}).get("profile", ""),
-                            "ai_analyzed_at": selected.get("analyzed_at", ""),
-                        }
-                return value
-    raise FileNotFoundError(f"paper record not found: {paper_uid}")
+        selected = load_current_analysis(root, paper_uid)
+        if isinstance(selected, dict) and isinstance(selected.get("analysis"), dict):
+            identity = selected.get("identity") or {}
+            value = {
+                **value,
+                **selected["analysis"],
+                "ai_analysis_provider": identity.get("provider", ""),
+                "ai_analysis_model": identity.get("model", ""),
+                "ai_analysis_profile": identity.get("profile", ""),
+                "ai_analyzed_at": selected.get("analyzed_at", ""),
+            }
+        return value
+    from paperflow.data.compose import compose_record
+
+    return compose_record(root, {"paper_uid": paper_uid, "metadata": value}, overlay=value)
 
 
 def _projection_path(root: Path, paper_uid: str, target: str = "zotero") -> Path:
-    safe = paper_uid.replace(":", "_")
+    safe = safe_slug(paper_uid)
     if target == "obsidian":
         return root / "20 AI Analyses" / f"{safe}.analysis.md"
     if standalone(root):
@@ -87,7 +87,7 @@ def _projection_path(root: Path, paper_uid: str, target: str = "zotero") -> Path
 
 
 def _render_state_path(root: Path, paper_uid: str) -> Path:
-    return data_root(root) / "derived/ai-render-state" / f"{paper_uid.replace(':', '_')}.json"
+    return data_root(root) / "derived/ai-render-state" / f"{safe_slug(paper_uid)}.json"
 
 
 def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> str:
@@ -112,6 +112,8 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> s
         "url": _field(record, "paper_abs_url", "paper_pdf_url"),
         "zotero_item_key": zotero_item_key,
         "analysis_status": _field(record, "ai_analysis_status") or "complete",
+        "analysis_provider": _field(record, "ai_analysis_provider"),
+        "analysis_model": _field(record, "ai_analysis_model"),
         "reading_status": _field(record, "user_reading_status") or "inbox",
         "review_status": _field(record, "user_review_status") or "pending",
         "reproduction_status": _field(record, "user_reproduction_status") or "not_started",
@@ -120,14 +122,28 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> s
         "updated_at": _field(record, "ai_analyzed_at", "system_last_synced_at"),
     }
     sections = [f"# {title}", "", "## 一句话概述", "", summary]
-    if contributions:
-        sections += ["", "## 主要贡献", "", *[f"- {value}" for value in contributions]]
-    if methods:
-        sections += ["", "## 方法线索", "", *[f"- {value}" for value in methods]]
-    if evidence:
-        sections += ["", "## 证据与结果", "", *[f"- {value}" for value in evidence]]
-    if limitations:
-        sections += ["", "## 局限与风险", "", *[f"- {value}" for value in limitations]]
+    detail = record.get("sections") if isinstance(record.get("sections"), dict) else {}
+    for key, label, fallback in [
+        ("problem", "研究问题", []),
+        ("contributions", "主要贡献", contributions),
+        ("method", "方法与实现", methods),
+        ("experiments", "实验设计", []),
+        ("results", "证据与结果", evidence),
+        ("limitations", "局限与风险", limitations),
+    ]:
+        value = detail.get(key)
+        if isinstance(value, str) and value.strip():
+            content = [value.strip()]
+        elif isinstance(value, list):
+            content = [f"- {item.strip()}" for item in value if isinstance(item, str) and item.strip()]
+        else:
+            content = [f"- {item}" for item in fallback]
+        if content:
+            sections += ["", f"## {label}", "", *content]
+    for key, label in [("ai_reproducibility_reason", "复现条件"), ("ai_recommendation", "阅读建议")]:
+        value = _field(record, key)
+        if value:
+            sections += ["", f"## {label}", "", value]
     if questions:
         sections += ["", "## 费曼问题", "", *[f"- [ ] {value}" for value in questions]]
     sections += ["", "---", "", "> 本页是 AI Raw 的系统管理投影；个人答案、复盘和复现记录请写入独立用户文档。", ""]
@@ -173,7 +189,24 @@ def render_ai_projection(
     }
     if apply_changes:
         guard = PermissionGuard(root)
-        modified = [path for path, existing in existing_by_path.items() if existing and existing != body]
+        state_path = _render_state_path(root, paper_uid)
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+        previous = state.get("targets", {}) if state.get("paper_uid") == paper_uid else {}
+        def recorded_hash(path: Path) -> str | None:
+            if not path.is_relative_to(root):
+                return previous.get(path.as_posix())
+            key = path.relative_to(root).as_posix()
+            if key in previous:
+                return previous[key]
+            # Earlier versions recorded absolute target paths. A complete relative
+            # path and an unambiguous hash identify that projection after a move.
+            matches = {value for name, value in previous.items() if name.endswith("/" + key)}
+            return matches.pop() if len(matches) == 1 else None
+
+        modified = [
+            path for path in changed_paths if path.is_file()
+            and recorded_hash(path) != hashlib.sha256(path.read_bytes()).hexdigest()
+        ]
         if modified:
             result.update({
                 "status": "manual-review-required",
@@ -183,21 +216,23 @@ def render_ai_projection(
             return result
         if cancellation_token is not None:
             cancellation_token.raise_if_cancelled()
-        for path in targets:
+        for path in changed_paths:
             # The Markdown file is a user-editable projection: Core may create
             # it initially, but a later render must stop when a user changed
             # the existing bytes.  The explicit permission keeps this target
             # distinct from immutable Raw/AI records.
             guard.authorize(path, "USER_EDITABLE_PROJECTION")
             atomic_write(path, body)
-        state_path = _render_state_path(root, paper_uid)
         guard.authorize(state_path, "SYSTEM_MANAGED")
         atomic_json(state_path, {
             "schema_version": 1,
             "paper_uid": paper_uid,
             "primary_target": target,
             "content_sha256": content_hash,
-            "targets": {path.as_posix(): content_hash for path in targets},
+            "targets": {**previous, **{
+                (path.relative_to(root) if path.is_relative_to(root) else path).as_posix(): content_hash
+                for path in targets
+            }},
             "artifact_permission": "SYSTEM_MANAGED",
             "updated_at": iso_beijing(),
         })

@@ -8,6 +8,9 @@ from paperflow.zotero.store import runtime_root, standalone
 
 
 def _package_resource(relative: str) -> Path | None:
+    repository = Path(__file__).resolve().parents[3]
+    if (repository / "pyproject.toml").is_file() and (repository / relative).is_file():
+        return repository / relative
     try:
         from importlib.resources import files
 
@@ -16,6 +19,14 @@ def _package_resource(relative: str) -> Path | None:
         return path if path.is_file() else None
     except (ModuleNotFoundError, TypeError, FileNotFoundError):
         return None
+
+
+def protocol_resource(relative: str) -> Path:
+    """Resolve a versioned producer/consumer contract independently of Vault overrides."""
+    path = _package_resource(relative)
+    if path is None:
+        raise FileNotFoundError(f"PaperFlow protocol resource not found: {relative}")
+    return path
 
 
 def schema_path(root: Path, name: str = "paper-analysis.schema.json") -> Path:
@@ -52,4 +63,4 @@ def provider_runtime_path(root: Path) -> Path:
     return path
 
 
-__all__ = ["ai_log_path", "prompt_path", "provider_runtime_path", "schema_path"]
+__all__ = ["ai_log_path", "prompt_path", "protocol_resource", "provider_runtime_path", "schema_path"]

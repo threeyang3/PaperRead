@@ -113,7 +113,7 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         if notes is not None:
             preserved = f"<!-- USER_NOTES_START -->{notes}<!-- USER_NOTES_END -->"
             body = (
-                USER_RE.sub(preserved, body)
+                USER_RE.sub(lambda _match: preserved, body)
                 if USER_RE.search(body)
                 else body.rstrip() + "\n\n" + preserved + "\n"
             )

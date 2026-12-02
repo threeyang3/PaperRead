@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from ci_scope import changed_paths, classify
+from ci_scope import changed_paths, classify, needs_native_reading
 
 SCRIPT = Path(__file__).with_name("ci_scope.py").resolve()
 CASES = [
@@ -34,6 +34,12 @@ class ScopeTests(unittest.TestCase):
                 self.assertEqual(result["full"], full)
         self.assertTrue(classify(["new-unknown-tool.config"])["full"])
         self.assertTrue(classify([".github/ci_scope.py"])["full"])
+
+    def test_native_reader_paths(self):
+        for path in ("integrations/zotero-paperflow/bootstrap.js", "src/paperflow/cli.py",
+                     "scripts/macos_native_reading.sh", "requirements/release-py312.txt"):
+            self.assertTrue(needs_native_reading([path]))
+        self.assertFalse(needs_native_reading(["docs/readpaper.md", "tests/unit/test_doctor.py"]))
 
     def test_git_ranges_renames_deletions_and_pr_merge_base(self):
         previous = Path.cwd()

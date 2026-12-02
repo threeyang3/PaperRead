@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import secrets
+import socket
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +25,7 @@ from paperflow._version import __version__
 from paperflow.paths.templates import safe_component
 from paperflow.utils import atomic_json, iso_utc, sha256_file
 from paperflow.utils import atomic_write
-from paperflow.zotero.store import data_root, runtime_root, state_root, standalone
+from paperflow.zotero.store import data_root, paper_record_path, runtime_root, state_root, standalone
 from paperflow.zotero.mapping_index import mapping_for_item
 from paperflow.zotero.events import ZoteroEventProcessor
 from paperflow.security.artifacts import PermissionGuard
@@ -118,10 +119,7 @@ def _json_bytes(value: object) -> bytes:
 def _paper_path(root: Path, paper_uid: str) -> Path:
     if not paper_uid or len(paper_uid) > 200 or "\x00" in paper_uid:
         raise ValueError("invalid paper_uid")
-    directory = data_root(root) / "papers"
-    canonical = directory / f"{safe_component(paper_uid)}.json"
-    legacy = directory / f"{safe_component(paper_uid.replace(':', '_'))}.json"
-    return legacy if legacy.is_file() and not canonical.is_file() else canonical
+    return paper_record_path(root, paper_uid)
 
 
 def _paper_component(value: object, label: str = "paper UID") -> str:
@@ -228,6 +226,20 @@ def _read_job_state(root: Path, job_id: str) -> dict[str, Any]:
     if not isinstance(value, dict) or value.get("job_id") != job_id:
         raise ValueError("invalid persisted job state")
     return value
+
+
+class _CoreHTTPServer(ThreadingHTTPServer):
+    # Windows SO_REUSEADDR permits multiple listeners on the same address.
+    # Exclusive binding prevents competing services from replacing one token file.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is None:
+                raise RuntimeError("Windows exclusive socket binding is unavailable")
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -338,6 +350,9 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/subscriptions/status":
                 self._send(200, self.core.subscription_status())
                 return
+            if path == "/subscriptions/schedule":
+                self._send(200, self.core.subscription_schedule())
+                return
             if path == "/subscriptions/inbox":
                 raw_limit = parse_qs(parsed.query).get("limit", ["100"])[0]
                 try:
@@ -383,6 +398,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(401, {"ok": False, "error": "authentication required"})
             return
         try:
+            if path.startswith("/jobs/") and path.endswith("/retry"):
+                job_id = unquote(path.removeprefix("/jobs/").removesuffix("/retry").rstrip("/"))
+                self._send(202, self.core.retry_job(job_id))
+                return
             if path.startswith("/jobs/") and path.endswith("/cancel"):
                 job_id = unquote(
                     path.removeprefix("/jobs/").removesuffix("/cancel").rstrip("/")
@@ -426,6 +445,14 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/subscriptions/sync":
                 self._send(202, self.core.subscription_sync(body))
                 return
+            if path == "/subscriptions/schedule":
+                self._send(200, self.core.update_subscription_schedule(body))
+                return
+            if path == "/subscriptions/schedule/sync":
+                if body:
+                    raise ValueError("sync now does not accept parameters")
+                self._send(202, self.core.sync_subscriptions_now())
+                return
             if path == "/subscriptions/inbox/decision":
                 self._send(200, self.core.subscription_decision(body))
                 return
@@ -464,6 +491,9 @@ class PaperFlowCoreService:
         self.active_job_id: str | None = None
         self.lifecycle_state = "stopped"
         self.accepting_jobs = True
+        from paperflow.scheduler.core import CoreScheduler
+        self.scheduler = CoreScheduler(self)
+        self.scheduler_thread: threading.Thread | None = None
 
     @property
     def port(self) -> int:
@@ -484,6 +514,7 @@ class PaperFlowCoreService:
             "network_scope": "loopback-only",
             "status": self.lifecycle_state,
             "active_job": self.active_job_id,
+            "scheduler": self.scheduler.status,
         }
 
     def _write_session(self) -> Path:
@@ -796,30 +827,22 @@ class PaperFlowCoreService:
                     token.raise_if_cancelled(side_effects=True)
                     result.update({"status": "completed", "result": value})
                 elif kind == "subscription-sync":
+                    from paperflow.scheduler.core import (
+                        read_standalone_config,
+                        standalone_subscription_sources,
+                    )
                     from paperflow.zotero.standalone_sync import sync_core_feed
 
-                    config_path = self.root / "config.yaml"
-                    config_value: dict[str, Any] = {}
-                    if config_path.is_file():
-                        from ruamel.yaml import YAML
-
-                        loaded = YAML(typ="safe").load(config_path.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict):
-                            config_value = loaded
+                    config_value = read_standalone_config(self.root)
                     requested = {
                         str(value).strip()
                         for value in (job.get("source_names") or [])
                         if str(value).strip()
                     }
-                    configured = (config_value.get("subscriptions") or {}).get("sources") or []
-                    standalone_sources: list[dict[str, Any]] = []
-                    for source in configured:
-                        if not isinstance(source, dict) or not source.get("url"):
-                            continue
-                        source_name = str(source.get("name") or source.get("url"))
-                        if requested and source_name not in requested:
-                            continue
-                        standalone_sources.append(source)
+                    standalone_sources = [
+                        source for source in standalone_subscription_sources(config_value)
+                        if not requested or str(source.get("name") or source["url"]) in requested
+                    ]
                     results = []
                     for source in standalone_sources:
                         token.raise_if_cancelled()
@@ -847,30 +870,65 @@ class PaperFlowCoreService:
                 from paperflow.config import load_config
                 from paperflow.feed.subscriber import sync_feed
                 from paperflow.locking import FileLock
+                from paperflow.scheduler.core import vault_subscription_sources
                 from paperflow.workspace import load_workspace_settings
 
                 config = load_config(self.root)
                 _, settings = load_workspace_settings(self.root)
                 requested = {str(value).strip() for value in (job.get("source_names") or []) if str(value).strip()}
-                vault_sources = [source for source in settings.subscriptions.sources if source.enabled and (not requested or source.name in requested)]
+                vault_sources = [
+                    source for source in vault_subscription_sources(settings.subscriptions)
+                    if not requested or source.name in requested
+                ]
                 results = []
                 with FileLock(self.root / ".paperflow/runtime/pipeline.lock"):
-                    for source in vault_sources:
+                    for subscription in vault_sources:
                         token.raise_if_cancelled()
                         results.append(sync_feed(
                             self.root,
-                            url=source.url,
-                            name=source.name,
-                            branch=source.branch,
-                            trust=source.trust,
+                            url=subscription.url,
+                            name=subscription.name,
+                            branch=subscription.branch,
+                            trust=subscription.trust,
                             dry_run=False,
-                            auto_download_pdf=source.auto_download_pdf,
-                            auto_render_notes=source.auto_render_notes,
-                            capabilities=list(source.capabilities),
+                            auto_download_pdf=subscription.auto_download_pdf,
+                            auto_render_notes=subscription.auto_render_notes,
+                            capabilities=list(subscription.capabilities),
                             cancellation_token=token,
                         ))
                         token.raise_if_cancelled(side_effects=True)
                 result.update({"status": "completed", "sources": results, "source_count": len(vault_sources)})
+                from datetime import datetime
+                from paperflow.scheduler.core import BEIJING, read_object
+                runtime_path = self.root / ".paperflow/runtime/plugin-state.json"
+                runtime = read_object(runtime_path)
+                runtime.update(lastSourceSyncAt=datetime.now(BEIJING).isoformat(), lastSourceSyncExitCode=0)
+                atomic_json(runtime_path, runtime)
+            elif kind in {"daily", "inbox"}:
+                from paperflow.config import load_config
+                from paperflow.pipeline.daily import run_daily
+                from paperflow.pipeline.inbox import process_inbox
+                token.raise_if_cancelled()
+                config = load_config(self.root)
+                workflow_result = run_daily(config) if kind == "daily" else process_inbox(config)
+                result.update(status="completed", result=workflow_result)
+                workflow_stats = workflow_result.get("stats")
+                nested_failures = (
+                    workflow_stats.get("failed") if isinstance(workflow_stats, dict) else None
+                )
+                if workflow_result.get("errors") or nested_failures or workflow_result.get("failed"):
+                    result.update(status="failed", error="workflow completed with errors; inspect result")
+                from datetime import datetime
+                from paperflow.scheduler.core import BEIJING, read_object
+                runtime_path = self.root / ".paperflow/runtime/plugin-state.json"
+                runtime = read_object(runtime_path)
+                now = datetime.now(BEIJING)
+                label = "Daily" if kind == "daily" else "Inbox"
+                runtime.update({f"last{label}At": now.isoformat(), f"last{label}ExitCode": 0 if result["status"] == "completed" else 1})
+                if kind == "daily":
+                    runtime["lastDailyDate"] = now.date().isoformat()
+                atomic_json(runtime_path, runtime)
+                token.raise_if_cancelled(side_effects=True)
             elif kind in {"analysis", "render"}:
                 from paperflow.config import ensure_layout, load_config
                 from paperflow.locking import FileLock
@@ -887,6 +945,8 @@ class PaperFlowCoreService:
                             paper_uid,
                             provider=job.get("provider"),
                             cancellation_token=token,
+                            analysis_profile=job.get("analysis_profile"),
+                            analysis_model=job.get("model"),
                         )
                         token.raise_if_cancelled(side_effects=True)
                         render_value = render_uid(
@@ -955,7 +1015,7 @@ class PaperFlowCoreService:
             return {**self.health(), "started": False, "status": "already-running"}
         self.lifecycle_state = "starting"
         self.accepting_jobs = True
-        self.httpd = ThreadingHTTPServer((self.host, self.requested_port), _Handler)
+        self.httpd = _CoreHTTPServer((self.host, self.requested_port), _Handler)
         self.httpd.core = self  # type: ignore[attr-defined]
         session = self._write_session()
         self._write_pairing_token()
@@ -964,16 +1024,18 @@ class PaperFlowCoreService:
             self.thread.start()
         self._start_worker()
         self.lifecycle_state = "ready"
+        self._start_scheduler()
         return {**self.health(), "started": True, "session_state": session.relative_to(self.root).as_posix()}
 
     def serve_forever(self) -> None:
         if self.httpd is None:
-            self.httpd = ThreadingHTTPServer((self.host, self.requested_port), _Handler)
+            self.httpd = _CoreHTTPServer((self.host, self.requested_port), _Handler)
             self.httpd.core = self  # type: ignore[attr-defined]
             self._write_session()
             self._write_pairing_token()
             self._start_worker()
             self.lifecycle_state = "ready"
+            self._start_scheduler()
         try:
             self.httpd.serve_forever()
         finally:
@@ -996,7 +1058,7 @@ class PaperFlowCoreService:
         self,
         *,
         wait: bool = True,
-        timeout_seconds: float = 30,
+        timeout_seconds: float | None = 30,
         force: bool = False,
     ) -> dict[str, Any]:
         if self.httpd is None:
@@ -1005,10 +1067,13 @@ class PaperFlowCoreService:
         self.lifecycle_state = "stopping"
         self.accepting_jobs = False
         self.worker_stop.set()
+        if self.scheduler_thread and self.scheduler_thread is not threading.current_thread():
+            self.scheduler_thread.join(timeout=2)
         if self.active_job_id:
             self.active_job_cancel.set()
         if wait and self.worker and self.worker is not threading.current_thread():
-            self.worker.join(timeout=max(0.0, float(timeout_seconds)))
+            timeout = None if timeout_seconds is None else max(0.0, float(timeout_seconds))
+            self.worker.join(timeout=timeout)
         if self.worker and self.worker.is_alive():
             # Python threads cannot be force-killed safely. `force` is kept in
             # the API so callers can explicitly learn that process exit is
@@ -1202,37 +1267,65 @@ class PaperFlowCoreService:
             if not hmac.compare_digest(actual, digest):
                 part.unlink(missing_ok=True)
                 raise ValueError("staged PDF SHA-256 mismatch")
-            documents = self.root / "documents/zotero"
-            documents.mkdir(parents=True, exist_ok=True)
-            target = documents / f"{component}.pdf"
-            if target.is_file():
-                existing = sha256_file(target)
-                if existing != actual:
-                    conflict = target.with_name(f"{target.stem}-conflict-{actual[:12]}{target.suffix}")
-                    part.replace(conflict)
-                    return {"ok": True, "status": "manual-review", "paper_uid": paper_uid, "path": conflict.relative_to(self.root).as_posix(), "sha256": actual}
+            try:
+                return self._store_pdf_upload(paper_uid, component, part, actual, item_key)
+            finally:
                 part.unlink(missing_ok=True)
-                final_path = target
-                status = "reused"
-            else:
-                PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
-                part.replace(target)
-                final_path = target
-                status = "stored"
-            paper_path = _paper_path(self.root, paper_uid)
-            if paper_path.is_file():
-                record = json.loads(paper_path.read_text(encoding="utf-8"))
-                if isinstance(record, dict) and not record.get("paper_pdf_path"):
-                    record["paper_pdf_path"] = final_path.relative_to(self.root).as_posix()
-                    atomic_json(paper_path, record)
-            return {"ok": True, "status": status, "paper_uid": paper_uid, "path": final_path.relative_to(self.root).as_posix(), "sha256": actual, "item_key": item_key}
+
+    def _store_pdf_upload(
+        self, paper_uid: str, component: str, part: Path, digest: str, item_key: str,
+    ) -> dict[str, Any]:
+        paper_path = _paper_path(self.root, paper_uid)
+        record: dict[str, Any] = {}
+        if paper_path.is_file():
+            stored = json.loads(paper_path.read_text(encoding="utf-8"))
+            if not isinstance(stored, dict) or stored.get("paper_uid") != paper_uid:
+                raise ValueError("stored paper identity does not match the PDF upload")
+            record = stored
+        target = self.root / "documents/zotero" / f"{component}.pdf"
+        vault_backed = (self.root / ".paperflow/workspace.yaml").is_file()
+        if vault_backed and record:
+            from paperflow.paths.service import preview_record_paths
+            from paperflow.workspace import load_workspace_settings
+
+            relative = str(record.get("paper_pdf_path") or "")
+            if not relative:
+                _, settings = load_workspace_settings(self.root)
+                relative = preview_record_paths(self.root, settings, record)["pdf"]["new_path"]
+            target = resolve_under(self.root, *Path(relative).parts)
+            if target.suffix.casefold() != ".pdf":
+                raise ValueError("configured paper path is not a PDF")
+        result = {"ok": True, "paper_uid": paper_uid, "sha256": digest, "item_key": item_key}
+        if target.is_file():
+            if sha256_file(target) != digest:
+                conflict_dir = part.parent if vault_backed else target.parent
+                conflict = conflict_dir / f"{component}-conflict-{digest[:12]}.pdf"
+                part.replace(conflict)
+                return {**result, "status": "manual-review", "path": conflict.relative_to(self.root).as_posix()}
+            status = "reused"
+        else:
+            PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part.replace(target)
+            status = "stored"
+        relative_path = target.relative_to(self.root).as_posix()
+        if record and not record.get("paper_pdf_path"):
+            record["paper_pdf_path"] = relative_path
+            if vault_backed:
+                record["system_content_hash"] = digest
+            atomic_json(paper_path, record)
+        return {**result, "status": status, "path": relative_path}
 
     def item_status(self, item_key: str) -> dict[str, Any]:
         if not item_key or len(item_key) > 80 or not item_key.replace("-", "").isalnum():
             raise ValueError("invalid Zotero item key")
         value = mapping_for_item(self.root, item_key)
         if value is not None:
-            return {"ok": True, "item_key": item_key, "linked": True, "mapping": value}
+            analysis = self._analysis_summary(str(value["paper_uid"])) if value.get("paper_uid") else {}
+            return {"ok": True, "item_key": item_key, "linked": True, "mapping": value,
+                    "analysis_status": analysis.get("status", "not-analyzed"),
+                    "analysis_provider": analysis.get("provider", ""),
+                    "analysis_model": analysis.get("model", "")}
         return {"ok": True, "item_key": item_key, "linked": False, "status": "unlinked"}
 
     def _mapping_for_item(self, item_key: str) -> dict[str, Any] | None:
@@ -1241,16 +1334,47 @@ class PaperFlowCoreService:
     def _analysis_summary(self, paper_uid: str) -> dict[str, Any]:
         """Return a bounded analysis summary without exposing raw prompts or paths."""
         record: dict[str, Any] | None = None
-        try:
-            from paperflow.zotero.standalone_ai import load_current_analysis
+        if not standalone(self.root):
+            aggregate_path = paper_record_path(self.root, paper_uid)
+            if aggregate_path.is_file():
+                aggregate = json.loads(aggregate_path.read_text(encoding="utf-8"))
+                selected = (aggregate.get("layer_paths") or {}).get("ai")
+                if selected:
+                    base = data_root(self.root) / "ai"
+                    path = resolve_under(self.root, *Path(selected).parts)
+                    if not path.is_relative_to(base) or not path.is_file() or path.suffix != ".json":
+                        return {"status": "analysis-unavailable"}
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(record, dict) or record.get("paper_uid") != paper_uid:
+                        return {"status": "analysis-unavailable"}
+                elif aggregate.get("ai_analysis_status") in {"pending", "failed", "skipped"}:
+                    return {"status": str(aggregate["ai_analysis_status"])}
+        if record is None:
+            try:
+                from paperflow.zotero.standalone_ai import load_current_analysis
 
-            record = load_current_analysis(self.root, paper_uid)
-        except (OSError, ValueError, ImportError):
-            record = None
+                record = load_current_analysis(self.root, paper_uid)
+            except (OSError, ValueError, ImportError):
+                record = None
         if record is None:
             base = data_root(self.root) / "ai"
-            component = safe_component(paper_uid.replace(":", "_"))
-            candidates = sorted(base.glob(f"*/{component}/v*/*.json"), key=lambda path: path.stat().st_mtime)
+            # The versioned store uses the *bare* arXiv ID as its path
+            # component, while standalone and legacy stores use arxiv_<id>.
+            # Consult both layouts rather than reporting an existing result
+            # as "not-analyzed" in Zotero's reader workspace.
+            components = [safe_component(paper_uid.replace(":", "_"))]
+            if paper_uid.casefold().startswith("arxiv:"):
+                components.append(safe_component(paper_uid.partition(":")[2]))
+            candidates: list[Path] = []
+            if base.is_dir():
+                for profile_dir in base.iterdir():
+                    if not profile_dir.is_dir():
+                        continue
+                    for component in dict.fromkeys(components):
+                        folder = profile_dir / component
+                        if folder.is_dir():
+                            candidates.extend(path for path in folder.glob("v*/*.json") if path.is_file())
+            candidates.sort(key=lambda path: path.stat().st_mtime)
             for candidate in reversed(candidates):
                 if candidate.name == "current.json":
                     continue
@@ -1258,7 +1382,11 @@ class PaperFlowCoreService:
                     value = json.loads(candidate.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
-                if isinstance(value, dict) and value.get("paper_uid") == paper_uid:
+                if (
+                    isinstance(value, dict)
+                    and value.get("paper_uid") == paper_uid
+                    and value.get("status") == "complete"
+                ):
                     record = value
                     break
         if not isinstance(record, dict):
@@ -1453,6 +1581,31 @@ class PaperFlowCoreService:
             ),
         }
 
+    def subscription_schedule(self) -> dict[str, Any]:
+        with self.job_state_lock:
+            return self.scheduler.subscription_schedule()
+
+    def update_subscription_schedule(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self.job_state_lock:
+            if not self.accepting_jobs:
+                raise ValueError("Core is stopping and cannot change the subscription schedule")
+            policy = self.scheduler.update_subscription_policy(body)
+            return self.scheduler.subscription_schedule(policy)
+
+    def sync_subscriptions_now(self) -> dict[str, Any]:
+        from paperflow.scheduler.core import PENDING_STATES
+
+        with self.job_state_lock:
+            if not self.accepting_jobs:
+                raise ValueError("Core is stopping and does not accept new jobs")
+            if not self.scheduler.has_subscription_sources():
+                raise ValueError("no enabled subscription sources")
+            for job in self.scheduler.history("subscription-sync"):
+                if not job.get("source_names") and job.get("status") in PENDING_STATES:
+                    return {"ok": True, "job_id": job["job_id"], "status": job["status"],
+                            "reused": True, "requires_confirmation": False}
+            return self.subscription_sync({"trigger": "manual-subscription-schedule"})
+
     def community_paper(self, paper_uid: str) -> dict[str, Any]:
         _paper_component(paper_uid)
         roots = [
@@ -1564,6 +1717,7 @@ class PaperFlowCoreService:
                 value.update({"deleted": True, "updated_at": body.get("updated_at") or iso_utc(), "artifact_permission": "SYSTEM_MANAGED"})
                 PermissionGuard(self.root).authorize(target, "SYSTEM_MANAGED")
                 atomic_json(target, value)
+                self._refresh_annotation_index(str(value.get("paper_uid") or ""))
                 updated += 1
             return {"ok": True, "status": "deleted", "annotation_id": annotation_id, "updated": updated, "permission": "SYSTEM_MANAGED"}
         paper_uid = str(body.get("paper_uid") or "").strip()
@@ -1597,7 +1751,17 @@ class PaperFlowCoreService:
             "deleted": False,
         }
         atomic_json(target, value)
+        self._refresh_annotation_index(paper_uid)
         return {"ok": True, "status": "mirrored", "annotation_id": annotation_id, "paper_uid": paper_uid, "path": target.relative_to(self.root).as_posix(), "permission": "SYSTEM_MANAGED"}
+
+    def _refresh_annotation_index(self, paper_uid: str) -> None:
+        if standalone(self.root) or not paper_uid or not (self.root / ".paperflow/workspace.yaml").is_file():
+            return
+        from paperflow.annotations.service import AnnotationService
+        from paperflow.workspace import load_workspace_settings
+
+        _, settings = load_workspace_settings(self.root)
+        AnnotationService(self.root, settings).store.rebuild_paper_index(paper_uid)
 
     def _resolve_analysis_request(self, body: dict[str, Any]) -> dict[str, str]:
         """Resolve a UI profile to the provider understood by the pipeline."""
@@ -1610,12 +1774,13 @@ class PaperFlowCoreService:
             from paperflow.workspace import load_workspace_settings
 
             _, settings = load_workspace_settings(self.root)
-            if profile not in settings.ai.profiles:
+            if not requested_profile or profile not in settings.ai.profiles:
                 profile = settings.ai.full_analysis_profile
             selected = settings.ai.profiles.get(profile)
             if selected is not None:
                 provider = provider or selected.provider
-                model = model or selected.model
+                if provider == selected.provider:
+                    model = model or selected.model
         except (OSError, ValueError, KeyError):
             # Standalone roots use their compact config.yaml policy.
             config_path = self.root / "config.yaml"
@@ -1631,7 +1796,7 @@ class PaperFlowCoreService:
                         profile = str(policy.get("profile") or profile)
             except (OSError, ValueError):
                 pass
-        if provider not in {"codex", "claude", "chatgpt-web", "mock", ""}:
+        if provider not in {"codex", "claude", "chatgpt-web", "openai-api", "mock", ""}:
             raise ValueError(f"unsupported analysis provider: {provider}")
         return {"analysis_profile": profile, "provider": provider, "model": model}
 
@@ -1765,9 +1930,9 @@ class PaperFlowCoreService:
         if target and target not in {"zotero", "obsidian", "both"}:
             raise ValueError("target must be zotero, obsidian, or both")
         request = self._resolve_analysis_request(body) if kind == "analysis" else {"analysis_profile": "", "provider": "", "model": ""}
-        provider = str(body.get("provider") or request["provider"] or "")
-        model = str(body.get("model") or request["model"] or "")
-        analysis_profile = str(body.get("analysis_profile") or request["analysis_profile"] or "full_analysis")
+        provider = request["provider"] or str(body.get("provider") or "")
+        model = request["model"] or str(body.get("model") or "")
+        analysis_profile = request["analysis_profile"] or str(body.get("analysis_profile") or "full_analysis")
         source_content_hash = str(body.get("source_content_hash") or "")
         idempotency_payload = {
             "kind": kind,
@@ -1895,6 +2060,74 @@ class PaperFlowCoreService:
             "cancelled": status == "cancelled",
         }
 
+    def _start_scheduler(self) -> None:
+        def loop() -> None:
+            while not self.worker_stop.is_set():
+                self.scheduler.tick()
+                if self.worker_stop.wait(20):
+                    break
+        self.scheduler_thread = threading.Thread(target=loop, name="paperflow-scheduler", daemon=True)
+        self.scheduler_thread.start()
+
+    def retry_job(self, job_id: str) -> dict[str, Any]:
+        """Create a fresh recoverable job; retain the immutable failure history."""
+        if not self.accepting_jobs:
+            raise ValueError("Core is stopping and does not accept new jobs")
+        with self.job_state_lock:
+            previous = self.job(job_id)
+            if previous.get("status") not in {"failed", "interrupted", "cancelled", "skipped"}:
+                raise ValueError("only failed, interrupted, cancelled or skipped jobs can be retried")
+            for path in _job_root(self.root).glob("*.json"):
+                try:
+                    pending = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if pending.get("retry_of") == job_id and pending.get("status") in {"queued", "running", "cancellation-requested"}:
+                    return {"ok": True, "job_id": pending["job_id"], "status": pending["status"], "reused": True}
+            kind = previous.get("kind")
+            trigger = f"manual-retry:{job_id}"
+            if kind in {"analysis", "render"}:
+                # Re-resolve historical arXiv version suffixes. Old machine paths,
+                # hashes, models and prompts are never replayed from job history.
+                import re
+                uid = str(previous.get("paper_uid") or "")
+                if uid.startswith("arxiv:"):
+                    uid = re.sub(r"v\d+$", "", uid)
+                if not self.paper(uid).get("ok"):
+                    raise ValueError("current canonical paper is unavailable; import it before retry")
+                payload = {"paper_uid": uid, "trigger": trigger}
+                if previous.get("target") in {"zotero", "obsidian", "both"}:
+                    payload["target"] = previous["target"]
+                if previous.get("zotero_item_key"):
+                    payload["zotero_item_key"] = previous["zotero_item_key"]
+                queued = self.enqueue_job(kind, payload)
+            elif kind == "subscription-sync":
+                queued = self.subscription_sync({"source_names": previous.get("source_names") or [], "trigger": trigger})
+            elif kind in {"daily", "inbox"}:
+                if standalone(self.root):
+                    raise ValueError("daily and Inbox recovery requires a vault")
+                queued = self.enqueue_scheduled(kind, trigger=trigger)
+            else:
+                raise ValueError("unsupported historical job kind")
+            self._update_job_state(queued["job_id"], retry_of=job_id)
+            return {**queued, "retry_of": job_id}
+
+    def enqueue_scheduled(self, kind: str, *, trigger: str) -> dict[str, Any]:
+        if not self.accepting_jobs:
+            raise ValueError("Core is stopping and does not accept new jobs")
+        if kind not in {"daily", "inbox", "subscription-sync"}:
+            raise ValueError("unsupported scheduled job")
+        if kind == "subscription-sync":
+            return self.subscription_sync({"trigger": trigger})
+        job_id = f"zotero-{kind}-{secrets.token_hex(8)}"
+        job = {"schema_version": JOB_SCHEMA_VERSION, "job_id": job_id, "kind": kind,
+               "paper_uid": "", "status": "queued", "trigger": trigger,
+               "created_at": iso_utc(), "updated_at": iso_utc(), "attempt": 0, "error": None}
+        _write_job_state(self.root, job)
+        if self.pending_jobs_loaded:
+            self.jobs.put(job)
+        return {"ok": True, "job_id": job_id, "status": "queued"}
+
     def list_jobs(self, *, limit: int = 50) -> dict[str, Any]:
         """Return recent durable jobs without exposing raw paths or prompts."""
 
@@ -1999,6 +2232,12 @@ class PaperFlowCoreService:
         }
 
     def subscription_sync(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self.job_state_lock:
+            return self._enqueue_subscription_sync(body)
+
+    def _enqueue_subscription_sync(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.accepting_jobs:
+            raise ValueError("Core is stopping and does not accept new jobs")
         allowed = {"source", "source_names", "trigger"}
         unknown = sorted(set(body) - allowed)
         if unknown:

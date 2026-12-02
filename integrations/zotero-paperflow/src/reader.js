@@ -113,6 +113,7 @@ class PaperFlowReaderIntegration {
     const feynman = state.feynman || {};
     this.container.append(
       this._row(doc, "AI 分析", `${this._text(analysis.status)}${analysis.provider ? ` · ${analysis.provider}` : ""}`),
+      ...(analysis.model ? [this._row(doc, "模型", analysis.model)] : []),
       this._row(doc, "标注", `${annotations.active_count ?? annotations.count ?? 0} 条有效标注`),
       this._row(doc, "费曼", `${feynman.answered_count ?? 0}/${feynman.question_count ?? 0} 已回答`),
       this._row(doc, "订阅", this._text(state.subscription?.status, "未订阅")),

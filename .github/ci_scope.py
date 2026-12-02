@@ -1,5 +1,6 @@
 """Select CI scope from the entire push/PR diff; unknown paths require full checks."""
 
+from fnmatch import fnmatchcase
 import os
 import re
 import subprocess
@@ -15,6 +16,23 @@ def is_document(path):
         "LICENSE",
         "LICENSE.md",
     }
+
+
+def needs_native_reading(paths):
+    patterns = (
+        ".github/workflows/build.yml",
+        ".github/workflows/quality-gates.yml",
+        ".github/workflows/ci.yml",
+        ".github/ci_scope.py",
+        "scripts/*native*",
+        "scripts/install*",
+        "scripts/build_release.py",
+        "src/paperflow/*",
+        "integrations/*",
+        "requirements/release-py312.txt",
+        "pyproject.toml",
+    )
+    return any(fnmatchcase(path, pattern) for path in paths for pattern in patterns)
 
 
 def classify(paths):
@@ -71,7 +89,9 @@ def main():
     if event == "workflow_dispatch" or os.environ.get("CI_REF", "").startswith("refs/tags/"):
         result = {"code": True, "full": True, "docs": False}
     elif event in {"push", "pull_request"}:
-        result = classify(changed_paths(event, os.environ["CI_BASE"], os.environ["CI_HEAD"]))
+        paths = changed_paths(event, os.environ["CI_BASE"], os.environ["CI_HEAD"])
+        result = classify(paths)
+        result["native"] = event == "pull_request" and needs_native_reading(paths)
     else:
         raise ValueError(f"Unsupported CI event: {event}")
     output = "".join(f"{key}={str(value).lower()}\n" for key, value in result.items())

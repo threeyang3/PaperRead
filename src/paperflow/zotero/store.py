@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from paperflow.paths.templates import safe_component
+
 
 def standalone(root: Path) -> bool:
     """Return whether ``root`` is a Core data root rather than an Obsidian Vault."""
@@ -17,6 +19,17 @@ def standalone(root: Path) -> bool:
 
 def data_root(root: Path) -> Path:
     return root / "data" if standalone(root) else root / ".paperflow/data"
+
+
+def paper_record_path(root: Path, paper_uid: str) -> Path:
+    if not standalone(root):
+        from paperflow.paths.service import vault_paper_record_path
+
+        return vault_paper_record_path(root, paper_uid)
+    directory = data_root(root) / "papers"
+    canonical = directory / f"{safe_component(paper_uid)}.json"
+    legacy = directory / f"{safe_component(paper_uid.replace(':', '_'))}.json"
+    return legacy if legacy.is_file() and not canonical.is_file() else canonical
 
 
 def state_root(root: Path) -> Path:
@@ -54,4 +67,4 @@ def ensure_layout(root: Path, *, force_standalone: bool | None = None) -> dict[s
     return {name: path.as_posix() for name, path in paths.items()}
 
 
-__all__ = ["data_root", "ensure_layout", "layout", "runtime_root", "standalone", "state_root"]
+__all__ = ["data_root", "ensure_layout", "layout", "paper_record_path", "runtime_root", "standalone", "state_root"]
