@@ -36,8 +36,12 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(classify([".github/ci_scope.py"])["full"])
 
     def test_native_reader_paths(self):
-        for path in ("integrations/zotero-paperflow/bootstrap.js", "src/paperflow/cli.py",
-                     "scripts/macos_native_reading.sh", "requirements/release-py312.txt"):
+        for path in (
+            "integrations/zotero-paperflow/bootstrap.js",
+            "src/paperflow/cli.py",
+            "scripts/macos_native_reading.sh",
+            "requirements/release-py312.txt",
+        ):
             self.assertTrue(needs_native_reading([path]))
         self.assertFalse(needs_native_reading(["docs/readpaper.md", "tests/unit/test_doctor.py"]))
 

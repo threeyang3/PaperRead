@@ -11,10 +11,11 @@ maintainers, see [PaperFlow 用户与维护者指南](维护者与用户指南.m
   release provides the Obsidian ZIP and Zotero XPI as separate assets.
   [GitHub Releases](https://github.com/threeyang3/PaperRead/releases)
 - For the web AI result exchange and ReadPaper development preview, sign in to
-  GitHub, open a successful **Build** for the preview revision, and download
-  **paperflow-dist** under **Artifacts**. Extract it to find the installer ZIP
+  GitHub and open the successful **CI** run for the preview revision. Download
+  **paperflow-release-dist** under **Artifacts**. Older previews and manual
+  **Build** runs use **paperflow-dist**. Extract it to find the installer ZIP
   and `SHA256SUMS`. The preview and a published release can share a version
-  number. [Preview changes](https://github.com/threeyang3/PaperRead/pull/23) · [Build runs](https://github.com/threeyang3/PaperRead/actions/workflows/build.yml)
+  number. [Preview changes](https://github.com/threeyang3/PaperRead/pull/23) · [CI runs](https://github.com/threeyang3/PaperRead/actions/workflows/ci.yml) · [Build runs](https://github.com/threeyang3/PaperRead/actions/workflows/build.yml)
 
 Verify the installer ZIP against its checksum, then extract it. Install Core
 from the wheel beside the installer script. The preview includes matching

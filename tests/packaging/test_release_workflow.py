@@ -19,7 +19,7 @@ def test_release_workflow_is_draft_first_and_environment_protected() -> None:
     release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert "environment: production-release" in release
     assert "draft: true" in release
-    assert "gh release edit \"$GITHUB_REF_NAME\" --draft=false" in release
+    assert 'gh release edit "$GITHUB_REF_NAME" --draft=false' in release
     assert "git merge-base --is-ancestor" in release
     assert "SHA256SUMS covers every release artifact" in release
 
@@ -72,7 +72,9 @@ def test_release_always_requests_full_gates_without_cancellation() -> None:
     assert quality["on"]["workflow_call"]["inputs"]["docs-only"]["default"] is False
     assert quality["jobs"]["release-build"]["needs"] == "quality"
     commands = [step.get("run", "") for step in quality["jobs"]["quality"]["steps"]]
-    assert "python -m pytest --cov=paperflow --cov-report=term-missing --cov-report=json" in commands
+    assert (
+        "python -m pytest --cov=paperflow --cov-report=term-missing --cov-report=json" in commands
+    )
     smoke = "\n".join(step.get("run", "") for step in quality["jobs"]["release-build"]["steps"])
     assert "& $paperflow init" in smoke
     assert "& $paperflow workspace info" in smoke
@@ -89,3 +91,21 @@ def test_diagnostic_workflows_no_longer_duplicate_push_and_pr_runs() -> None:
     ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_text())
     assert ci["on"]["push"]["branches"] == ["main"]
     assert ci["concurrency"]["cancel-in-progress"] is True
+
+
+def test_native_reader_uses_the_windows_build_from_the_same_run() -> None:
+    from ruamel.yaml import YAML
+
+    yaml = YAML(typ="safe")
+    ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_text())
+    assert "needs.scope.outputs.native" in ci["jobs"]["quality-gates"]["with"]["native-reading"]
+    quality = yaml.load((ROOT / ".github/workflows/quality-gates.yml").read_text())
+    build = quality["jobs"]["release-build"]
+    native = quality["jobs"]["mac-native-reading"]
+    assert "inputs.native-reading" in build["if"]
+    assert native["needs"] == "release-build"
+    assert native["if"] == "inputs.native-reading"
+    (upload,) = (s for s in build["steps"] if "actions/upload-artifact@" in s.get("uses", ""))
+    (download,) = (s for s in native["steps"] if "actions/download-artifact@" in s.get("uses", ""))
+    assert download["with"]["name"] == upload["with"]["name"]
+    assert native["steps"][-1]["run"] == "bash scripts/macos_native_reading.sh dist"
