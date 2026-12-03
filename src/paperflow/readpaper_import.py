@@ -15,7 +15,10 @@ from paperflow.models import PaperMetadata
 from paperflow.obsidian.frontmatter import read_note
 from paperflow.paths.service import preview_record_paths, vault_paper_record_path
 from paperflow.pipeline.import_paper import import_paper
-from paperflow.readpaper import _catalog, _entry_file, _object, _paper_folder
+from paperflow.pipeline.render import render_uid
+from paperflow.pipeline.visuals import refresh_record_visuals, save_visual_projection
+from paperflow.reading import archive_snapshot
+from paperflow.readpaper import _catalog, _entry_file, _object, _paper_folder, remember_checkout
 from paperflow.security.paths import resolve_under
 from paperflow.sources.url_parser import ARXIV_RE, DOI_RE
 from paperflow.utils import sha256_bytes, sha256_file
@@ -188,6 +191,11 @@ def add_archived_paper(repository: Path, vault: Path, paper_uid: str) -> dict[st
                 result = core._store_pdf_upload(uid, "readpaper", part, digest, "")
                 if result["status"] not in {"stored", "reused"}:
                     raise ValueError("Existing Vault PDF conflicts with ReadPaper")
+        note_files = [
+            _entry_file(repository, name, folder / "notes", ".md")
+            for name in entry.get("notes", [])
+        ]
+        archive_changed = archive_snapshot(vault, target, digest, pdf, folder, note_files)
         if not ready:
             if any(key.startswith("user_") for key in record):
                 # Older, partially imported aggregates can hold the only copy of a User field.
@@ -202,6 +210,20 @@ def add_archived_paper(repository: Path, vault: Path, paper_uid: str) -> dict[st
                 force=True,
             )
             note = imported["note_path"]
+        else:
+            missing_visuals = (record.get("extraction") or {}).get(
+                "visual_extraction_status"
+            ) not in {"complete", "no-captioned-figures"}
+            if missing_visuals:
+                refresh_record_visuals(vault, record, local_only=True)
+                save_visual_projection(cfg, record_path, record)
+            if (
+                missing_visuals
+                or archive_changed
+                or (note_files and ".reading/" not in hub.read_text(encoding="utf-8"))
+            ):
+                render_uid(cfg, uid)
+        remember_checkout(vault, repository)
         return {
             "status": "reused" if ready else "imported",
             "paper_uid": uid,

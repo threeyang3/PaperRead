@@ -5,6 +5,7 @@ from typing import Any
 from jinja2 import FileSystemLoader, StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 from paperflow.utils import atomic_write, iso_beijing, now_beijing
+from paperflow.reading import reading_links
 from paperflow.i18n import tr
 from .frontmatter import preserve_user_fields, read_note, write_note
 from paperflow.data.user_store import merge_user_data, save_user_record
@@ -78,6 +79,14 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
     )
     # Keep the locale template as the complete AI artifact; the active
     # Template Set controls the compact Paper Hub projection.
+    navigation, archive, discussions = reading_links(root, record, english=ui_locale == "en")
+    if discussions:
+        sections = dict(template_values.get("sections") or {})
+        for key, entries in discussions.items():
+            value = sections.get(key)
+            supplement = "\n\n".join(entries)
+            sections[key] = [*(value or []), supplement] if key == "contributions" else "\n\n".join(filter(None, [value, supplement]))
+        template_values["sections"] = sections
     analysis_body = _compact_generated_markdown(
         env.get_template(template).render(**template_values)
     )
@@ -97,6 +106,10 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
             )
     except Exception:
         pass
+    if navigation:
+        heading = "Further reading and discussion" if ui_locale == "en" else "精读与讨论"
+        body = body.rstrip() + f"\n\n## {heading}\n\n{navigation}\n"
+        analysis_body = analysis_body.rstrip() + f"\n\n## {heading}\n\n{archive or navigation}\n"
     if not note_path.exists() and not USER_RE.search(body):
         # Keep the legacy marker for newly created notes so older extensions
         # and the formal user-note migration can still recognize ownership.

@@ -243,3 +243,13 @@ def test_vault_versions_analysis_by_the_observed_web_model(tmp_path, monkeypatch
     assert core.paper_pdf(uid).sha256 == sha256
     assert service.config.workspace.ai.providers["chatgpt-web"].model == ""
     assert service.config.workspace.ai.profiles["web_analysis"].model == "configured-alias"
+
+
+def test_desktop_client_delegates_web_analysis_before_browser_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PAPERFLOW_WEB_ANALYSIS_PRODUCER", "gpt-pro")
+    adapter = web.ChatGPTWebAdapter(tmp_path, allow_pdf_upload=True)
+    metadata = PaperMetadata(paper_uid="arxiv:2504.16054", paper_title="Fixture paper")
+    with pytest.raises(PermissionError, match="Zotero GPT Pro"):
+        adapter.analyze(metadata, tmp_path / "unused")

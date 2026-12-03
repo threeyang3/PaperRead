@@ -192,6 +192,10 @@ class ChatGPTWebAdapter:
             return response, _extract_json(response)
 
     def analyze(self, metadata: PaperMetadata, text_path: Path) -> Analysis:
+        if os.environ.get("PAPERFLOW_WEB_ANALYSIS_PRODUCER") == "gpt-pro":
+            raise PermissionError(
+                "Run web analysis in Zotero GPT Pro, then import its JSON reply in PaperFlow."
+            )
         if not self.allow_pdf_upload:
             raise PermissionError(
                 "ChatGPT Web PDF upload is disabled; enable allow_pdf_upload explicitly"

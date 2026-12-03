@@ -168,3 +168,182 @@ def test_doi_archive_validates_resolver_and_defaults_to_first_pdf_version(archiv
     atomic_json(metadata_path, metadata)
     atomic_json(repository / "catalog.json", {"schema_version": 1, "papers": [entry]})
     assert add_archived_paper(repository, vault, uid)["source_version"] == 1
+
+
+def test_reading_archive_and_followup_survive_rerender_and_explicit_writeback(archived, monkeypatch):
+    from typer.testing import CliRunner
+    from paperflow.cli import app
+    from paperflow.zotero.core_service import PaperFlowCoreService
+    from paperflow.pipeline.render import render_uid
+
+    repo, vault, entry = archived
+    folder = (repo / entry["metadata_path"]).parent
+    notes = folder / "notes"
+    notes.mkdir()
+    explainer = notes / "explainer.zh-CN.md"
+    log = notes / "dialogue.md"
+    explainer.write_text(
+        "# 精读\n\n## 训练与评估\n\n![示意](../assets/result.svg) [PDF](../paper.pdf#page=1)\n\n## 其他\n\n作者原文\n"
+    )
+    log.write_text("# 已有讨论\n\n保留手写讨论\n")
+    (folder / "assets").mkdir()
+    (folder / "assets/result.svg").write_text("<svg/>")
+    entry["notes"] = [p.relative_to(repo).as_posix() for p in (explainer, log)]
+    atomic_json(repo / "catalog.json", {"schema_version": 1, "papers": [entry]})
+    atomic_json(repo / "analysis-index.json", {"schema_version": 1, "entries": []})
+    added = add_archived_paper(repo, vault, UID)
+    reading = (vault / added["pdf_path"]).with_suffix(".reading")
+    snapshot = next(reading.glob("archive-*/notes/explainer.zh-CN.md"))
+    assert (snapshot.parent / "../assets/result.svg").is_file()
+    assert "v2.pdf#page=1" in snapshot.read_text()
+    service = PaperApplicationService(vault)
+    analyzed = service.analyze(UID, provider="mock").artifacts["record"]
+    archive_before = {p: p.read_bytes() for p in (explainer, log)}
+    immutable = {
+        vault / analyzed["layer_paths"][k]: (vault / analyzed["layer_paths"][k]).read_bytes()
+        for k in ("raw", "ai")
+    }
+    user_note = vault / service.inspect(UID)["user_note"]["path"]
+    user_note.write_text("我的独立笔记")
+    packet = {
+        "protocol": "paperflow.discussion.v1",
+        "paper_uid": UID,
+        "source_version": 2,
+        "pdf_sha256": added["pdf_sha256"],
+        "discussed_at": "2026-11-17T19:20:00Z",
+        "section": "experiments",
+        "question": "如何评估？",
+        "answer": "用留出的多视角数据。\n\n|组|视角|\n|---|---|\n|A|2|",
+        "provider": "gemini-web",
+        "producer": "gpt-pro",
+        "model": "Fixture model",
+        "archive_heading": "训练与评估",
+        "answer_note": "文章未报告样本数。",
+    }
+    source = vault.parent / "reply.json"
+    runner = CliRunner()
+    command = ["paper", "import-web-result", "--vault", str(vault)]
+    atomic_json(source, {**packet, "pdf_sha256": "0" * 64})
+    assert runner.invoke(app, [*command, str(source)]).exit_code != 0
+    assert not (reading / "dialogue.md").exists()
+    atomic_json(source, packet)
+    result = runner.invoke(app, [*command, str(source)])
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    assert archive_before == {p: p.read_bytes() for p in archive_before}
+    private_log = vault / json.loads(result.stdout)["dialogue_path"]
+    assert "2026-11-18" in private_log.read_text()
+    retry = ["readpaper", "retry-writebacks", "--repository", str(repo), "--vault", str(vault)]
+    source.write_text("下面是回复。\n\n```json\n" + json.dumps(packet) + "\n```")
+    service.prepare_web_exchange(UID, "chatgpt-web", allow_pdf_upload=True, gpt_pro=True)
+    core = PaperFlowCoreService(vault)
+    clipboard = source.read_bytes()
+    assert core.import_gpt_pro_reply(UID, clipboard, [])["expected_provider"] == "chatgpt-web"
+    assert core.import_gpt_pro_reply(UID, clipboard, ["gemini-web"])["discussion_reused"]
+    with pytest.raises(ValueError, match="当前论文"):
+        core.import_gpt_pro_reply("doi:other", clipboard, ["gemini-web"])
+    wrong = runner.invoke(app, [*command, "--check-handoff", str(source)])
+    assert wrong.exit_code == 2 and json.loads(wrong.stdout)["status"] == "handoff-mismatch"
+
+    # Lose the checkout entirely, then lose it again between the two note writes.
+    offline = repo.with_name("offline")
+    repo.rename(offline)
+    partial = runner.invoke(app, [*command, "--write-to-readpaper", str(repo), str(source)])
+    assert partial.exit_code == 1 and json.loads(partial.stdout)["status"] == "writeback-pending"
+    assert not repo.exists()
+    source.unlink()
+    assert json.loads(runner.invoke(app, [*retry[:3], str(offline), *retry[4:]]).stdout)["completed"] == 0
+    offline.rename(repo)
+    from paperflow import readpaper_discussion
+
+    write = readpaper_discussion.atomic_write
+    def fail_log(path, value):
+        if path == log:
+            raise OSError("simulated interrupted log write")
+        write(path, value)
+
+    with monkeypatch.context() as failures:
+        failures.setattr(readpaper_discussion, "atomic_write", fail_log)
+        failed = runner.invoke(app, retry)
+        assert failed.exit_code == 1 and len(json.loads(failed.stdout)["pending"]) == 1
+        assert packet["answer_note"] in explainer.read_text() and packet["answer_note"] not in log.read_text()
+    resumed = runner.invoke(app, retry)
+    assert resumed.exit_code == 0 and json.loads(resumed.stdout) == {"completed": 1, "pending": []}
+    assert json.loads(runner.invoke(app, retry).stdout) == {"completed": 0, "pending": []}
+    atomic_json(source, packet)
+    for _ in range(2):
+        result = runner.invoke(app, [*command, "--write-to-readpaper", str(repo), str(source)])
+        assert result.exit_code == 0, result.output or repr(result.exception)
+        assert json.loads(result.stdout)["discussion_reused"]
+    assert (
+        log.read_text().count(packet["question"])
+        == private_log.read_text().count(packet["question"])
+        == 1
+    )
+    assert "保留手写讨论" in log.read_text()
+    assert explainer.read_text().index(packet["answer"]) < explainer.read_text().index("## 其他")
+    index = json.loads((repo / "analysis-index.json").read_bytes())
+    for row in index["entries"]:
+        assert row["sha256"] == sha256_bytes((repo / row["path"]).read_bytes())
+    render_uid(service.config, UID)
+    ai = (vault / service.inspect(UID)["ai"]["markdown_path"]).read_text()
+    assert "![[" in ai and "explainer.zh-CN" in ai
+    assert ai.index("## 实验设计") < ai.index(packet["answer"]) < ai.index("## 关键结果")
+    zotero = PaperFlowCoreService(vault).ai_markdown(UID)["content"]
+    assert packet["answer"] in zotero and "explainer.zh-CN" in zotero
+    assert all(body.count(packet["answer_note"]) == 1 for body in (zotero, ai, log.read_text(), explainer.read_text(), private_log.read_text()))
+    assert user_note.read_text() == "我的独立笔记"
+    assert immutable == {p: p.read_bytes() for p in immutable}
+
+
+def test_old_version_queue_recovers_independently_of_a_bad_entry(archived):
+    from paperflow.discussion import import_discussion, retry_writebacks
+    from paperflow.pdf_resolver import pdf_index_path
+
+    repo, vault, entry = archived
+    added = add_archived_paper(repo, vault, UID)
+    service = PaperApplicationService(vault)
+    service.analyze(UID, provider="mock")
+    packet = {
+        "protocol": "paperflow.discussion.v1", "paper_uid": UID, "source_version": 2,
+        "pdf_sha256": added["pdf_sha256"], "discussed_at": "2026-12-03T17:00:00+08:00",
+        "section": "experiments", "question": "Which version?", "answer": "Only version two.",
+        "provider": "deepseek-web", "producer": "gpt-pro", "model": "Test model",
+    }
+    result = import_discussion(service.config, packet, repo)
+    assert result["status"] == "writeback-pending"  # The checkout has no analysis index yet.
+    queue = next((vault / ".paperflow/state/readpaper-writebacks").iterdir())
+    bad_entry = queue / ("0" * 64 + ".json")
+    bad_entry.write_text("{")
+    log = vault / result["dialogue_path"]
+    old_log = log.read_bytes()
+
+    record_path = vault_paper_record_path(vault, UID)
+    record = json.loads(record_path.read_bytes())
+    current_pdf = (vault / added["pdf_path"]).with_name("v3.pdf")
+    current_pdf.write_bytes((vault / added["pdf_path"]).read_bytes() + b"\n% revised PDF\n")
+    new = {"version": 3, "path": current_pdf.relative_to(vault).as_posix(),
+           "size": current_pdf.stat().st_size, "sha256": sha256_bytes(current_pdf.read_bytes())}
+    index_path = pdf_index_path(vault, UID)
+    index = json.loads(index_path.read_bytes())
+    index["versions"].append(new)
+    atomic_json(index_path, {**index, "current_version": 3})
+    atomic_json(record_path, {**record, "paper_arxiv_version": 3, "paper_pdf_path": new["path"],
+                              "system_content_hash": new["sha256"]})
+    new_analysis = vault / service.inspect(UID)["ai"]["markdown_path"]
+    before = new_analysis.read_bytes()
+    atomic_json(repo / "analysis-index.json", {"schema_version": 1, "entries": []})
+    with pytest.raises(ValueError, match="differs"):
+        import_discussion(service.config, packet, repo)
+
+    log.write_bytes(b"# missing marker")
+    blocked = retry_writebacks(service.config, repo)
+    assert blocked["completed"] == 0
+    assert any(row.get("paper_uid") == UID and row.get("provider") == "deepseek-web" for row in blocked["pending"])
+    log.write_bytes(old_log)
+    result = retry_writebacks(service.config, repo)
+    assert result["completed"] == 1 and [row["id"] for row in result["pending"]] == [bad_entry.stem]
+    assert new_analysis.read_bytes() == before and log.read_bytes() == old_log
+    assert not current_pdf.with_suffix(".reading").exists()
+    notes = (repo / entry["metadata_path"]).parent / "notes"
+    assert all((notes / file).read_text().count(packet["answer"]) == 1 for file in ("explainer.zh-CN.md", "dialogue.md"))
+    assert retry_writebacks(service.config, repo)["completed"] == 0

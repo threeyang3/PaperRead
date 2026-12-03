@@ -506,9 +506,9 @@ def import_paper(
             record["ai_analysis_publisher"] = captured_web_analysis.publisher
         if captured_web_analysis is not None and captured_web_analysis.result_sha256:
             record["web_result_sha256"] = captured_web_analysis.result_sha256
-        if pdf_path.exists() and not reuse_local_assets:
+        if pdf_path.exists() and (not reuse_local_assets or extraction.get("visual_extraction_status") not in {"complete", "no-captioned-figures"}):
             try:
-                refresh_record_visuals(cfg.root, record)
+                refresh_record_visuals(cfg.root, record, local_only=reuse_local_assets)
             except Exception as exc:
                 record["extraction"]["visual_assets"] = []
                 record["extraction"]["visual_extraction_status"] = "failed"

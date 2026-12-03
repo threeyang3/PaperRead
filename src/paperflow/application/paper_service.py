@@ -243,17 +243,37 @@ class PaperApplicationService:
             return prepare_edge_analysis(self.config.root, paper_uid)
 
     def prepare_web_exchange(
-        self, paper_uid: str, provider: str, *, allow_pdf_upload: bool = False
+        self, paper_uid: str, provider: str, *, allow_pdf_upload: bool = False, gpt_pro: bool = False
     ) -> dict[str, Any]:
         if self.config.workspace is None:
             raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
         with pipeline_lock(self.config.root):
             return prepare_web_exchange(
-                self.config.root, paper_uid, provider, allow_pdf_upload=allow_pdf_upload
+                self.config.root, paper_uid, provider, allow_pdf_upload=allow_pdf_upload, gpt_pro=gpt_pro
             )
 
+    def consume_web_packet(self, packet: dict, *, paper_uid: str | None = None, repository: Path | None = None) -> dict:
+        from paperflow.discussion import import_discussion
+
+        if self.config.workspace is None:
+            raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
+        if paper_uid is not None and paper_uid != packet.get("paper_uid"):
+            raise ValueError("回包论文与当前论文不同，请确认 Zotero 中打开的论文。")
+        if packet.get("protocol") == "paperflow.discussion.v1":
+            return import_discussion(self.config, packet, repository)
+        if repository is not None:
+            raise ValueError("ReadPaper writeback requires a follow-up reply")
+        result = self.import_web_result(paper_uid, packet)
+        record = result.artifacts["record"]
+        return {
+            "paper_uid": record["paper_uid"],
+            "model": record["ai_analysis_model"],
+            "note_path": record["note_path"],
+            "analysis_reused": bool(result.artifacts.get("analysis_reused")),
+        }
+
     def import_web_result(
-        self, paper_uid: str, result_path: Path, *, expected_provider: str | None = None
+        self, paper_uid: str | None, result_path: Path | dict[str, Any], *, expected_provider: str | None = None
     ) -> OperationResult:
         if self.config.workspace is None:
             raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
@@ -261,9 +281,12 @@ class PaperApplicationService:
             provider, captured = load_web_result(self.config.root, paper_uid, result_path)
             if expected_provider is not None and expected_provider != provider:
                 raise ValueError("Web result provider does not match the selected repository file")
+            from paperflow.readpaper import attach_known_reading
+
+            attach_known_reading(self.config.root, captured.pdf)
             payload = analyze_uid(
                 self.config,
-                paper_uid,
+                captured.pdf.paper_uid,
                 provider,
                 captured_web_analysis=captured,
             )

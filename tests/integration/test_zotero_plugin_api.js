@@ -49,6 +49,16 @@ async function main() {
     Items: { getByLibraryAndKey: (_library, key) => ({ id: 5, key }) }
   };
   const api = new Api(Zotero);
+  const parent = { id: 9 }, attachment = { id: 10, parentItemID: 9 };
+  const win = { Zotero_Tabs: { selectedID: "reader-tab" }, ZoteroPane: { getSelectedItems: () => [collection] } };
+  const currentApi = new Api({ getMainWindow: () => win, Reader: { getByTabID: () => ({ itemID: 10 }) },
+    Items: { get: id => id === 10 ? attachment : parent } });
+  assert.equal(await currentApi.currentReplyPaper(), parent);
+  win.Zotero_Tabs.selectedID = "zotero-pane";
+  win.ZoteroPane.getSelectedItems = () => [attachment];
+  assert.equal(await currentApi.currentReplyPaper(), parent);
+  win.ZoteroPane.getSelectedItems = () => [parent, attachment];
+  assert.equal(await currentApi.currentReplyPaper(), undefined);
   const created = await api.ensureCollection();
   assert.equal(created.status, "created");
   assert.equal(created.libraryID, 1);

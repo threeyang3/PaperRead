@@ -694,6 +694,20 @@ class PaperFlowZoteroApi {
     return { status: "created", item, collection: ensured, membership };
   }
 
+  async currentReplyPaper() {
+    const win = this.Zotero.getMainWindow?.();
+    const tabs = win?.Zotero_Tabs;
+    let item;
+    if (tabs?.selectedID && tabs.selectedID !== "zotero-pane") {
+      const reader = this.Zotero.Reader?.getByTabID?.(tabs.selectedID);
+      item = await this.getItemById(reader?.itemID);
+    } else {
+      const items = win?.ZoteroPane?.getSelectedItems?.() || [];
+      if (items.length === 1) item = items[0];
+    }
+    return item?.parentItemID ? this.getItemById(item.parentItemID) : item;
+  }
+
   selectedItems(win = this.Zotero.getMainWindow && this.Zotero.getMainWindow()) {
     const pane = win && win.ZoteroPane;
     if (!pane || typeof pane.getSelectedItems !== "function") return [];

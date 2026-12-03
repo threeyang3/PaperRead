@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PaperFlow reading follow-up",
+  "type": "object", "additionalProperties": false,
+  "required": ["protocol", "paper_uid", "pdf_sha256", "source_version", "provider", "model", "producer", "discussed_at", "section", "question", "answer"],
+  "properties": {
+    "protocol": {"const": "paperflow.discussion.v1"},
+    "paper_uid": {"type": "string", "minLength": 1},
+    "pdf_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_version": {"type": "integer", "minimum": 1},
+    "provider": {"enum": ["chatgpt-web", "deepseek-web", "gemini-web"]},
+    "producer": {"enum": ["gpt-pro", "web-session"]},
+    "model": {"type": "string", "minLength": 1, "maxLength": 200},
+    "discussed_at": {"type": "string", "format": "date-time"},
+    "section": {"enum": ["problem", "contributions", "method", "experiments", "results", "limitations"]},
+    "archive_heading": {"type": "string", "minLength": 1, "maxLength": 180, "pattern": "^[^\n\r#]+$", "description": "Optional exact existing ReadPaper section title, only when known."},
+    "question": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "answer_note": {"type": "string", "minLength": 1, "maxLength": 8000},
+    "answer": {"type": "string", "minLength": 1, "maxLength": 64000}
+  }
+}

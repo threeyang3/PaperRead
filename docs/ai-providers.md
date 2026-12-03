@@ -4,11 +4,10 @@ PaperFlow supports `codex`, `claude`, `chatgpt-web`, `openai-api`, and determini
 one interface: availability, model listing, config validation, analysis, and
 provenance.
 
-Signed-in Gemini and DeepSeek sessions and GPT Pro producers can supply a
-versioned JSON result for the same local reading workflow. Select a staged
-PDF and prompt in the Obsidian Control Center. Any reader with the matching
-paper can then import the result from a file or a ReadPaper checkout without a
-provider login or API key. [Producer and consumer guide](web-analysis-exchange.md)
+For browser analysis, use Zotero GPT Pro with ChatGPT, DeepSeek or Gemini in
+Edge. Copy the prompt from the current paper in Obsidian, run it in GPT Pro,
+and import its copied JSON reply or choose a result file. The reader verifies
+the paper, version and PDF digest locally. [Producer and consumer guide](web-analysis-exchange.md)
 
 Profiles independently select provider, model, timeout, reasoning effort,
 fallback, Feed reuse, and reanalysis policy for triage, full analysis, fallback
@@ -25,8 +24,8 @@ never opens, copies, or rewrites Codex/Claude credential files or global
 configuration. Only staged metadata and selected paper text are given to an AI
 process.
 
-`chatgpt-web` supports a handoff to an existing signed-in Edge session attached
-to Codex desktop. The normal paper command stages the PDF and `paper-analysis-v3`
+The legacy CLI `chatgpt-web` workflow supports a handoff to an existing signed-in Edge session attached
+to Codex desktop. The explicit preparation command stages the PDF and `paper-analysis-v3`
 prompt after you explicitly approve the upload.
 
 ```text
@@ -42,8 +41,8 @@ the model and PDF match. Replaying a completed job keeps the current reading.
 See the
 [workflow and privacy guide](ChatGPT网页分析与隐私.md) for the result format.
 
-The `chatgpt-web` provider also supports the Vault-external dedicated Edge
-profile with Playwright. That route uses its saved upload consent and pauses
+For explicitly invoked CLI workflows, the legacy `chatgpt-web` provider also supports the Vault-external dedicated Edge
+profile with Playwright. The Obsidian client and the desktop Zotero Core delegate browser analysis to GPT Pro. The legacy CLI route uses its saved upload consent and pauses
 when sign-in, CAPTCHA, or the model menu needs attention.
 
 Tool access is a fixed safety contract rather than an arbitrary user setting:

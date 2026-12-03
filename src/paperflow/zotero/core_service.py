@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from paperflow._version import __version__
+from paperflow.locking import LockBusyError
 from paperflow.paths.templates import safe_component
 from paperflow.utils import atomic_json, iso_utc, sha256_file
 from paperflow.utils import atomic_write
@@ -398,6 +399,21 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(401, {"ok": False, "error": "authentication required"})
             return
         try:
+            if path.startswith("/zotero/web-result/"):
+                from paperflow.ai.web_exchange import MAX_RESULT_BYTES
+
+                paper_uid = unquote(path.removeprefix("/zotero/web-result/"))
+                accepted = parse_qs(urlparse(self.path).query).get("accept_provider", [])
+                try:
+                    receipt = self.core.import_gpt_pro_reply(paper_uid, self._raw_body(MAX_RESULT_BYTES), accepted)
+                except LockBusyError:
+                    self._send(409, {"ok": False, "status": "workspace-busy", "error": "Vault 正在写入其他内容。"})
+                    return
+                except RuntimeError as exc:
+                    self._send(409, {"ok": False, "error": str(exc)})
+                    return
+                self._send(409 if receipt.get("status") == "handoff-mismatch" else 200, receipt)
+                return
             if path.startswith("/jobs/") and path.endswith("/retry"):
                 job_id = unquote(path.removeprefix("/jobs/").removesuffix("/retry").rstrip("/"))
                 self._send(202, self.core.retry_job(job_id))
@@ -1138,12 +1154,28 @@ class PaperFlowCoreService:
             size=size,
         )
 
+    def import_gpt_pro_reply(self, paper_uid: str, raw: bytes, accepted_providers: list[str]) -> dict:
+        from paperflow.ai.web_exchange import handoff_mismatch, parse_web_packet
+        from paperflow.application import PaperApplicationService
+
+        if standalone(self.root) or not (self.root / ".paperflow/workspace.yaml").is_file():
+            raise ValueError("请连接 Vault 的 Core，或在 Obsidian 导入已复制的 GPT Pro 回复。")
+        packet = parse_web_packet(raw)
+        if packet.get("producer") != "gpt-pro":
+            raise ValueError("请选择 Zotero GPT Pro 返回的回复。")
+        if not paper_uid or packet.get("paper_uid") != paper_uid:
+            raise ValueError("回包论文与 Zotero 当前论文不同，请核对条目或 Reader。")
+        mismatch = handoff_mismatch(self.root, packet)
+        if mismatch and accepted_providers != [packet.get("provider")]:
+            return {**mismatch, "error": "回包与最近准备的提示词不同。"}
+        return PaperApplicationService(self.root).consume_web_packet(packet, paper_uid=paper_uid)
+
     def ai_markdown(self, paper_uid: str, *, item_key: str = "") -> dict[str, Any]:
         """Return rendered AI Markdown without writing to Zotero or the Vault."""
         from paperflow.zotero.markdown import _paper_record, build_ai_markdown
 
         record = _paper_record(self.root, paper_uid)
-        body = build_ai_markdown(record, zotero_item_key=item_key)
+        body = build_ai_markdown(record, zotero_item_key=item_key, root=self.root)
         digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
         return {
             "ok": True,
