@@ -6,25 +6,15 @@ maintainers, see [PaperFlow 用户与维护者指南](维护者与用户指南.m
 
 ## Download PaperFlow
 
-- For a published version, download `PaperFlow-Offline-Installer-<version>.zip`
-  and `SHA256SUMS` from the same PaperRead release. The published v1.5.1
-  release provides the Obsidian ZIP and Zotero XPI as separate assets.
-  [GitHub Releases](https://github.com/threeyang3/PaperRead/releases)
-- For the web AI result exchange and ReadPaper development preview, sign in to
-  GitHub and open the successful **CI** run for the preview revision. Download
-  **paperflow-release-dist** under **Artifacts**. Older previews and manual
-  **Build** runs use **paperflow-dist**. Extract it to find the installer ZIP
-  and `SHA256SUMS`. The preview and a published release can share a version
-  number. [Preview changes](https://github.com/threeyang3/PaperRead/pull/23) · [CI runs](https://github.com/threeyang3/PaperRead/actions/workflows/ci.yml) · [Build runs](https://github.com/threeyang3/PaperRead/actions/workflows/build.yml)
-
-Verify the installer ZIP against its checksum, then extract it. Install Core
-from the wheel beside the installer script. The preview includes matching
-Obsidian and Zotero packages in `clients/`. Choose the instructions for your
-platform. [Windows](installation/windows.md) · [macOS](installation/macos.md) · [Linux](installation/linux.md)
+Download `PaperFlow-Offline-Installer-1.6.0.zip` and `SHA256SUMS` from the
+PaperFlow 1.6.0 release. Verify the ZIP against its checksum, then extract the
+whole bundle. Install Core from the wheel beside the installer script and
+the matching Obsidian and Zotero plugins from `clients/`.
+[GitHub Releases](https://github.com/threeyang3/PaperRead/releases) · [Windows](installation/windows.md) · [macOS](installation/macos.md) · [Linux](installation/linux.md)
 
 ## Initialize a Vault
 
-The development preview also supports initialization from Obsidian's PaperFlow
+PaperFlow 1.6.0 supports initialization from Obsidian's PaperFlow
 first-run wizard. Install Python/Core separately, open the intended Vault, enable
 the plugin, review its initialization preview, and follow the connection step.
 New Vaults leave automation disabled. The frontend plugins do not bundle the

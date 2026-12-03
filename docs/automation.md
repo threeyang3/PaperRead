@@ -1,6 +1,6 @@
 # Obsidian-native automation
 
-The development preview supports Core-owned scheduling independently of
+PaperFlow 1.6.0 supports Core-owned scheduling independently of
 Obsidian Desktop. Core checks due work every 20 seconds, uses Asia/Shanghai
 dates, records completed runs durably, and avoids overlapping jobs. New Vaults
 created by the first-run wizard keep automation disabled until configured.

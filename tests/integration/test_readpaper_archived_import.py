@@ -170,7 +170,9 @@ def test_doi_archive_validates_resolver_and_defaults_to_first_pdf_version(archiv
     assert add_archived_paper(repository, vault, uid)["source_version"] == 1
 
 
-def test_reading_archive_and_followup_survive_rerender_and_explicit_writeback(archived, monkeypatch):
+def test_reading_archive_and_followup_survive_rerender_and_explicit_writeback(
+    archived, monkeypatch
+):
     from typer.testing import CliRunner
     from paperflow.cli import app
     from paperflow.zotero.core_service import PaperFlowCoreService
@@ -251,11 +253,15 @@ def test_reading_archive_and_followup_survive_rerender_and_explicit_writeback(ar
     assert partial.exit_code == 1 and json.loads(partial.stdout)["status"] == "writeback-pending"
     assert not repo.exists()
     source.unlink()
-    assert json.loads(runner.invoke(app, [*retry[:3], str(offline), *retry[4:]]).stdout)["completed"] == 0
+    assert (
+        json.loads(runner.invoke(app, [*retry[:3], str(offline), *retry[4:]]).stdout)["completed"]
+        == 0
+    )
     offline.rename(repo)
     from paperflow import readpaper_discussion
 
     write = readpaper_discussion.atomic_write
+
     def fail_log(path, value):
         if path == log:
             raise OSError("simulated interrupted log write")
@@ -265,7 +271,10 @@ def test_reading_archive_and_followup_survive_rerender_and_explicit_writeback(ar
         failures.setattr(readpaper_discussion, "atomic_write", fail_log)
         failed = runner.invoke(app, retry)
         assert failed.exit_code == 1 and len(json.loads(failed.stdout)["pending"]) == 1
-        assert packet["answer_note"] in explainer.read_text() and packet["answer_note"] not in log.read_text()
+        assert (
+            packet["answer_note"] in explainer.read_text()
+            and packet["answer_note"] not in log.read_text()
+        )
     resumed = runner.invoke(app, retry)
     assert resumed.exit_code == 0 and json.loads(resumed.stdout) == {"completed": 1, "pending": []}
     assert json.loads(runner.invoke(app, retry).stdout) == {"completed": 0, "pending": []}
@@ -290,7 +299,10 @@ def test_reading_archive_and_followup_survive_rerender_and_explicit_writeback(ar
     assert ai.index("## 实验设计") < ai.index(packet["answer"]) < ai.index("## 关键结果")
     zotero = PaperFlowCoreService(vault).ai_markdown(UID)["content"]
     assert packet["answer"] in zotero and "explainer.zh-CN" in zotero
-    assert all(body.count(packet["answer_note"]) == 1 for body in (zotero, ai, log.read_text(), explainer.read_text(), private_log.read_text()))
+    assert all(
+        body.count(packet["answer_note"]) == 1
+        for body in (zotero, ai, log.read_text(), explainer.read_text(), private_log.read_text())
+    )
     assert user_note.read_text() == "我的独立笔记"
     assert immutable == {p: p.read_bytes() for p in immutable}
 
@@ -304,10 +316,17 @@ def test_old_version_queue_recovers_independently_of_a_bad_entry(archived):
     service = PaperApplicationService(vault)
     service.analyze(UID, provider="mock")
     packet = {
-        "protocol": "paperflow.discussion.v1", "paper_uid": UID, "source_version": 2,
-        "pdf_sha256": added["pdf_sha256"], "discussed_at": "2026-12-03T17:00:00+08:00",
-        "section": "experiments", "question": "Which version?", "answer": "Only version two.",
-        "provider": "deepseek-web", "producer": "gpt-pro", "model": "Test model",
+        "protocol": "paperflow.discussion.v1",
+        "paper_uid": UID,
+        "source_version": 2,
+        "pdf_sha256": added["pdf_sha256"],
+        "discussed_at": "2026-12-03T17:00:00+08:00",
+        "section": "experiments",
+        "question": "Which version?",
+        "answer": "Only version two.",
+        "provider": "deepseek-web",
+        "producer": "gpt-pro",
+        "model": "Test model",
     }
     result = import_discussion(service.config, packet, repo)
     assert result["status"] == "writeback-pending"  # The checkout has no analysis index yet.
@@ -321,14 +340,25 @@ def test_old_version_queue_recovers_independently_of_a_bad_entry(archived):
     record = json.loads(record_path.read_bytes())
     current_pdf = (vault / added["pdf_path"]).with_name("v3.pdf")
     current_pdf.write_bytes((vault / added["pdf_path"]).read_bytes() + b"\n% revised PDF\n")
-    new = {"version": 3, "path": current_pdf.relative_to(vault).as_posix(),
-           "size": current_pdf.stat().st_size, "sha256": sha256_bytes(current_pdf.read_bytes())}
+    new = {
+        "version": 3,
+        "path": current_pdf.relative_to(vault).as_posix(),
+        "size": current_pdf.stat().st_size,
+        "sha256": sha256_bytes(current_pdf.read_bytes()),
+    }
     index_path = pdf_index_path(vault, UID)
     index = json.loads(index_path.read_bytes())
     index["versions"].append(new)
     atomic_json(index_path, {**index, "current_version": 3})
-    atomic_json(record_path, {**record, "paper_arxiv_version": 3, "paper_pdf_path": new["path"],
-                              "system_content_hash": new["sha256"]})
+    atomic_json(
+        record_path,
+        {
+            **record,
+            "paper_arxiv_version": 3,
+            "paper_pdf_path": new["path"],
+            "system_content_hash": new["sha256"],
+        },
+    )
     new_analysis = vault / service.inspect(UID)["ai"]["markdown_path"]
     before = new_analysis.read_bytes()
     atomic_json(repo / "analysis-index.json", {"schema_version": 1, "entries": []})
@@ -338,14 +368,20 @@ def test_old_version_queue_recovers_independently_of_a_bad_entry(archived):
     log.write_bytes(b"# missing marker")
     blocked = retry_writebacks(service.config, repo)
     assert blocked["completed"] == 0
-    assert any(row.get("paper_uid") == UID and row.get("provider") == "deepseek-web" for row in blocked["pending"])
+    assert any(
+        row.get("paper_uid") == UID and row.get("provider") == "deepseek-web"
+        for row in blocked["pending"]
+    )
     log.write_bytes(old_log)
     result = retry_writebacks(service.config, repo)
     assert result["completed"] == 1 and [row["id"] for row in result["pending"]] == [bad_entry.stem]
     assert new_analysis.read_bytes() == before and log.read_bytes() == old_log
     assert not current_pdf.with_suffix(".reading").exists()
     notes = (repo / entry["metadata_path"]).parent / "notes"
-    assert all((notes / file).read_text().count(packet["answer"]) == 1 for file in ("explainer.zh-CN.md", "dialogue.md"))
+    assert all(
+        (notes / file).read_text().count(packet["answer"]) == 1
+        for file in ("explainer.zh-CN.md", "dialogue.md")
+    )
     assert retry_writebacks(service.config, repo)["completed"] == 0
 
 

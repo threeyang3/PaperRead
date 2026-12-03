@@ -8,7 +8,7 @@ git clone https://github.com/threeyang3/ReadPaper.git ReadPaper
 
 ## 自动同步到 Obsidian 和 Zotero
 
-在 Obsidian 的 **PaperFlow 控制中心 → 分析已有论文 → ReadPaper 仓库与其他分析后端** 填入本机 ReadPaper 仓库目录，选择网页分析来源（默认 ChatGPT），点一次 **开启归档 PDF 和解读自动同步**。使用已跟踪上游分支的 Git checkout，让本 Vault 的 Core 保持运行。Zotero 使用连到同一 Core 的 PaperFlow 插件。三个组件均需要包含此功能的开发预览。
+在 Obsidian 的 **PaperFlow 控制中心 → 分析已有论文 → ReadPaper 仓库与其他分析后端** 填入本机 ReadPaper 仓库目录，选择网页分析来源（默认 ChatGPT），点一次 **开启归档 PDF 和解读自动同步**。使用已跟踪上游分支的 Git checkout，让本 Vault 的 Core 保持运行。Zotero 使用连到同一 Core 的 PaperFlow 插件。Core 和两个插件均需使用 1.6.0 或更高版本。
 
 - **从 ChatGPT 开始**。将讨论保存进 ReadPaper 对应论文的精读或讨论文件，再提交到仓库。也可以将 GPT Pro 的结构化回复直接导入 Vault。普通网页的私人对话需要先完成其中一种交接。
 - **在 Obsidian 看**。Core 约每五分钟尝试快进本机 checkout，刷新 Dashboard 中的 ReadPaper 目录。带归档 PDF 的论文自动加入 Paper Hub，已有精读、历史讨论与配图随档案更新。只收录原文链接的论文可从目录打开已有材料。
