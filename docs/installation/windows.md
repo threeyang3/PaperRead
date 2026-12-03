@@ -1,6 +1,6 @@
 # Windows 安装
 
-- Applies to PaperFlow 1.5.x
+- Applies to PaperFlow 1.6.x
 - Workspace schema: 3
 - Feed schema: 2
 
@@ -11,17 +11,9 @@ Portable 程序。安装前需要 Python 3.11+，并建议使用 `pipx` 或 `uv`
 
 ## 普通用户安装
 
-正式版从 PaperRead 的发布页下载同一版本的 `PaperFlow-Offline-Installer-<version>.zip`
-和 `SHA256SUMS`。正式版 v1.5.1 的 Obsidian ZIP 和 Zotero XPI 在同一发布页单独下载。[GitHub Releases](https://github.com/threeyang3/PaperRead/releases)
+从 PaperRead 发布页下载同一版本的安装包和 `SHA256SUMS`。校验后解压，安装 Core 和 `clients/` 中的 Obsidian、Zotero 插件。1.6.0 包含网页 AI 回传、ReadPaper 自动同步和首次设置向导。[GitHub Releases](https://github.com/threeyang3/PaperRead/releases) · [安装步骤](#从安装包安装-core-和客户端)
 
-使用网页 AI 回传、ReadPaper 接入或首次设置向导时，请选配套的开发预览。登录 GitHub，
-打开预览提交对应的成功 **CI**，在 **Artifacts** 中下载 **paperflow-release-dist**。旧预览和手动 **Build** 的产物名为 **paperflow-dist**。解压后，
-对照其中的 `SHA256SUMS` 核对安装包的 SHA-256，再解压安装包。预览可能与正式版共用
-版本号。请从同一次构建安装 Core 和两个客户端。[预览变更](https://github.com/threeyang3/PaperRead/pull/23) · [CI 记录](https://github.com/threeyang3/PaperRead/actions/workflows/ci.yml) · [Build 构建记录](https://github.com/threeyang3/PaperRead/actions/workflows/build.yml)
-
-选择预览版后，先安装 Core 和两个客户端，再打开 Obsidian 向导。[安装步骤](#从安装包安装-core-和客户端)
-
-### Obsidian 首次向导（开发预览功能）
+### Obsidian 首次向导
 
 安装新版 PaperFlow Obsidian 插件后，未初始化的资料库会自动打开首次向导。
 已有资料库可通过命令面板“PaperFlow：首次设置 / 初始化资料库”或插件设置

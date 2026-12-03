@@ -51,7 +51,11 @@ def handoff_mismatch(root: Path, packet: dict) -> dict | None:
         expected = json.loads(path.read_bytes())
     except (FileNotFoundError, ValueError):
         return None
-    if not isinstance(expected, dict) or not isinstance(expected.get("paper_uid"), str) or expected.get("provider") not in WEB_PROVIDERS:
+    if (
+        not isinstance(expected, dict)
+        or not isinstance(expected.get("paper_uid"), str)
+        or expected.get("provider") not in WEB_PROVIDERS
+    ):
         return None
     if all(expected[key] == packet.get(key) for key in ("paper_uid", "provider")):
         return None
@@ -89,8 +93,12 @@ def prepare_web_exchange(
             "Paper metadata:\n" + metadata.model_dump_json(indent=2),
             "Instructions for the analysis field:\n"
             + protocol_resource("prompts/paper-analysis-v3.md").read_text(encoding="utf-8"),
-            "Follow-up schema (later turns only):\n" + protocol_resource("schemas/web-discussion-v1.schema.json").read_text(encoding="utf-8"),
-            "Initial response only. Full result schema:\n" + json.dumps(_schema(), ensure_ascii=False, indent=2),
+            "Follow-up schema (later turns only):\n"
+            + protocol_resource("schemas/web-discussion-v1.schema.json").read_text(
+                encoding="utf-8"
+            ),
+            "Initial response only. Full result schema:\n"
+            + json.dumps(_schema(), ensure_ascii=False, indent=2),
         ]
     )
     directory = runtime_root(root) / "staging" / "web-exchange" / uuid4().hex
@@ -131,7 +139,8 @@ def parse_web_packet(raw: bytes) -> dict[str, Any]:
     else:
         blocks = re.findall(
             r"^```(?:json)?[^\S\r\n]*\r?\n(.*?)\r?\n```[^\S\r\n]*$",
-            content, re.MULTILINE | re.IGNORECASE | re.DOTALL,
+            content,
+            re.MULTILINE | re.IGNORECASE | re.DOTALL,
         )
         packets = []
         for block in blocks:
@@ -139,12 +148,19 @@ def parse_web_packet(raw: bytes) -> dict[str, Any]:
                 candidate = json.loads(block)
             except ValueError:
                 if "paperflow.discussion.v1" in block or PROTOCOL in block:
-                    raise ValueError("Incomplete PaperFlow reply. Copy one complete reply.") from None
+                    raise ValueError(
+                        "Incomplete PaperFlow reply. Copy one complete reply."
+                    ) from None
                 continue
-            if isinstance(candidate, dict) and candidate.get("protocol") in (PROTOCOL, "paperflow.discussion.v1"):
+            if isinstance(candidate, dict) and candidate.get("protocol") in (
+                PROTOCOL,
+                "paperflow.discussion.v1",
+            ):
                 packets.append(candidate)
         if len(packets) != 1:
-            raise ValueError("请复制一份完整的 GPT Pro 回复（JSON）。 Copy exactly one complete PaperFlow reply.")
+            raise ValueError(
+                "请复制一份完整的 GPT Pro 回复（JSON）。 Copy exactly one complete PaperFlow reply."
+            )
         packet = packets[0]
     if not isinstance(packet, dict):
         raise ValueError("Expected a JSON object")

@@ -28,7 +28,7 @@ figure links to the source PDF page. Existing Workspaces use
 `paperflow migrate workspace-v2 --apply`; routine refresh is available as
 `paperflow paper visuals --all`.
 
-The development preview adds a first-run wizard for an existing, uninitialized
+PaperFlow 1.6.0 includes a first-run wizard for an existing, uninitialized
 Vault. It detects an installed Python/Core environment, previews managed files,
 backs up configuration, refuses collisions, and offers Core pairing and Form
 Flow preparation. Python, Core dependencies, and Form Flow require separate
