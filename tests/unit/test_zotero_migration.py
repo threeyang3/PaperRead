@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from paperflow.zotero.migration import ingest_plugin_results, plan_migration, verify_migration
 
 
@@ -61,3 +59,11 @@ def test_ingest_rejects_invalid_attachment_hash(tmp_path: Path) -> None:
     )
     assert result["status"] == "partial"
     assert result["rejected"][0]["reason"] == "invalid-attachment-fact"
+
+
+def test_mapping_accepts_canonical_doi_and_preserves_colliding_uid(tmp_path: Path):
+    for uid, status in [("doi:10.1000/a/b", "applied"), ("doi:10.1000/a-b", "partial"),
+                        ("../../invalid", "partial")]:
+        result = ingest_plugin_results(tmp_path, {"items": [{"paper_uid": uid, "item_key": "ABC"}]})
+        assert result["status"] == status
+    assert verify_migration(tmp_path)["valid"] == 1

@@ -8,7 +8,7 @@ to verify the same paper on both machines.
 Five operations are deliberately separate:
 
 1. **Upgrade the application** using the wheel in the new PaperRead installer
-   bundle. For the web AI exchange and ReadPaper development preview, use
+   bundle. For web AI exchange and ReadPaper synchronization, use
    the Core wheel and client plugins from the same build. [Download PaperFlow](getting-started.md#download-paperflow)
 2. **Upgrade the Workspace** with `paperflow update workspace` after reviewing
    `paperflow migrate plan`.

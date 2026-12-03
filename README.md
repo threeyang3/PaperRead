@@ -6,8 +6,8 @@ reuse analyses already produced in a browser or saved in a ReadPaper archive.
 
 ## 本机阅读与换机
 
-- 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。网页 AI 回传与 ReadPaper 接入当前随开发预览提供。已有库保留原论文、PDF、分析和私人笔记，在新电脑重新配对两个客户端。[获取正式版或开发预览](docs/getting-started.md#download-paperflow) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
-- 在 Obsidian 控制中心的 **分析已有论文** 复制当前论文的提示词，通过 Zotero 的 GPT Pro 在 Edge 分析，再点 **导入已复制的 GPT Pro 回复**。已有结果也可直接选 JSON 文件。展开 **ReadPaper 仓库与其他分析后端** 可打开精读、加入归档 PDF 或导入仓库分析。[ReadPaper 目录与论文](docs/readpaper.md) · [GPT Pro 设置与日常用法](docs/web-analysis-exchange.md)
+- 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。1.6.0 包含网页 AI 回传和 ReadPaper 自动同步。已有库保留原论文、PDF、分析和私人笔记，在新电脑重新配对两个客户端。[获取安装包](docs/getting-started.md#download-paperflow) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
+- 在 Obsidian 控制中心的 **分析已有论文** 复制当前论文的提示词，通过 Zotero 的 GPT Pro 在 Edge 分析，再点 **导入已复制的 GPT Pro 回复**。已有结果也可直接选 JSON 文件。展开 **ReadPaper 仓库与其他分析后端** 可开启归档 PDF 和解读自动同步，之后在 Obsidian 的 Paper Hub 和 Zotero 的 PaperFlow 集合查看更新。[ReadPaper 目录与论文](docs/readpaper.md) · [GPT Pro 设置与日常用法](docs/web-analysis-exchange.md)
 - 新的公开论文分析统一写入 **ReadPaper**。在档案根目录按 `paper_uid` 查 `analysis-index.json`，可以找到精读笔记、历史 Feed 分析和网页 AI 结果。日常使用可以关闭 Feed 订阅和发布。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 The application and each Vault are separate:
@@ -30,8 +30,8 @@ ArXiv-data snapshot. [Repository guide](docs/repository-separation.md)
 ## Install and initialize
 
 Install Python 3.11 or newer and the Core wheel from the PaperRead installer
-bundle. Use the matching development preview for web AI result import and
-ReadPaper integration. [Downloads and setup](docs/getting-started.md#download-paperflow)
+bundle. The 1.6.0 bundle includes both client plugins for web AI import and
+ReadPaper synchronization. [Downloads and setup](docs/getting-started.md#download-paperflow)
 
 After installing Core, initialize a new Obsidian Vault and check your first paper.
 
@@ -42,12 +42,12 @@ paperflow paper add "https://arxiv.org/abs/2504.16054" --vault "D:\Notes\Researc
 paperflow paper inspect "arxiv:2504.16054" --vault "D:\Notes\Research"
 ```
 
-The current development preview adds a first-run wizard to the `PaperFlow
+PaperFlow 1.6.0 includes a first-run wizard to the `PaperFlow
 Automation` Obsidian plugin. Install Python/Core separately, enable the plugin
 in the intended Vault, then preview initialization and connect Core and Zotero.
 The wizard preserves existing files and leaves automation disabled for new
 Vaults. See [Windows setup](docs/installation/windows.md) for the prerequisites
-and preview limitations. Manual paper entry remains official Form Flow
+and setup steps. Manual paper entry remains official Form Flow
 (`form-flow`) 0.0.8 or newer.
 
 Core can own background scheduling independently of Obsidian. On Windows,
@@ -61,7 +61,7 @@ generated explanation sections where practical. Original paper titles,
 abstracts, quotations, citations, and extracted text are not mechanically
 translated.
 
-PaperFlow Automation 1.5.1 includes an Obsidian-native Control Center. It
+PaperFlow Automation includes an Obsidian-native Control Center. It
 opens automatically after the Obsidian workspace is ready (this can be
 disabled in the plugin settings). Its first view is an extensible research task
 workspace: collecting and discovering papers, browsing the library, continuing

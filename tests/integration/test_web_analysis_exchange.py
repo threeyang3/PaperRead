@@ -97,7 +97,15 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
         delivery_args = ["--gpt-pro"] if use_plugin else []
         prepared = runner.invoke(
             app,
-            [*command, "--vault", str(producer), "--web-prepare", provider, "--allow-pdf-upload", *delivery_args],
+            [
+                *command,
+                "--vault",
+                str(producer),
+                "--web-prepare",
+                provider,
+                "--allow-pdf-upload",
+                *delivery_args,
+            ],
         )
         assert prepared.exit_code == 0, prepared.output or repr(prepared.exception)
         request = json.loads(prepared.stdout)
@@ -200,7 +208,9 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
         atomic_json(path, {**envelope, **change})
         with pytest.raises(ValueError):
             service.import_web_result(uid, path)
-        rejected = runner.invoke(app, ["paper", "import-web-result", "--vault", str(consumer), str(path)])
+        rejected = runner.invoke(
+            app, ["paper", "import-web-result", "--vault", str(consumer), str(path)]
+        )
         assert rejected.exit_code != 0
         assert all(p.read_bytes() == data for p, data in untouched.items())
 
@@ -238,6 +248,6 @@ def test_zotero_clipboard_wrappers_and_ambiguous_blocks():
     fenced = f"```json\r\n{raw}\r\n```"
     for body in (raw, fenced, "JSON\n\n" + fenced, "补充说明\n" + fenced):
         assert parse_web_packet(body.encode()) == packet
-    for body in ("plain text", "{broken", f"{fenced}\n{fenced}", '```json\n{}\n```'):
+    for body in ("plain text", "{broken", f"{fenced}\n{fenced}", "```json\n{}\n```"):
         with pytest.raises(ValueError):
             parse_web_packet(body.encode())

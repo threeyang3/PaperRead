@@ -305,3 +305,42 @@ Promise.all([testAnalysisQueuesOnlyVerifiedAttachments(), testSavedReplyRecovery
   console.error(error);
   process.exitCode = 1;
 });
+
+async function testSilentArchiveFollowup() {
+  const store = new Map();
+  const ui = { Zotero: { Prefs: { get: key => store.get(key), set: (k,v) => store.set(k,v) } } };
+  vm.createContext(ui);
+  vm.runInContext(source, ui);
+  const uid = "arxiv:2503.03726", item = { key: "PARENT" };
+  const calls = [], attachments = [];
+  let content = "first reading", enabled = true, reject = true;
+  const api = {
+    paperUid: () => uid,
+    findItemByKey: () => item,
+    createBibliographicItem() { calls.push("paper"); return { item }; },
+    attachStoredPdf() { calls.push("pdf"); },
+    attachAiMarkdown(_item, text) { if (!attachments.includes(text)) attachments.push(text); },
+    migrationSnapshot: () => ({ items: [item] }),
+  };
+  const client = {
+    readpaperSync: () => ({ id: "vault", enabled, papers: { [uid]: { pdf_sha256: "pdf" } } }),
+    getPaper: () => ({ paper: { paper_uid: uid } }), paperPdf: () => ({ sha256: "pdf" }),
+    aiMarkdown: () => ({ content, content_sha256: content, paper_uid: uid }),
+    migrationResults() { return { mappings: reject ? [] : ["mapping.json"] }; },
+  };
+  await ui.syncArchivePapers(client, api);
+  assert.equal(store.size, 0, "partial imports must retry");
+  reject = false;
+  await ui.syncArchivePapers(client, api);
+  const first = [...calls];
+  await ui.syncArchivePapers(client, api);
+  content = "new experiments discussion";
+  await ui.syncArchivePapers(client, api);
+  assert.deepEqual(calls, first, "an updated discussion must reuse the paper and PDF");
+  assert.deepEqual(attachments, ["first reading", content]);
+  enabled = false;
+  content = "paused";
+  await ui.syncArchivePapers(client, api);
+  assert.equal(attachments.length, 2);
+}
+testSilentArchiveFollowup().catch(error => { console.error(error); process.exitCode = 1; });

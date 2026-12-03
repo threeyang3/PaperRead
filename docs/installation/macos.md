@@ -1,10 +1,7 @@
 # macOS 安装
 
-使用 Python 3.11 或更高版本、Obsidian Desktop 和 Zotero 9 或 10。当前开发构建的
-`PaperFlow-Offline-Installer-<版本>.zip` 同时包含 Core wheel、两端插件和本指南。
-下面的安装脚本、配套插件、首次设置向导及网页 AI 与 ReadPaper 功能均随开发预览提供。
-使用正式版 v1.5.1 时，在已激活的虚拟环境中用 `python -m pip install ./paperflow-1.5.1-py3-none-any.whl`
-安装发布页的 wheel，两个插件从同一发布页单独下载。[获取安装包](../getting-started.md#download-paperflow)
+使用 Python 3.11 或更高版本、Obsidian Desktop 和 Zotero 9 或 10。下载
+`PaperFlow-Offline-Installer-1.6.0.zip`，其中包含 Core wheel、两个客户端插件与安装脚本。[获取安装包](../getting-started.md#download-paperflow)
 按构建附带的 `SHA256SUMS` 校验 ZIP，解压整个目录。Python 运行时与第三方依赖需要
 另行准备。完全断网安装时，请提前准备与目标 Mac 的 CPU、Python 版本匹配的依赖 wheel。
 
@@ -15,7 +12,7 @@
 
 ```sh
 vault="$HOME/Documents/ReadPaper"
-bundle="$HOME/Downloads/PaperFlow-Offline-Installer-1.5.1"
+bundle="$HOME/Downloads/PaperFlow-Offline-Installer-1.6.0"
 python3 -m venv "$vault/.paperflow/.venv"
 . "$vault/.paperflow/.venv/bin/activate"
 sh "$bundle/install.sh" pip

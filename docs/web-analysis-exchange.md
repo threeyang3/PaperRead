@@ -12,7 +12,7 @@ GPT Pro 指 Zotero 的 Awesome GPT 插件。在日常流程中，GPT Pro 负责�
 
 1. 在 Obsidian 打开目标论文、它的 AI 分析页或 PDF，在 PaperFlow 控制中心的 **分析已有论文** 选择网页服务，点 **复制当前论文的 GPT Pro 提示词**。
 2. 在 Zotero 打开同一 PDF，在右侧 **GPT** 侧栏点 **上传附件**。确认网页出现 PDF 文件卡片后，在侧栏粘贴提示词并发送。提示词已包含论文标识、版本、PDF 哈希和回复格式。分析完成后复制 JSON 代码块或完整回复。提示词已将交付来源固定为 GPT Pro。如果插件只返回普通笔记，请在同一会话要求它按提示词返回 JSON。
-3. 已配对 Vault Core 时，可留在 Zotero，打开 **PaperFlow 控制中心 → 分析 → 保存已复制的 GPT Pro 回复到 Vault**。插件核对当前 Reader 的论文或文库中唯一选中的条目。也可以在 Obsidian 点击 **导入已复制的 GPT Pro 回复**，或使用同名命令。如果网页已经生成完整代码块，但 Zotero 仍显示等待，可以直接点网页的 **复制代码**，再执行同一导入命令。已有 JSON 文件可点 **导入 JSON 文件**。PaperFlow 从结果识别论文和来源，本地核验后更新笔记。需要在 Zotero 阅读时，从对应条目的 PaperFlow 菜单附加当前 AI Markdown。
+3. 已配对 Vault Core 时，可留在 Zotero，打开 **PaperFlow 控制中心 → 分析 → 保存已复制的 GPT Pro 回复到 Vault**。插件核对当前 Reader 的论文或文库中唯一选中的条目。也可以在 Obsidian 点击 **导入已复制的 GPT Pro 回复**，或使用同名命令。如果网页已经生成完整代码块，但 Zotero 仍显示等待，可以直接点网页的 **复制代码**，再执行同一导入命令。已有 JSON 文件可点 **导入 JSON 文件**。PaperFlow 从结果识别论文和来源，本地核验后更新笔记。已开启 ReadPaper 自动同步的归档论文，Zotero 会后台补上新版 Markdown。其他论文可从对应条目的 PaperFlow 菜单附加当前 AI Markdown。[启用自动同步](readpaper.md#自动同步到-obsidian-和-zotero)
 
 Vault 暂时忙碌时，Zotero 会在约三秒内自动重试三次。仍忙碌或 Core 离线时，可在当前面板点击 **重试这份回复**。面板保留当次复制的内容，换过剪贴板也能继续。取消或退出 Zotero 会丢弃这份临时副本。
 

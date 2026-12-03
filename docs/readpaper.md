@@ -6,6 +6,17 @@ ReadPaper 是新公开分析的统一存放位置。它用 `paper_uid` 关联目
 git clone https://github.com/threeyang3/ReadPaper.git ReadPaper
 ```
 
+## 自动同步到 Obsidian 和 Zotero
+
+在 Obsidian 的 **PaperFlow 控制中心 → 分析已有论文 → ReadPaper 仓库与其他分析后端** 填入本机 ReadPaper 仓库目录，选择网页分析来源（默认 ChatGPT），点一次 **开启归档 PDF 和解读自动同步**。使用已跟踪上游分支的 Git checkout，让本 Vault 的 Core 保持运行。Zotero 使用连到同一 Core 的 PaperFlow 插件。Core 和两个插件均需使用 1.6.0 或更高版本。
+
+- **从 ChatGPT 开始**。将讨论保存进 ReadPaper 对应论文的精读或讨论文件，再提交到仓库。也可以将 GPT Pro 的结构化回复直接导入 Vault。普通网页的私人对话需要先完成其中一种交接。
+- **在 Obsidian 看**。Core 约每五分钟尝试快进本机 checkout，刷新 Dashboard 中的 ReadPaper 目录。带归档 PDF 的论文自动加入 Paper Hub，已有精读、历史讨论与配图随档案更新。只收录原文链接的论文可从目录打开已有材料。
+- **在 Zotero 看**。打开 **PaperFlow** 集合，展开论文看 PDF 和分析 Markdown。插件运行时约每分钟检查这些归档论文，包括刚导入 Vault 的追问。内容变化时新增一版 Markdown，旧附件上的个人编辑保留。关闭 Zotero 期间，Core 仍可更新 Vault，下次打开 Zotero 会补齐。
+- **查看和暂停**。同一面板可查看上次检查、同步数量与错误，或暂停。断网时沿用本机已有档案，下次再试。checkout 有未提交内容时，只读取本机版本。版本或 PDF 哈希冲突会列在状态中供处理。
+
+当前分析使用开启时所选来源的 `notes/paperflow/<provider>.json`，并保留更新的本机分析。仓库中的普通 Markdown 精读和历史讨论以原样快照供阅读。通过 GPT Pro 协议导入的结构化追问还会进入对应分析章节。自动同步只读取档案，不会提交或推送本机讨论到 GitHub。
+
 ## 按论文查找分析
 
 根目录的 `catalog.json` 列出论文，`analysis-index.json`（`schema_version: 1`）列出分析资料。同一篇论文可以有多条记录。先按 `paper_uid` 查找，再按 `kind` 选择资料。`path` 是源文件在仓库中的相对路径，`sha256` 校验该文件。来源和内容字段包括 `provider`、`model`、`analyzed_at`、`source_version`、`pdf_sha256` 和 `sections`。

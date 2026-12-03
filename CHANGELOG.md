@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 - 2026-12-03
+
+- Automatically refresh the ReadPaper catalog and archived PDFs in a Vault.
+  A paired Zotero client picks up new papers and versioned reading attachments.
+- Import GPT Pro follow-ups into the matching analysis section and discussion
+  log. Preserve earlier analyses and personal annotations across updates.
+
 
 - Bundle the default arXiv query profile for new workspaces. Daily jobs respect
   the configured discovery switch and share one pipeline lock with Form Flow intake.
