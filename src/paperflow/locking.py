@@ -73,6 +73,10 @@ def _stale_legacy_marker(path: Path) -> bool:
         )
 
 
+class LockBusyError(RuntimeError):
+    """Another operation currently owns this lock."""
+
+
 class FileLock:
     def __init__(self, path: Path):
         self.path = path
@@ -88,7 +92,7 @@ class FileLock:
         busy = f"PaperFlow is already running ({self.path.name})"
         try:
             if not _try_guard(fd):
-                raise RuntimeError(busy)
+                raise LockBusyError(busy)
             while True:
                 try:
                     # An empty directory is an atomic marker for old O_EXCL
@@ -101,7 +105,7 @@ class FileLock:
                         if stat.S_ISDIR(self.path.lstat().st_mode) and not any(self.path.iterdir()):
                             break
                         if not _stale_legacy_marker(self.path):
-                            raise RuntimeError(busy) from None
+                            raise LockBusyError(busy) from None
                         self.path.unlink()
                     except FileNotFoundError:
                         pass

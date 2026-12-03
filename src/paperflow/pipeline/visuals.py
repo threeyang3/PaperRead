@@ -632,6 +632,7 @@ def refresh_record_visuals(
     *,
     max_assets: int = 12,
     quality_threshold: float = 48.0,
+    local_only: bool = False,
 ) -> dict[str, Any]:
     pdf_relative = str(record.get("paper_pdf_path") or "")
     if not pdf_relative:
@@ -651,8 +652,8 @@ def refresh_record_visuals(
         paper_uid=str(record["paper_uid"]),
         max_assets=max_assets,
         quality_threshold=quality_threshold,
-        arxiv_id=str(record.get("paper_arxiv_id") or ""),
-        arxiv_version=int(record.get("paper_version") or record.get("source_version") or 1),
+        arxiv_id="" if local_only else str(record.get("paper_arxiv_id") or ""),
+        arxiv_version=int(record.get("paper_arxiv_version") or record.get("paper_version") or record.get("source_version") or 1),
     )
     extraction["visual_extraction_status"] = (
         "complete" if extraction["visual_assets"] else "no-captioned-figures"
@@ -660,3 +661,32 @@ def refresh_record_visuals(
     extraction.pop("visual_extraction_error", None)
     record["extraction"] = extraction
     return record
+
+
+def save_visual_projection(cfg, path: Path, record: dict[str, Any]) -> None:
+    from paperflow.data.records import split_legacy_record
+    from paperflow.paths.templates import safe_component
+
+    if cfg.workspace:
+        paper_id = safe_component(
+            str(
+                record.get("paper_arxiv_id")
+                or record["paper_uid"]
+            ).replace(":", "_")
+        )
+        derived_path = (
+            cfg.root / ".paperflow/data/derived" / f"{paper_id}.json"
+        )
+        layer_paths = dict(record.get("layer_paths") or {})
+        layer_paths["derived"] = derived_path.relative_to(cfg.root).as_posix()
+        record["layer_paths"] = layer_paths
+        _, _, _, derived = split_legacy_record(record)
+        if derived_path.exists():
+            existing_derived = json.loads(
+                derived_path.read_text(encoding="utf-8")
+            )
+            derived.extensions = dict(
+                existing_derived.get("extensions") or {}
+            )
+        atomic_json(derived_path, derived.model_dump(mode="json"))
+    atomic_json(path, record)

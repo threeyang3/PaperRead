@@ -187,7 +187,10 @@ class Plugin {
 
 class PluginSettingTab {}
 class Setting {}
-class Notice {}
+class Notice {
+  constructor(message) { this.message = message; }
+  hide() { this.hidden = true; }
+}
 class ItemView {
   constructor(leaf) {
     this.leaf = leaf;
@@ -333,18 +336,13 @@ async function main() {
     const payload = { paperUid: uid, provider, repository, vault: fixtureVaultRoot };
     assert.throws(() => controlCommands("web-prepare", payload));
     assert.deepEqual(controlCommands("web-prepare", { ...payload, allowPdfUpload: true }),
-      [["paper", "analyze", uid, "--web-prepare", provider, "--allow-pdf-upload"]]);
+      [["paper", "analyze", uid, "--web-prepare", provider, "--allow-pdf-upload", "--gpt-pro"]]);
     assert.deepEqual(controlCommands("readpaper-import", payload),
       [["readpaper", "import-analysis", uid, "--provider", provider, "--repository", repository, "--vault", fixtureVaultRoot]]);
   }
   assert.throws(() => controlCommands("web-prepare", { paperUid: uid, provider: "other", allowPdfUpload: true }));
-  assert.throws(() => controlCommands("web-prepare", { paperUid: uid, provider: "attached-edge" }));
-  assert.deepEqual(controlCommands("web-prepare", { paperUid: uid, provider: "attached-edge", allowPdfUpload: true }),
-    [["paper", "analyze", uid, "--edge-prepare", "--allow-pdf-upload"]]);
-  assert.deepEqual(controlCommands("web-result", { paperUid: uid, provider: "attached-edge", resultFile: "job/result.json" }),
-    [["paper", "analyze", uid, "--edge-result", "job/result.json"]]);
-  assert.deepEqual(controlCommands("web-result", { paperUid: uid, resultFile: "C:/Web Result/reply.json" }),
-    [["paper", "analyze", uid, "--web-result", "C:/Web Result/reply.json"]]);
+  assert.deepEqual(controlCommands("import-web-result", { resultFile: "C:/Web Result/reply.json" }),
+    [["paper", "import-web-result", "--", "C:/Web Result/reply.json"]]);
   assert.deepEqual(controlCommands("readpaper-add", { paperUid: uid, repository, vault: fixtureVaultRoot }),
     [["readpaper", "add-paper", uid, "--repository", repository, "--vault", fixtureVaultRoot]]);
   const setupPlugin = new AutomationPlugin();
@@ -940,25 +938,121 @@ async function main() {
   assert.ok(view.contentEl.findByClass("paperflow-action").length >= 25);
   assert.equal(view.contentEl.findByClass("paperflow-output").length, 1);
   assert.equal(saved.length, 0);
-  assert.ok(selectOptions.some(options => ["chatgpt-web", "deepseek-web", "gemini-web", "attached-edge"].every(value => options.includes(value))));
+  assert.ok(selectOptions.some(options => ["chatgpt-web", "deepseek-web", "gemini-web"].every(value => options.includes(value))));
   const originalAction = plugin.runControlAction;
   const webCommands = [];
   plugin.runControlAction = async (action, payload) => {
     webCommands.push(...controlCommands(action, payload));
     return { code: 0, stdout: JSON.stringify({ index_path: "00 Dashboard/ReadPaper.md" }) };
   };
-  const stageButton = view.contentEl.findByTag("button").find(button =>
-    button.children.some(child => /准备本篇 PDF|Stage this PDF/.test(child.text)));
-  plugin.settings.controlCenter.analyzePaperUid = uid;
+  let clipboard = "";
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: {
+    readText: async () => clipboard, writeText: async value => { clipboard = value; }
+  } } });
+  const promptFile = path.join(fixtureVaultRoot, "test-prompt.txt");
+  fs.writeFileSync(promptFile, "protocol and PDF identity");
+  const prepareButton = view.contentEl.findByTag("button").find(button => /复制当前论文|Copy GPT Pro prompt/.test(button.text));
+  const initialFile = plugin.app.workspace.getActiveFile;
+  const initialCache = plugin.app.metadataCache;
+  plugin.app.workspace.getActiveFile = () => ({ extension: "md" });
+  plugin.app.metadataCache = { getFileCache: () => ({ frontmatter: {
+    type: "paper", paper_uid: uid, paper_pdf_path: "example.pdf"
+  } }) };
   plugin.settings.controlCenter.webProvider = "gemini-web";
-  stageButton.listeners.click();
-  assert.match(openedModal.options.title, /Gemini/);
-  openedModal.close();
+  const catalogAction = plugin.runControlAction;
+  let importedPath;
+  const expectedArgs = ["--check-handoff"];
+  plugin.runControlAction = async (action, payload) => {
+    webCommands.push(...controlCommands(action, payload));
+    if (action === "import-web-result") {
+      importedPath = payload.resultFile;
+      assert.equal(fs.readFileSync(importedPath, "utf8"), clipboard);
+    }
+    return { code: 0, stdout: JSON.stringify({ prompt_path: promptFile }) };
+  };
+  await prepareButton.listeners.click();
+  assert.equal(clipboard, "protocol and PDF identity");
+  assert.deepEqual(webCommands.pop(), ["paper", "analyze", uid, "--web-prepare", "gemini-web", "--allow-pdf-upload", "--gpt-pro"]);
+  const paste = view.contentEl.findByTag("button").find(button => /导入已复制|Import copied/.test(button.text));
+  for (const value of [
+    '{"analysis":"fixture"}',
+    '```json\n{"analysis":"fixture"}\n```',
+    'JSON\n\n```\n{"analysis":"fixture"}\n```'
+  ]) {
+    clipboard = value;
+    await paste.listeners.click();
+    assert.deepEqual(webCommands.pop(), ["paper", "import-web-result", ...expectedArgs, "--", importedPath]);
+    assert.equal(fs.existsSync(importedPath), false);
+  }
+  const expectedReply = { protocol: "paperflow.discussion.v1", question: "Why?" };
+  clipboard = 'Explanation first.\n\n```json\n' + JSON.stringify(expectedReply) + '\n```';
+  await paste.listeners.click();
+  assert.deepEqual(webCommands.pop(), ["paper", "import-web-result", ...expectedArgs, "--", importedPath]);
+  const writeback = view.contentEl.findByTag("button").find(button => /将已复制的追问|Save copied follow-up/.test(button.text));
+  plugin.settings.controlCenter.readpaperRepository = "/local/ReadPaper";
+  await writeback.listeners.click();
+  assert.deepEqual(webCommands.pop(), ["paper", "import-web-result", ...expectedArgs, "--write-to-readpaper", "/local/ReadPaper", "--", importedPath]);
+  for (const invalid of ["some other clipboard text", "{".repeat(4 * 1024 * 1024 + 1)]) {
+    clipboard = invalid;
+    await paste.listeners.click();
+    assert.deepEqual(webCommands, []);
+  }
+  assert.deepEqual(controlCommands("readpaper-retry", { repository: "/local/ReadPaper", vault: fixtureVaultRoot }),
+    [["readpaper", "retry-writebacks", "--repository", "/local/ReadPaper", "--vault", fixtureVaultRoot]]);
+  const ai = { extension: "md" }, hub = { extension: "md" };
+  const data = { type: "paper-ai-analysis", paper_hub: "hub.md", paper_uid: uid };
+  const contextApp = {
+    workspace: { getActiveFile: () => ai },
+    vault: { getAbstractFileByPath: name => name === "hub.md" ? hub : null },
+    metadataCache: { getFileCache: file => ({ frontmatter: file === ai ? data : {
+      type: "paper", paper_uid: uid, paper_pdf_path: "v2.pdf", paper_arxiv_version: "v2"
+    } }) }
+  };
+  assert.equal(AutomationPlugin.__test.activePaperContext(contextApp).pdfVersion, 2);
+  data.paper_uid = "doi:other";
+  assert.throws(() => AutomationPlugin.__test.activePaperContext(contextApp));
+  globalThis.document = {
+    createDocumentFragment: () => Object.assign(new FakeElement(), {
+      append(...nodes) { this.children.push(...nodes); }
+    }),
+    createElement: tag => new FakeElement(tag)
+  };
+  const previousModal = openedModal;
+  clipboard = JSON.stringify({ protocol: "paperflow.discussion.v1", provider: "deepseek-web" });
+  const originalClipboard = clipboard;
+  let acceptedBody;
+  plugin.runControlAction = async (action, payload) => {
+    if (payload.checkHandoff) return {code: 2, stdout: JSON.stringify({status: "handoff-mismatch",
+      paper_uid: uid, provider: "deepseek-web", expected_paper: uid, expected_provider: "gemini-web"})};
+    acceptedBody = fs.readFileSync(payload.resultFile, "utf8");
+    return {code: 0, stdout: "{}"};
+  };
+  await paste.listeners.click();
+  const reviewNotice = plugin.handoffNotice;
+  assert.equal(openedModal, previousModal);
+  clipboard = "unrelated new content";
+  await reviewNotice.message.findByTag("button")[0].listeners.click();
+  assert.equal(acceptedBody, originalClipboard);
+  assert.equal(reviewNotice.hidden, true);
+  assert.equal(plugin.handoffNotice, null);
+  let picker;
+  globalThis.document = { createElement: tag => {
+    picker = new FakeElement(tag);
+    picker.click = () => { picker.opened = true; };
+    return picker;
+  } };
+  const fileButton = view.contentEl.findByTag("button").find(button => /导入 JSON 文件|Import JSON file/.test(button.text));
+  plugin.runControlAction = catalogAction;
+  fileButton.listeners.click();
+  assert.ok(picker.opened && picker.type === "file");
+  await picker.listeners.change();
   assert.deepEqual(webCommands, []);
-  stageButton.listeners.click();
-  plugin.settings.controlCenter.webProvider = "deepseek-web";
-  await openedModal.options.onConfirm();
-  assert.deepEqual(webCommands.pop(), ["paper", "analyze", uid, "--web-prepare", "gemini-web", "--allow-pdf-upload"]);
+  picker.files = [{ path: "C:/Web Result/reply.json" }];
+  await picker.listeners.change();
+  assert.deepEqual(webCommands.pop(), ["paper", "import-web-result", "--", picker.files[0].path]);
+  delete globalThis.document;
+  plugin.app.workspace.getActiveFile = initialFile;
+  plugin.app.metadataCache = initialCache;
   plugin.settings.controlCenter.readpaperRepository = repository;
   const catalogButton = view.contentEl.findByTag("button").find(button => /同步并打开论文目录|Sync and open paper catalog/.test(button.text));
   await catalogButton.listeners.click();

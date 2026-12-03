@@ -39,4 +39,4 @@ paperflow --version
    的本机地址和令牌配对，再检查连接。需要从 Obsidian 手工录入时，启用官方 Form Flow，
    并在 PaperFlow 向导中准备表单。
 4. 按[换机恢复的核对步骤](move-workspace.md#核对同一篇论文)打开同一篇论文，检查 PDF、
-   分析、私人笔记和 Zotero 条目。新机器的网页 AI 登录和上传授权由该机器的浏览器管理。
+   分析、私人笔记和 Zotero 条目。使用网页分析时，在日常 Edge 配置中连接一次 Zotero GPT Connector，以后沿用同一登录会话。[GPT Pro 与 Edge 配对](../web-analysis-exchange.md#首次连接-edge)

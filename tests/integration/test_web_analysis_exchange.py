@@ -93,14 +93,19 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
         ("deepseek-web", "DeepSeek test model"),
         ("chatgpt-web", "GPT test model"),
     ):
+        use_plugin = provider != "gemini-web"
+        delivery_args = ["--gpt-pro"] if use_plugin else []
         prepared = runner.invoke(
             app,
-            [*command, "--vault", str(producer), "--web-prepare", provider, "--allow-pdf-upload"],
+            [*command, "--vault", str(producer), "--web-prepare", provider, "--allow-pdf-upload", *delivery_args],
         )
         assert prepared.exit_code == 0, prepared.output or repr(prepared.exception)
         request = json.loads(prepared.stdout)
         assert Path(request["pdf_path"]).read_bytes() == pdf
         prompt = Path(request["prompt_path"]).read_text(encoding="utf-8")
+        fixed = json.loads(prompt.split("Fixed envelope fields:\n", 1)[1].split("\n\n", 1)[0])
+        assert fixed.get("producer") == ("gpt-pro" if use_plugin else None)
+        assert "fenced `json` code block" in prompt
         assert provider in prompt and request["pdf_sha256"] in prompt and uid in prompt
         assert private_note not in prompt and str(producer) not in prompt
         assert "paper-analysis.schema.json" not in prompt  # schema inlined
@@ -122,6 +127,12 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
         }
         path = result_path / f"{provider}.json"
         atomic_json(path, envelope)
+        direct = runner.invoke(
+            app, ["paper", "import-web-result", "--vault", str(consumer), "--", str(path)]
+        )
+        assert direct.exit_code == 0, direct.output or repr(direct.exception)
+        assert json.loads(direct.stdout)["paper_uid"] == uid
+        assert json.loads(direct.stdout)["model"] == model
         result = runner.invoke(
             app,
             [
@@ -137,6 +148,7 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
             ],
         )
         assert result.exit_code == 0, result.output or repr(result.exception)
+        assert json.loads(result.stdout)["analysis_reused"] is True
         record = json.loads(result.stdout)["record"]
         immutable = consumer / record["layer_paths"]["ai"]
         original = immutable.read_bytes()
@@ -188,6 +200,8 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
         atomic_json(path, {**envelope, **change})
         with pytest.raises(ValueError):
             service.import_web_result(uid, path)
+        rejected = runner.invoke(app, ["paper", "import-web-result", "--vault", str(consumer), str(path)])
+        assert rejected.exit_code != 0
         assert all(p.read_bytes() == data for p, data in untouched.items())
 
     # A producer cannot bypass an additional local requirement by passing the wire schema.
@@ -214,3 +228,16 @@ def test_pre_exchange_ai_identity_and_immutable_path_are_stable() -> None:
     identity = AnalysisIdentity.model_validate(previous_format)
     assert identity.model_dump(mode="json") == previous_format
     assert identity.analysis_id == sha256_bytes(serialized)[:24]
+
+
+def test_zotero_clipboard_wrappers_and_ambiguous_blocks():
+    from paperflow.ai.web_exchange import parse_web_packet
+
+    packet = {"protocol": "paperflow.discussion.v1", "answer": "结果"}
+    raw = json.dumps(packet)
+    fenced = f"```json\r\n{raw}\r\n```"
+    for body in (raw, fenced, "JSON\n\n" + fenced, "补充说明\n" + fenced):
+        assert parse_web_packet(body.encode()) == packet
+    for body in ("plain text", "{broken", f"{fenced}\n{fenced}", '```json\n{}\n```'):
+        with pytest.raises(ValueError):
+            parse_web_packet(body.encode())

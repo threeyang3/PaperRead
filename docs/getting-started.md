@@ -70,7 +70,7 @@ Choose the primary reading front end after initialization:
 Both can run together. Obsidian remains the primary AI/User-note projection;
 Zotero Reader annotations remain the editable annotation truth.
 
-To reuse a reading archive, open **Web AI and ReadPaper repository** in the
+To reuse a reading archive, open **ReadPaper repository and other providers** in the
 Control Center. Select a local checkout, open its catalog, then add an archived
 PDF or import a prepared result for that paper. A browser producer can run on
 another computer. [Archive guide](readpaper.md) · [Web result protocol](web-analysis-exchange.md)

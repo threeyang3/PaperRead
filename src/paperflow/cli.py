@@ -11,6 +11,7 @@ import signal
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Annotated
 import typer
 from ruamel.yaml import YAML
 
@@ -29,8 +30,6 @@ from paperflow.pipeline.import_paper import import_paper
 from paperflow.pipeline.inbox import process_inbox
 from paperflow.pipeline.render import render_uid
 from paperflow.pipeline.visuals import refresh_record_visuals
-from paperflow.data.records import split_legacy_record
-from paperflow.paths.templates import safe_component
 from paperflow.scheduler import windows
 from paperflow.validation import validate_all
 from paperflow.utils import atomic_json, atomic_write, iso_beijing, now_beijing
@@ -382,6 +381,8 @@ def zotero_service_serve(
         port = settings.zotero.environment.core_service_port
     port = port or 23140
     service = PaperFlowCoreService(root, port=port)
+    # The desktop Core only consumes web replies, including for older saved profiles.
+    os.environ["PAPERFLOW_WEB_ANALYSIS_PRODUCER"] = "gpt-pro"
     if os.name == "nt":
         _serve_windows_core(service)
         return
@@ -2216,10 +2217,13 @@ def paper_analyze(
     ),
     web_prepare: str | None = typer.Option(None, "--web-prepare", help="Prepare a portable analysis request for chatgpt-web, gemini-web or deepseek-web."),
     web_result: Path | None = typer.Option(None, "--web-result", help="Import a portable web analysis result."),
+    gpt_pro: bool = typer.Option(False, "--gpt-pro", help="Prepare a reply for the Zotero GPT Pro copy button."),
     allow_pdf_upload: bool = typer.Option(
         False, "--allow-pdf-upload", help="Approve the PDF upload for this Edge job."
     ),
 ):
+    if gpt_pro and web_prepare is None:
+        raise typer.BadParameter("--gpt-pro requires --web-prepare.")
     if web_prepare is not None or web_result is not None:
         if edge_prepare or edge_result is not None or (web_prepare is not None and web_result is not None):
             raise typer.BadParameter("Select a single preparation or result operation.")
@@ -2229,7 +2233,7 @@ def paper_analyze(
         if web_result is not None:
             _echo_json(service.import_web_result(paper_uid, web_result).to_dict())
         else:
-            _echo_json(service.prepare_web_exchange(paper_uid, web_prepare, allow_pdf_upload=allow_pdf_upload))
+            _echo_json(service.prepare_web_exchange(paper_uid, web_prepare, allow_pdf_upload=allow_pdf_upload, gpt_pro=gpt_pro))
         return
     if not edge_prepare and edge_result is None and not allow_pdf_upload:
         _echo_json(_paper_analyze_impl(paper_uid, provider, vault))
@@ -2245,6 +2249,47 @@ def paper_analyze(
         _echo_json(service.prepare_edge(paper_uid, allow_pdf_upload=allow_pdf_upload))
     else:
         _echo_json(service.complete_edge(paper_uid, edge_result).to_dict())
+
+
+@paper_app.command("import-web-result")
+def paper_import_web_result(
+    result_file: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    vault: Annotated[Path | None, typer.Option("--vault")] = None,
+    write_to_readpaper: Annotated[Path | None, typer.Option("--write-to-readpaper", file_okay=False)] = None,
+    check_handoff: Annotated[bool, typer.Option("--check-handoff")] = False,
+) -> None:
+    """Import a web analysis or follow-up, optionally exporting a follow-up to a local checkout."""
+    from paperflow.ai.web_exchange import handoff_mismatch, read_web_packet
+
+    try:
+        packet = read_web_packet(result_file)
+        service = PaperApplicationService(vault)
+        mismatch = handoff_mismatch(service.config.root, packet) if check_handoff else None
+        if mismatch:
+            _echo_json(mismatch)
+        else:
+            result = service.consume_web_packet(packet, repository=write_to_readpaper)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if mismatch:
+        raise typer.Exit(2)
+    _echo_json(result)
+    if "readpaper_error" in result:
+        raise typer.Exit(1)
+
+
+@readpaper_app.command("retry-writebacks")
+def readpaper_retry_writebacks(
+    repository: Path = typer.Option(..., "--repository", file_okay=False),
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    """Finish queued discussion exports for this checkout without a new AI reply."""
+    from paperflow.discussion import retry_writebacks
+
+    result = retry_writebacks(PaperApplicationService(vault).config, repository)
+    _echo_json(result)
+    if result["pending"]:
+        raise typer.Exit(1)
 
 
 @readpaper_app.command("sync")
@@ -2387,29 +2432,9 @@ def _refresh_visual_records(
                 record,
                 max_assets=max_assets,
             )
-            if c.workspace:
-                paper_id = safe_component(
-                    str(
-                        record.get("paper_arxiv_id")
-                        or record["paper_uid"]
-                    ).replace(":", "_")
-                )
-                derived_path = (
-                    c.root / ".paperflow/data/derived" / f"{paper_id}.json"
-                )
-                layer_paths = dict(record.get("layer_paths") or {})
-                layer_paths["derived"] = derived_path.relative_to(c.root).as_posix()
-                record["layer_paths"] = layer_paths
-                _, _, _, derived = split_legacy_record(record)
-                if derived_path.exists():
-                    existing_derived = json.loads(
-                        derived_path.read_text(encoding="utf-8")
-                    )
-                    derived.extensions = dict(
-                        existing_derived.get("extensions") or {}
-                    )
-                atomic_json(derived_path, derived.model_dump(mode="json"))
-            atomic_json(path, record)
+            from paperflow.pipeline.visuals import save_visual_projection
+
+            save_visual_projection(c, path, record)
             render_uid(c, str(record["paper_uid"]))
             results.append(
                 {

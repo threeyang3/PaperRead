@@ -26,7 +26,7 @@ H2_SECTION_RE = re.compile(
 )
 PROVENANCE_CALLOUT_RE = re.compile(
     r"(?ms)^>[ \t]*\[!info\]-[ \t]*(?:版本与 AI 来源|version and AI provenance)[^\n]*\n"
-    r"(?:^>[ \t].*(?:\n|$))*"
+    r"(?:^>[ \t][^\n]*(?:\n|$))*"
 )
 MIGRATION_MARKER = "paperflow-user-note-migrated"
 MIGRATED_LINK_RE = re.compile(

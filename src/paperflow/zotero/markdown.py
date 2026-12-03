@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from paperflow.obsidian.frontmatter import dump_frontmatter
+from paperflow.reading import load_reading, discussion_body
+from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json, atomic_write, iso_beijing, safe_slug
 from paperflow.zotero.store import data_root, paper_record_path, standalone
 from paperflow.security.artifacts import PermissionGuard
@@ -90,7 +92,7 @@ def _render_state_path(root: Path, paper_uid: str) -> Path:
     return data_root(root) / "derived/ai-render-state" / f"{safe_slug(paper_uid)}.json"
 
 
-def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> str:
+def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root: Path | None = None) -> str:
     title = _field(record, "paper_title_display", "paper_display_title", "paper_title") or "Untitled"
     summary = _field(record, "ai_summary_short", "ai_one_sentence_summary")
     contributions = _list(record, "ai_contributions", "ai_key_contributions", "ai_novelty_points")
@@ -123,6 +125,7 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> s
     }
     sections = [f"# {title}", "", "## 一句话概述", "", summary]
     detail = record.get("sections") if isinstance(record.get("sections"), dict) else {}
+    notes, turns = load_reading(root, record) if root else ([], [])
     for key, label, fallback in [
         ("problem", "研究问题", []),
         ("contributions", "主要贡献", contributions),
@@ -138,12 +141,27 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "") -> s
             content = [f"- {item.strip()}" for item in value if isinstance(item, str) and item.strip()]
         else:
             content = [f"- {item}" for item in fallback]
+        content += ["\n" + discussion_body(turn) for turn in turns if turn["section"] == key]
         if content:
             sections += ["", f"## {label}", "", *content]
     for key, label in [("ai_reproducibility_reason", "复现条件"), ("ai_recommendation", "阅读建议")]:
         value = _field(record, key)
         if value:
             sections += ["", f"## {label}", "", value]
+    if root:
+        visuals = (record.get("extraction") or {}).get("visual_assets", [])
+        if visuals:
+            sections += ["", "## 论文原图"]
+            for visual in visuals:
+                source = resolve_under(root, *Path(visual["path"]).parts).as_uri()
+                sections += ["", f"![Figure {visual['figure_number']}]({source})", "", f"PDF 第 {visual['page']} 页 · {visual['caption']}"]
+        if notes or turns:
+            sections += ["", "## 精读与讨论"]
+            sections += [f"- [{note.stem}]({note.as_uri()})" for note in notes]
+            if turns:
+                from paperflow.reading import reading_folder
+                log = reading_folder(root, record["paper_pdf_path"]) / "dialogue.md"
+                sections += [f"- [后续讨论 · {len(turns)}]({log.as_uri()})"]
     if questions:
         sections += ["", "## 费曼问题", "", *[f"- [ ] {value}" for value in questions]]
     sections += ["", "---", "", "> 本页是 AI Raw 的系统管理投影；个人答案、复盘和复现记录请写入独立用户文档。", ""]
@@ -165,7 +183,7 @@ def render_ai_projection(
     if target not in {"zotero", "obsidian", "both"}:
         raise ValueError("target must be zotero, obsidian, or both")
     record = _paper_record(root, paper_uid)
-    body = build_ai_markdown(record, zotero_item_key=zotero_item_key)
+    body = build_ai_markdown(record, zotero_item_key=zotero_item_key, root=root)
     content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
     targets = [output.expanduser().resolve()] if output else [
         _projection_path(root, paper_uid, "zotero" if target == "both" else target)

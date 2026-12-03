@@ -523,6 +523,49 @@ async function analyzeSelectedItems() {
   notify(`PaperFlow 导入并分析：${results.join("，")}。`);
 }
 
+async function saveCopiedGptProReply(snapshot, acceptedProvider) {
+  try {
+    const Api = loadZoteroApi();
+    const api = new Api(Zotero);
+    const uid = api.paperUid(await api.currentReplyPaper());
+    if (snapshot && snapshot.uid !== uid) {
+      return {
+        message: `请先回到 ${snapshot.uid}，再继续保存这份回复。`,
+        label: "重试这份回复", resume: () => saveCopiedGptProReply(snapshot, acceptedProvider),
+      };
+    }
+    if (!uid) throw new Error("请打开论文 PDF，或在文库中选中一篇论文。");
+    if (!snapshot) {
+      const content = Zotero.Utilities.Internal.getClipboard("text/plain");
+      if (!content) throw new Error("请先在 GPT Pro 中复制完整回复。");
+      if (new TextEncoder().encode(content).length > 4 * 1024 * 1024) throw new Error("回复超过 4 MiB，请只复制这一轮的 JSON。");
+      snapshot = { uid, content };
+    }
+    if (!coreClient) coreClient = configuredCore();
+    if (!coreClient) throw new Error("请连接当前 Vault 的 Core。");
+    const receipt = await coreClient.importCopiedReply(uid, snapshot.content, acceptedProvider);
+    if (receipt?.paper_uid !== uid) throw new Error("Core 未返回本篇论文的保存回执。");
+    return { message: (receipt.discussion_reused || receipt.analysis_reused)
+      ? "这份回复已在 Vault 中。" : `已保存到 Vault · ${uid}` };
+  } catch (error) {
+    const detail = error.receipt;
+    if (detail?.status === "handoff-mismatch") {
+      return {
+        message: `最近准备的是 ${detail.expected_paper} · ${detail.expected_provider}。这份回复来自 ${snapshot.uid} · ${detail.provider}。`,
+        label: "按回包来源保存", resume: () => saveCopiedGptProReply(snapshot, detail.provider),
+      };
+    }
+    if (snapshot && (!coreClient || detail?.status === "workspace-busy" || error.coreUnreachable || error.needsPairing)) {
+      return {
+        message: detail?.status === "workspace-busy"
+          ? "Vault 仍在写入其他内容。本次回复已暂存在当前面板。" : "请连接当前 Vault 的 Core，再重试这份回复。",
+        label: "重试这份回复", resume: () => saveCopiedGptProReply(snapshot, acceptedProvider),
+      };
+    }
+    return { message: `保存未完成 · ${error.message || error}` };
+  }
+}
+
 async function attachSelectedAiMarkdown() {
   if (!coreClient) coreClient = configuredCore();
   const Api = loadZoteroApi();
@@ -595,6 +638,7 @@ function openControlCenter() {
         importPaper: importPaperFromCore,
         analyze: analyzeSelectedItems,
         attachAiMarkdown: attachSelectedAiMarkdown,
+        saveCopiedReply: saveCopiedGptProReply,
         syncSubscriptions,
         subscriptionInbox: () => subscriptionInboxAction({ importPaper: false }),
         communityPreview: () => previewCommunitySelected({ publish: false }),

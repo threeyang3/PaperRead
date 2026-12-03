@@ -102,7 +102,11 @@ class PaperFlowCoreClient {
   async _fetch(method, path, { headers = {}, body, auth = true, retry = true } = {}) {
     if (auth && !this.token) {
       if (this.pairingId && this.pairingSecret) await this.refreshSession();
-      else throw new Error("Core session token is not configured");
+      else {
+        const error = new Error("Core session token is not configured");
+        error.needsPairing = true;
+        throw error;
+      }
     }
     const requestHeaders = { ...headers };
     if (auth) requestHeaders.Authorization = `Bearer ${this.token}`;
@@ -115,7 +119,9 @@ class PaperFlowCoreClient {
         cache: "no-store",
       });
     } catch (_error) {
-      throw new Error("PaperFlow Core 不可达；请确认服务已启动且仍为本机 loopback");
+      const error = new Error("PaperFlow Core 不可达，请确认本机服务已启动。");
+      error.coreUnreachable = true;
+      throw error;
     }
     if (auth && retry && response.status === 401 && this.pairingId && this.pairingSecret) {
       await this.refreshSession();
@@ -124,12 +130,12 @@ class PaperFlowCoreClient {
     return response;
   }
 
-  async _request(method, path, body, { auth = true } = {}) {
+  async _request(method, path, body, { auth = true, plainText = false } = {}) {
     const headers = { Accept: "application/json" };
     let encoded;
     if (body !== undefined) {
-      headers["Content-Type"] = "application/json; charset=utf-8";
-      encoded = JSON.stringify(body);
+      headers["Content-Type"] = plainText ? "text/plain; charset=utf-8" : "application/json; charset=utf-8";
+      encoded = plainText ? body : JSON.stringify(body);
     }
     const response = await this._fetch(method, path, {
       headers,
@@ -140,7 +146,10 @@ class PaperFlowCoreClient {
     try { value = await response.json(); } catch (_error) {}
     if (!response.ok) {
       const detail = value && value.error ? `: ${value.error}` : "";
-      throw new Error(`Core HTTP ${response.status}${detail}`);
+      const error = new Error(`Core HTTP ${response.status}${detail}`);
+      error.receipt = value;
+      error.needsPairing = response.status === 401;
+      throw error;
     }
     return value;
   }
@@ -174,7 +183,9 @@ class PaperFlowCoreClient {
     let value = null;
     try { value = await response.json(); } catch (_error) {}
     if (!response.ok || !value?.session_token) {
-      throw new Error("Core pairing refresh failed; reconnect once to repair pairing");
+      const error = new Error("Core pairing refresh failed; reconnect once to repair pairing");
+      error.needsPairing = response.status === 401;
+      throw error;
     }
     this.setToken(value.session_token);
     if (this.onSession) this.onSession(this.token);
@@ -210,6 +221,20 @@ class PaperFlowCoreClient {
       sha256: String(response.headers?.get?.("X-PaperFlow-Sha256") || "").toLowerCase(),
       filename: String(response.headers?.get?.("X-PaperFlow-Filename") || "paperflow-paper.pdf"),
     };
+  }
+
+  async importCopiedReply(paperUid, content, acceptedProvider) {
+    const query = acceptedProvider ? `?accept_provider=${encodeURIComponent(acceptedProvider)}` : "";
+    const route = `/zotero/web-result/${encodeURIComponent(paperUid)}${query}`;
+    const delays = [300, 900, 1800];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this._request("POST", route, content, { plainText: true });
+      } catch (error) {
+        if (error.receipt?.status !== "workspace-busy" || attempt >= delays.length) throw error;
+        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+      }
+    }
   }
 
   aiMarkdown(paperUid, itemKey = "") {

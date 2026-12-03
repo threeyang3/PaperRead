@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from paperflow.locking import pipeline_lock
+from paperflow.pdf_resolver import ResolvedPdf
 from paperflow.paths.service import vault_paper_record_path
 from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json, atomic_write, sha256_bytes, sha256_file
@@ -33,7 +34,10 @@ def _entry_file(repository: Path, relative: str, parent: Path, suffix: str) -> P
 
 
 def _catalog(repository: Path) -> dict[str, dict[str, Any]]:
-    catalog = _object(resolve_under(repository, "catalog.json"))
+    return _catalog_entries(_object(resolve_under(repository, "catalog.json")))
+
+
+def _catalog_entries(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if type(catalog.get("schema_version")) is not int or catalog["schema_version"] != 1:
         raise ValueError("Unsupported ReadPaper catalog version")
     if not isinstance(catalog.get("papers"), list):
@@ -67,6 +71,38 @@ def _label(value: object) -> str:
     # Source strings are plain text, including inside a Markdown link label.
     line = " ".join(str(value or "").split())
     return re.sub(r"([\\`*_{}\[\]()<>|!#~$^=])", r"\\\1", line)
+
+
+def remember_checkout(vault: Path, repository: Path) -> None:
+    # Runtime state is local to this computer, unlike a synced Vault setting.
+    path = resolve_under(vault, ".paperflow", "runtime", "readpaper-checkout.json")
+    state = {"repository": str(repository)}
+    if not path.is_file() or _object(path) != state:
+        atomic_json(path, state)
+
+
+def attach_known_reading(vault: Path, pdf: ResolvedPdf) -> None:
+    from paperflow.reading import archive_snapshot
+
+    path = resolve_under(vault, ".paperflow", "runtime", "readpaper-checkout.json")
+    if not path.is_file():
+        return
+    repository = Path(_object(path)["repository"]).resolve()
+    if not (repository / "catalog.json").is_file():
+        return  # Offline on this machine; keep the existing Vault snapshot.
+    entry = _catalog(repository).get(pdf.paper_uid.casefold())
+    if not entry or entry.get("pdf_state") != "archived" or entry.get("pdf_sha256") != pdf.sha256:
+        return
+    if str(entry.get("arxiv_version") or "1").removeprefix("v") != str(pdf.version):
+        return
+    folder = _paper_folder(repository, entry)
+    source = _entry_file(repository, entry.get("pdf_path"), folder, ".pdf")
+    notes = [
+        _entry_file(repository, name, folder / "notes", ".md") for name in entry.get("notes", [])
+    ]
+    if sha256_file(source) != pdf.sha256:
+        raise ValueError("ReadPaper PDF no longer matches its catalog")
+    archive_snapshot(vault, pdf.path, pdf.sha256, source, folder, notes)
 
 
 def sync_catalog(repository: Path, vault: Path) -> dict[str, Any]:
@@ -159,6 +195,7 @@ def sync_catalog(repository: Path, vault: Path) -> dict[str, Any]:
             atomic_write(index, content)
         if not state.is_file() or _object(state).get("sha256") != digest:
             atomic_json(state, {"sha256": digest})
+        remember_checkout(vault, repository)
     return {
         "papers": len(entries),
         "archived_pdfs": available,

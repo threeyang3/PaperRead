@@ -15,6 +15,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const http = require("node:http");
 const path = require("path");
+const os = require("node:os");
 
 const WINDOWS_VAULT_PYTHON = ".paperflow/.venv/Scripts/python.exe";
 const POSIX_VAULT_PYTHON = ".paperflow/.venv/bin/python";
@@ -600,10 +601,14 @@ function activePaperContext(app, requestedFile = null) {
   const active = requestedFile || app.workspace.getActiveFile?.();
   if (!active) throw new Error("请先打开 PaperFlow 论文笔记或对应 PDF。");
   if (active.extension === "md") {
-    const context = paperContextFromFrontmatter(
-      app.metadataCache.getFileCache(active)?.frontmatter
-    );
+    const data = app.metadataCache.getFileCache(active)?.frontmatter;
+    const context = paperContextFromFrontmatter(data);
     if (context) return context;
+    if (data?.type === "paper-ai-analysis" && typeof data.paper_hub === "string") {
+      const hub = app.vault.getAbstractFileByPath(data.paper_hub);
+      const linked = hub && paperContextFromFrontmatter(app.metadataCache.getFileCache(hub)?.frontmatter);
+      if (linked && linked.paperUid === data.paper_uid) return linked;
+    }
   }
   if (active.extension === "pdf") {
     for (const file of app.vault.getMarkdownFiles?.() || []) {
@@ -713,11 +718,6 @@ const WEB_ANALYSIS_PROVIDERS = [
   ["chatgpt-web", "ChatGPT"], ["gemini-web", "Gemini"], ["deepseek-web", "DeepSeek"]
 ];
 
-function webAnalysisOptions() {
-  return [...WEB_ANALYSIS_PROVIDERS,
-    ["attached-edge", text("ChatGPT（已连接的 Edge）", "ChatGPT (attached Edge)")]];
-}
-
 function webProviderName(value) {
   if (!WEB_ANALYSIS_PROVIDERS.some(([provider]) => provider === value)) {
     throw new Error(text("请选择网页 AI", "Select a web AI provider"));
@@ -730,7 +730,6 @@ function aiProviderOptions() {
     ["codex", "Codex"],
     ["claude", "Claude Code"],
     ["openai-api", text("OpenAI 兼容 API", "OpenAI-compatible API")],
-    ["chatgpt-web", "ChatGPT Web"],
     ["mock", text("Mock（测试）", "Mock (test)")]
   ];
 }
@@ -793,14 +792,15 @@ function controlCommands(action, payload = {}) {
     }
     case "web-prepare":
       if (payload.allowPdfUpload !== true) throw new Error(text("请确认此论文的 PDF 上传许可", "Confirm PDF upload permission for this paper"));
-      if (payload.provider === "attached-edge") {
-        return [["paper", "analyze", cleanText(payload.paperUid, "Paper UID", 300), "--edge-prepare", "--allow-pdf-upload"]];
-      }
       return [["paper", "analyze", cleanText(payload.paperUid, "Paper UID", 300),
-        "--web-prepare", webProviderName(payload.provider), "--allow-pdf-upload"]];
-    case "web-result":
-      return [["paper", "analyze", cleanText(payload.paperUid, "Paper UID", 300),
-        payload.provider === "attached-edge" ? "--edge-result" : "--web-result", cleanText(payload.resultFile, "Result JSON", 4096)]];
+        "--web-prepare", webProviderName(payload.provider), "--allow-pdf-upload", "--gpt-pro"]];
+    case "import-web-result":
+      return [["paper", "import-web-result",
+        ...(payload.checkHandoff ? ["--check-handoff"] : []),
+        ...(payload.repository ? ["--write-to-readpaper", cleanText(payload.repository, "Repository", 4096)] : []), "--", cleanText(payload.resultFile, "Result JSON", 4096)]];
+    case "readpaper-retry":
+      return [["readpaper", "retry-writebacks", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
+        "--vault", cleanText(payload.vault, "Vault", 4096)]];
     case "readpaper-sync":
       return [["readpaper", "sync", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
         "--vault", cleanText(payload.vault, "Vault", 4096)]];
@@ -836,6 +836,10 @@ function controlCommands(action, payload = {}) {
       ]];
     case "ai-save": {
       const profile = profileName(payload.profile);
+      if (payload.provider === "chatgpt-web") throw new Error(text(
+        "网页服务在 Zotero GPT Pro 中设置。请选择其他 Agent 后端以保存此配置。",
+        "Configure web services in Zotero GPT Pro. Choose another Agent provider to save this profile."
+      ));
       const provider = providerName(payload.provider);
       const model = String(payload.model || "").trim();
       const timeout = Math.min(14400, Math.max(1, Number(payload.timeout) || 1800));
@@ -850,7 +854,7 @@ function controlCommands(action, payload = {}) {
       if (model.length > 200 || /[\u0000-\u001f\u007f]/.test(model)) {
         throw new Error("模型名称包含无效字符或过长。");
       }
-      const commands = [[
+      return [[
         "ai",
         "set-profile",
         profile,
@@ -867,14 +871,6 @@ function controlCommands(action, payload = {}) {
         "--reanalyze-when",
         reanalyzeWhen
       ]];
-      if (provider === "chatgpt-web") {
-        commands.push([
-          "ai",
-          "web-consent",
-          payload.allowPdfUpload ? "--allow-pdf-upload" : "--deny-pdf-upload"
-        ]);
-      }
-      return commands;
     }
     case "ai-test":
       return [["ai", "test", "--profile", profileName(payload.profile)]];
@@ -1078,7 +1074,6 @@ const DEFAULT_SETTINGS = {
     aiReasoningEffort: "high",
     aiFallback: false,
     aiReuseFeed: true,
-    chatgptWebUploadApproved: false,
     aiReanalyzeWhen: "identity-changed",
     sourceName: "community-feed",
     sourceUrl: "",
@@ -1194,7 +1189,11 @@ function mergedSettings(value) {
     },
     controlCenter: {
       ...DEFAULT_SETTINGS.controlCenter,
-      ...((value || {}).controlCenter || {})
+      ...((value || {}).controlCenter || {}),
+      analyzeProvider: value?.controlCenter?.analyzeProvider === "chatgpt-web"
+        ? "gpt-pro" : value?.controlCenter?.analyzeProvider || DEFAULT_SETTINGS.controlCenter.analyzeProvider,
+      webProvider: value?.controlCenter?.webProvider === "attached-edge"
+        ? "chatgpt-web" : value?.controlCenter?.webProvider || DEFAULT_SETTINGS.controlCenter.webProvider
     }
   };
 }
@@ -1268,6 +1267,16 @@ class PaperFlowAutomationPlugin extends Plugin {
       id: "setup-workspace",
       name: text("首次设置 / 初始化资料库", "First-run setup / Initialize vault"),
       callback: () => this.openSetupWizard()
+    });
+    this.addCommand({
+      id: "import-copied-gpt-pro-result",
+      name: text("导入已复制的 GPT Pro 回复", "Import copied GPT Pro reply"),
+      callback: () => this.importCopiedWebResult()
+    });
+    this.addCommand({
+      id: "import-gpt-pro-result",
+      name: text("导入 GPT Pro 分析文件", "Import GPT Pro analysis file"),
+      callback: () => this.pickWebResult()
     });
     this.addCommand({
       id: "open-paper-reading-workspace",
@@ -1354,6 +1363,8 @@ class PaperFlowAutomationPlugin extends Plugin {
 
   onunload() {
     this.setupWizard?.close();
+    this.handoffNotice?.hide();
+    this.handoffNotice = null;
     this.unloading = true;
     this.started = false;
     this.propertyLabelStyle?.remove();
@@ -1479,6 +1490,92 @@ class PaperFlowAutomationPlugin extends Plugin {
       this.controlSaveTimer = null;
       void this.saveSettings();
     }, 250);
+  }
+
+  async importCopiedWebResult(repository, confirmedReply) {
+    let directory;
+    try {
+      const raw = confirmedReply ?? (await navigator.clipboard.readText()).trim();
+      if (Buffer.byteLength(raw, "utf8") > 4 * 1024 * 1024) {
+        throw new Error(text("分析回复超过 4 MiB。", "The reply exceeds 4 MiB."));
+      }
+      if (!raw || !raw.includes("{")) {
+        throw new Error(text("请先复制 GPT Pro 返回的完整回复。", "Copy the complete GPT Pro reply first."));
+      }
+      directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paperflow-result-"));
+      const resultFile = path.join(directory, "reply.json");
+      await fs.promises.writeFile(resultFile, raw, { mode: 0o600 });
+      const result = await this.runControlAction("import-web-result", {
+        resultFile, repository, checkHandoff: !confirmedReply
+      });
+      if (result.code === 2 && !confirmedReply) {
+        let receipt;
+        try { receipt = JSON.parse(result.stdout); } catch { return; }
+        if (receipt.status === "handoff-mismatch") {
+          this.handoffNotice?.hide();
+          const fragment = document.createDocumentFragment();
+          const description = document.createElement("p");
+          description.textContent = text(
+            `已准备 ${receipt.expected_paper} · ${receipt.expected_provider}。回包来自 ${receipt.paper_uid} · ${receipt.provider}。`,
+            `Prepared ${receipt.expected_paper} · ${receipt.expected_provider}. Reply identifies ${receipt.paper_uid} · ${receipt.provider}.`
+          );
+          const confirm = document.createElement("button");
+          confirm.textContent = text("按回包信息导入", "Import as identified");
+          const cancel = document.createElement("button");
+          cancel.textContent = text("取消", "Cancel");
+          fragment.append(description, confirm, cancel);
+          const notice = new Notice(fragment, 0);
+          this.handoffNotice = notice;
+          const dismiss = () => {
+            notice.hide();
+            if (this.handoffNotice === notice) this.handoffNotice = null;
+          };
+          cancel.addEventListener("click", dismiss);
+          confirm.addEventListener("click", () => {
+            if (this.handoffNotice !== notice) return;
+            dismiss();
+            return this.importCopiedWebResult(repository, raw);
+          });
+        }
+      }
+    } catch (error) {
+      new Notice(String(error.message || error));
+    } finally {
+      if (directory) await fs.promises.rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  async copyWebPrompt(provider) {
+    try {
+      const { paperUid } = activePaperContext(this.app);
+      const result = await this.runControlAction("web-prepare", { paperUid, provider, allowPdfUpload: true });
+      if (result.code !== 0) return;
+      const { prompt_path } = JSON.parse(result.stdout);
+      const prompt = await fs.promises.readFile(prompt_path, "utf8");
+      await navigator.clipboard.writeText(prompt);
+      const site = WEB_ANALYSIS_PROVIDERS.find(([name]) => name === provider)[1];
+      new Notice(text(`已复制 ${paperUid} 的提示词。在 Edge 的 ${site} 标签页确认 GPT Connector 已连接，再粘贴到 Zotero GPT Pro。`,
+        `Prompt copied for ${paperUid}. Check GPT Connector in the ${site} Edge tab, then paste in Zotero GPT Pro.`));
+    } catch (error) {
+      new Notice(String(error.message || error));
+    }
+  }
+
+  pickWebResult() {
+    const picker = document.createElement("input");
+    picker.type = "file";
+    picker.accept = ".json,application/json";
+    picker.addEventListener("change", async () => {
+      const file = picker.files?.[0];
+      if (!file) return;
+      try {
+        const resultFile = file.path || require("electron").webUtils.getPathForFile(file);
+        await this.runControlAction("import-web-result", { resultFile });
+      } catch (error) {
+        new Notice(String(error.message || error));
+      }
+    }, { once: true });
+    picker.click();
   }
 
   async activateControlCenter() {
@@ -1939,11 +2036,30 @@ class PaperFlowAutomationPlugin extends Plugin {
       this.settings.runtime.lastControlAction = action;
       this.settings.runtime.lastControlExitCode = result.code;
       this.settings.runtime.lastControlOutput = output.join("\n\n").slice(-16000);
-      const message = result.code === 0
+      let message = result.code === 0
         ? text(`PaperFlow：${action} 完成（${elapsed}s）`, `PaperFlow: ${action} completed (${elapsed}s)`)
         : text(`PaperFlow：${action} 失败，退出码 ${result.code}`, `PaperFlow: ${action} failed with exit code ${result.code}`);
+      let receipt;
+      if (action === "import-web-result" || action === "readpaper-retry") {
+        try { receipt = JSON.parse(result.stdout); } catch { /* CLI diagnostics are in the output panel. */ }
+        if (receipt?.status === "writeback-pending") {
+          message = text(`回复已保存到 Vault。ReadPaper 写回失败：${receipt.readpaper_error}。处理后点击「重试待写回」。`,
+            `Saved in the vault. ReadPaper export failed: ${receipt.readpaper_error}. Resolve the issue and retry pending exports.`);
+        } else if (receipt?.status === "handoff-mismatch") {
+          message = text("回包的论文或服务与提示词不同，请核对。", "The reply identifies a different paper or website.");
+        } else if (Array.isArray(receipt?.pending)) {
+          const first = receipt.pending[0];
+          const detail = first ? [first.paper_uid || first.id, first.provider, first.error].filter(Boolean).join(" · ") : "";
+          message = text(`已补写 ${receipt.completed} 条，待写回 ${receipt.pending.length} 条。`, `Exported ${receipt.completed}, pending ${receipt.pending.length}. `) + detail;
+        } else if (receipt?.paper_uid) {
+          message = text(`已保存 ${receipt.paper_uid} 的回复${receipt.readpaper ? "，并已更新 ReadPaper" : ""}。`,
+            `Saved the reply for ${receipt.paper_uid}${receipt.readpaper ? " and updated ReadPaper" : ""}.`);
+        }
+      }
       this.updateStatus(message);
-      new Notice(message, result.code === 0 ? 5000 : 12000);
+      if (!(payload.checkHandoff && receipt?.status === "handoff-mismatch")) {
+        new Notice(message, result.code === 0 ? 5000 : 12000);
+      }
       return result;
     } catch (error) {
       const message = text(
@@ -2039,6 +2155,7 @@ class PaperFlowAutomationPlugin extends Plugin {
         env: {
           ...process.env,
           PAPERFLOW_VAULT: root,
+          PAPERFLOW_WEB_ANALYSIS_PRODUCER: "gpt-pro",
           PYTHONUTF8: "1"
         }
       });
@@ -2544,22 +2661,7 @@ class PaperFlowControlCenterView extends ItemView {
     setIcon(button, icon);
     button.createSpan({ text: label });
     button.addEventListener("click", () => {
-      if (action === "web-prepare") {
-        const request = payload();
-        const provider = webAnalysisOptions().find(([name]) => name === request.provider)?.[1];
-        if (!String(request.paperUid || "").trim() || !provider) {
-          new Notice(text("请填写 Paper UID 并选择网页 AI。", "Enter a Paper UID and select a web AI."));
-          return;
-        }
-        new PaperFlowConfirmModal(this.app, {
-          title: text(`允许将此论文交给 ${provider}？`, `Allow sharing this paper with ${provider}?`),
-          body: text(`PaperFlow 会为 ${request.paperUid} 暂存 PDF 和提示词，供已登录的网页会话使用。`,
-            `PaperFlow will stage the PDF and prompt for ${request.paperUid} for use in a signed-in web session.`),
-          confirmLabel: text("允许并准备文件", "Allow and stage files"),
-          onConfirm: () => this.plugin.runControlAction(action, { ...request, allowPdfUpload: true })
-        }).open();
-        return;
-      }
+      if (action === "paper-analyze" && payload().provider === "gpt-pro") return this.plugin.importCopiedWebResult();
       if (action === "git-push" || action === "update-apply") {
         const update = action === "update-apply";
         new PaperFlowConfirmModal(this.app, {
@@ -3178,27 +3280,41 @@ class PaperFlowControlCenterView extends ItemView {
       text("分析", "ANALYSIS"),
       text("分析已有论文", "Analyze an imported paper"),
       text(
-        "输入 Paper UID，默认使用已保存的完整分析设置。选择 API 会把提取的论文文本发送到配置的 HTTPS 服务。",
-        "Enter a Paper UID to use the saved full-analysis settings. Choosing the API sends extracted paper text to the configured HTTPS service."
+        "打开论文或 PDF，复制提示词到 Zotero 的 GPT Pro。在 GPT Pro 中用对应网页服务分析并复制回复，即可导入。继续追问后，同一按钮可保存讨论并补入对应章节。",
+        "Open a paper or PDF and copy its prompt to Zotero GPT Pro. Run the selected web service in GPT Pro, then copy and import its reply. Use the same button to save later discussion in the relevant section."
       ),
       "paperflow-card-blue"
     );
+    this.selectInput(body, "webProvider", text("GPT Pro 网页服务", "GPT Pro web service"), WEB_ANALYSIS_PROVIDERS);
+    const handoff = this.buttonRow(body);
+    const prepare = handoff.createEl("button", { cls: "paperflow-action",
+      text: text("复制当前论文的 GPT Pro 提示词", "Copy GPT Pro prompt for current paper") });
+    prepare.addEventListener("click", () => this.plugin.copyWebPrompt(this.control().webProvider));
+    const paste = handoff.createEl("button", { cls: "paperflow-action primary",
+      text: text("导入已复制的 GPT Pro 回复", "Import copied GPT Pro reply") });
+    paste.addEventListener("click", () => this.plugin.importCopiedWebResult());
+    const receive = handoff.createEl("button", { cls: "paperflow-action",
+      text: text("导入 JSON 文件", "Import JSON file") });
+    receive.addEventListener("click", () => this.plugin.pickWebResult());
+    const web = body.createEl("details");
+    web.createEl("summary", { text: text("ReadPaper 仓库与其他分析后端", "ReadPaper repository and other providers") });
     this.textInput(
-      body,
+      web,
       "analyzePaperUid",
       "Paper UID",
       "arxiv:2607.15275"
     );
     this.selectInput(
-      body,
+      web,
       "analyzeProvider",
       text("分析后端", "Analysis provider"),
       [
         ["configured", text("使用已保存设置", "Use saved settings")],
+        ["gpt-pro", text("GPT Pro（导入已复制回复）", "GPT Pro (import copied reply)")],
         ...aiProviderOptions()
       ]
     );
-    const actions = this.buttonRow(body);
+    const actions = this.buttonRow(web);
     this.button(
       actions,
       text("开始分析", "Analyze paper"),
@@ -3216,26 +3332,19 @@ class PaperFlowControlCenterView extends ItemView {
       "activity",
       "status"
     );
-    const web = body.createEl("details");
-    web.createEl("summary", { text: text("网页 AI 与 ReadPaper 仓库", "Web AI and ReadPaper repository") });
-    this.selectInput(web, "webProvider", text("网页 AI / 回传方式", "Web AI / result format"), webAnalysisOptions());
-    const paper = () => ({
-      paperUid: String(this.control().analyzePaperUid || "").trim(), provider: this.control().webProvider
-    });
-    web.createEl("p", { text: text(
-      "将暂存文件交给桌面 Agent。写回带 Edge 任务编号的回包请选择「ChatGPT（已连接的 Edge）」。其他三项使用可存入 ReadPaper 的通用格式。",
-      "Give the staged files to your desktop agent. Choose ChatGPT (attached Edge) for replies with an Edge job ID. The other three choices use the portable ReadPaper format."
-    ) });
-    this.button(this.buttonRow(web), text("准备本篇 PDF 和提示词", "Stage this PDF and prompt"), "file-up", "web-prepare", paper);
-    const result = this.label(web, text("网页回传 JSON 文件路径", "Returned JSON file path")).label.createEl("input");
-    result.type = "text";
-    this.button(this.buttonRow(web), text("校验并写回本篇论文", "Validate and apply to this paper"), "file-check", "web-result",
-      () => ({ ...paper(), resultFile: result.value }));
+    const paper = () => ({ paperUid: String(this.control().analyzePaperUid || "").trim() });
     this.textInput(web, "readpaperRepository", text("本机 ReadPaper 仓库目录", "Local ReadPaper repository"), "",
       { description: text("从目录复制 Paper UID，可把归档 PDF 加入当前库，再导入网页分析。",
         "Copy a Paper UID from the catalog to add the archived PDF to this vault and import its web analysis.") });
     const repo = () => ({ repository: this.control().readpaperRepository, vault: this.plugin.vaultRoot() });
     const actionsRepo = this.buttonRow(web);
+    const writeback = actionsRepo.createEl("button", { cls: "paperflow-action", text: text("将已复制的追问写入本机 ReadPaper", "Save copied follow-up to local ReadPaper") });
+    writeback.addEventListener("click", () => {
+      const repository = String(this.control().readpaperRepository || "").trim();
+      if (!repository) return new Notice(text("先填写本机 ReadPaper 目录。", "Enter the local ReadPaper directory first."));
+      return this.plugin.importCopiedWebResult(repository);
+    });
+    this.button(actionsRepo, text("重试待写回", "Retry pending exports"), "rotate-ccw", "readpaper-retry", repo);
     const sync = actionsRepo.createEl("button", { cls: "paperflow-action", text: text("同步并打开论文目录", "Sync and open paper catalog") });
     sync.addEventListener("click", async () => {
       try {
@@ -3248,7 +3357,7 @@ class PaperFlowControlCenterView extends ItemView {
     this.button(actionsRepo, text("从档案加入这篇论文", "Add this archived paper"), "file-plus", "readpaper-add",
       () => ({ ...paper(), ...repo() }));
     this.button(actionsRepo, text("导入本篇仓库分析", "Import this paper’s repository analysis"), "file-down", "readpaper-import",
-      () => ({ ...paper(), ...repo(), provider: this.control().webProvider === "attached-edge" ? "chatgpt-web" : this.control().webProvider }));
+      () => ({ ...paper(), ...repo(), provider: this.control().webProvider }));
   }
 
   renderAiCard(grid) {
@@ -3263,7 +3372,11 @@ class PaperFlowControlCenterView extends ItemView {
     );
     const pair = body.createDiv({ cls: "paperflow-field-pair" });
     this.selectInput(pair, "aiProfile", "Profile", AI_PROFILE_OPTIONS);
-    this.selectInput(pair, "aiProvider", "Provider", aiProviderOptions());
+    const providers = aiProviderOptions();
+    if (this.control().aiProvider === "chatgpt-web") {
+      providers.unshift(["chatgpt-web", text("旧网页设置（请转到 GPT Pro）", "Legacy web setting (use GPT Pro)")]);
+    }
+    this.selectInput(pair, "aiProvider", "Provider", providers);
     this.textInput(
       body,
       "aiModel",
@@ -3328,12 +3441,6 @@ class PaperFlowControlCenterView extends ItemView {
       "aiReuseFeed",
       text("复用订阅 Feed 分析", "Reuse subscribed Feed analysis")
     );
-    this.toggleInput(
-      body,
-      "chatgptWebUploadApproved",
-      text("允许向 ChatGPT 上传论文 PDF", "Allow PDF upload to ChatGPT"),
-      text("仅上传运行时暂存副本；不保存网页登录凭证", "Only a staged copy is uploaded; web credentials are not stored")
-    );
     const actions = this.buttonRow(body);
     this.button(
       actions,
@@ -3348,8 +3455,7 @@ class PaperFlowControlCenterView extends ItemView {
         reasoningEffort: this.control().aiReasoningEffort,
         fallback: this.control().aiFallback,
         reuseFeed: this.control().aiReuseFeed,
-        reanalyzeWhen: this.control().aiReanalyzeWhen,
-        allowPdfUpload: this.control().chatgptWebUploadApproved
+        reanalyzeWhen: this.control().aiReanalyzeWhen
       }),
       "primary"
     );

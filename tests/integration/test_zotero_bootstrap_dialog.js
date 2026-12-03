@@ -262,7 +262,46 @@ async function testAnalysisQueuesOnlyVerifiedAttachments() {
   console.log("PaperFlow Zotero selected PDF staging tests passed");
 }
 
-testAnalysisQueuesOnlyVerifiedAttachments().catch((error) => {
+async function testSavedReplyRecovery() {
+  let current = "doi:fixture", clipboard = "first reply", reads = 0, requests = [];
+  const ui = { console, TextEncoder, Zotero: { Utilities: { Internal: {
+    getClipboard() { reads++; return clipboard; }
+  } } } };
+  vm.createContext(ui);
+  vm.runInContext(source, ui);
+  ui.loadZoteroApi = () => class {
+    currentReplyPaper() { return current; }
+    paperUid(item) { return item; }
+  };
+  let reason = "workspace-busy";
+  ui.configuredCore = () => ({
+    async importCopiedReply(uid, content, accepted) {
+      requests.push({ uid, content, accepted });
+      if (!reason) return { paper_uid: uid };
+      const error = new Error(reason);
+      error.receipt = { status: reason, provider: "deepseek-web", expected_provider: "chatgpt-web", expected_paper: uid };
+      throw error;
+    }
+  });
+  ui.confirmAction = () => { throw new Error("Unexpected native confirmation"); };
+  let state = await ui.saveCopiedGptProReply();
+  assert.equal(state.label, "重试这份回复");
+  clipboard = "changed clipboard";
+  current = "doi:another-paper";
+  state = await state.resume();
+  assert.match(state.message, /请先回到 doi:fixture/);
+  assert.equal(requests.length, 1);
+  current = "doi:fixture";
+  reason = "handoff-mismatch";
+  state = await state.resume();
+  assert.equal(state.label, "按回包来源保存");
+  reason = "";
+  state = await state.resume();
+  assert.match(state.message, /已保存到 Vault/);
+  assert.equal(reads, 1);
+  assert.deepEqual(requests.at(-1), { uid: current, content: "first reply", accepted: "deepseek-web" });
+}
+Promise.all([testAnalysisQueuesOnlyVerifiedAttachments(), testSavedReplyRecovery()]).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

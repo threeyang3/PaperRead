@@ -21,6 +21,31 @@ def _request(url: str, *, token: str = "", method: str = "GET", body: dict | Non
         return response.status, json.loads(response.read().decode("utf-8"))
 
 
+def test_web_reply_only_marks_lock_contention_as_retryable(tmp_path: Path, monkeypatch) -> None:
+    from paperflow.locking import pipeline_lock
+
+    service = PaperFlowCoreService(tmp_path, port=0)
+
+    def submit(*args):
+        with pipeline_lock(tmp_path):
+            raise RuntimeError("projection failed")
+
+    monkeypatch.setattr(service, "import_gpt_pro_reply", submit)
+    service.start()
+    try:
+        endpoint = service.url + "/zotero/web-result/arxiv%3Apaper"
+        with pipeline_lock(tmp_path), pytest.raises(urllib.error.HTTPError) as busy:
+            _request(endpoint, method="POST", token=service.token, body={})
+        with busy.value as response:
+            assert response.code == 409 and json.load(response)["status"] == "workspace-busy"
+        with pytest.raises(urllib.error.HTTPError) as failed:
+            _request(endpoint, method="POST", token=service.token, body={})
+        with failed.value as response:
+            assert response.code == 409 and json.load(response) == {"ok": False, "error": "projection failed"}
+    finally:
+        service.stop()
+
+
 def test_core_subscription_schedule_routes_require_token(tmp_path: Path) -> None:
     (tmp_path / "data").mkdir()
     (tmp_path / "config.yaml").write_text("scheduler:\n  enabled: true\n", encoding="utf-8")

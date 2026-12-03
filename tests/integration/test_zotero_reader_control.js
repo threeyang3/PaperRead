@@ -42,6 +42,40 @@ async function main() {
 
   const control = new controlSandbox.PaperFlowControlCenter(zotero, { reader });
   assert.equal(control.open(), false, "control center must safely no-op without a Zotero DOM");
+  // Exercise the actual controls without opening any native windows.
+  const elements = [];
+  const docMock = {
+    head: {appendChild() {}}, body: {appendChild() {}}, getElementById: () => null,
+    createElement(tag) {
+      const node = {
+        tag, dataset: {}, style: {}, classList: {add() {}}, handlers: {},
+        append() {}, appendChild() {}, setAttribute(key, value) { this[key] = value; },
+        addEventListener(key, handler) { this.handlers[key] = handler; }
+      };
+      elements.push(node);
+      return node;
+    }
+  };
+  let resumes = 0;
+  const replyControl = new controlSandbox.PaperFlowControlCenter({getMainWindow: () => ({document: docMock})}, {
+    actions: {saveCopiedReply: async () => ({message: "待确认", label: "按回包来源保存",
+      resume: async () => { resumes++; return {message: "已保存"}; }})}
+  });
+  assert.ok(replyControl.open());
+  const saveButton = elements.find(node => node.textContent?.includes("保存已复制"));
+  const dismiss = elements.find(node => node.textContent === "取消");
+  const status = elements.find(node => node.role === "status");
+  assert.ok(dismiss.hidden);
+  saveButton.handlers.click();
+  await new Promise(setImmediate);
+  const accept = elements.find(node => node.textContent === "按回包来源保存");
+  assert.ok(saveButton.hidden && !accept.hidden && !dismiss.hidden);
+  assert.equal(status.textContent, "待确认");
+  accept.handlers.click();
+  await new Promise(setImmediate);
+  assert.equal(resumes, 1);
+  assert.equal(status.textContent, "已保存");
+  assert.ok(!saveButton.hidden && accept.hidden && dismiss.hidden);
   const namespaces = [];
   const namespaceDoc = {
     createElementNS: (namespace, tag) => {

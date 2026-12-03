@@ -7,7 +7,7 @@ reuse analyses already produced in a browser or saved in a ReadPaper archive.
 ## 本机阅读与换机
 
 - 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。网页 AI 回传与 ReadPaper 接入当前随开发预览提供。已有库保留原论文、PDF、分析和私人笔记，在新电脑重新配对两个客户端。[获取正式版或开发预览](docs/getting-started.md#download-paperflow) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
-- 打开 Obsidian 控制中心的 **分析已导入论文 → 网页 AI 与 ReadPaper 仓库**。可打开已有精读和讨论，加入查验过的归档 PDF，或导入 GPT Pro 等生产者已存好的结构化结果。Zotero Reader 与 Obsidian 使用同一篇论文的当前分析。[ReadPaper 目录与论文](docs/readpaper.md) · [网页回传协议及生产者提示词](docs/web-analysis-exchange.md)
+- 在 Obsidian 控制中心的 **分析已有论文** 复制当前论文的提示词，通过 Zotero 的 GPT Pro 在 Edge 分析，再点 **导入已复制的 GPT Pro 回复**。已有结果也可直接选 JSON 文件。展开 **ReadPaper 仓库与其他分析后端** 可打开精读、加入归档 PDF 或导入仓库分析。[ReadPaper 目录与论文](docs/readpaper.md) · [GPT Pro 设置与日常用法](docs/web-analysis-exchange.md)
 - 新的公开论文分析统一写入 **ReadPaper**。在档案根目录按 `paper_uid` 查 `analysis-index.json`，可以找到精读笔记、历史 Feed 分析和网页 AI 结果。日常使用可以关闭 Feed 订阅和发布。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 The application and each Vault are separate:

@@ -44,7 +44,6 @@
     "aiReasoningEffort": "high",
     "aiFallback": false,
     "aiReuseFeed": true,
-    "chatgptWebUploadApproved": false,
     "aiReanalyzeWhen": "identity-changed",
     "sourceName": "community-feed",
     "sourceUrl": "",

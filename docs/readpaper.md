@@ -16,7 +16,7 @@ git clone https://github.com/threeyang3/ReadPaper.git ReadPaper
 
 ## 打开已有精读和讨论
 
-在 Obsidian 控制中心打开 **网页 AI 与 ReadPaper 仓库**，选择本机 checkout 并打开目录。也可以运行下面的命令。
+在 Obsidian 控制中心打开 **ReadPaper 仓库与其他分析后端**，选择本机 checkout 并打开目录。也可以运行下面的命令。
 
 ```text
 paperflow readpaper sync --repository "<ReadPaper checkout>" --vault "<Vault>"
@@ -38,4 +38,6 @@ PaperFlow 使用已有 PDF 建立本机论文和 Paper Hub，保留来源的版�
 
 ## 消费网页分析
 
-生产者可以是具有相应网页和仓库权限的 GPT Pro 插件，也可以是网页会话。目标论文目录下的 `notes/paperflow/<provider>.json` 存放标准回传。阅读端选择同一论文和提供方，点 **导入本篇仓库分析**。PaperFlow 会校验协议、UID、版本、PDF 哈希和模型，再更新本机的当前分析。Zotero 可从同一条目的 PaperFlow 菜单附加当前 AI Markdown。旧档案里的精读和讨论可继续阅读，无须转换。[生产者提示词、三种网页来源与结果协议](web-analysis-exchange.md)
+本地 Edge 网页由 Zotero 的 GPT Pro 调用。日常在 Obsidian 点 **导入已复制的 GPT Pro 回复** 或选择 JSON 文件，论文和来源自动识别。归档和共享结果时，目标论文目录下的 `notes/paperflow/<provider>.json` 存放标准回传。阅读端选择同一论文和提供方，点 **导入本篇仓库分析**。PaperFlow 会校验协议、UID、版本、PDF 哈希和模型，再更新本机的当前分析。Zotero 可从同一条目的 PaperFlow 菜单附加当前 AI Markdown。旧档案里的精读和讨论可继续阅读，无须转换。[生产者提示词、三种网页来源与结果协议](web-analysis-exchange.md)
+
+本机同步过目录或加入过归档论文后，以后导入网页首轮分析时也会自动匹配该档案中的同版本 PDF 和精读。加入归档论文时，PaperFlow 同时复制该论文已收录的 Markdown 精读、历史讨论及配图，并离线提取 PDF 原图。已有论文可再次使用 **从档案加入这篇论文** 补齐这些阅读材料。在 Paper Hub 的 **精读与讨论** 打开资料。后续问答可通过同一个 GPT Pro 回复导入按钮补到当前分析；要同时更新本机 ReadPaper 精读和讨论日志，使用单独的回写按钮。[追问导入与本机回写](web-analysis-exchange.md#图文精读和后续追问)

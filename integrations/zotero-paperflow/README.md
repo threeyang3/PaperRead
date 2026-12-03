@@ -40,13 +40,9 @@ paperflow zotero service token --data-root <core-data-root>
 ```
 
 standalone Core 使用 `data/`、`state/`、`runtime/` 等目录，不会创建或扫描 Obsidian Vault；
-默认使用安全 Mock Provider，也可在 `config.yaml` 中显式选择 Claude、Codex 或 ChatGPT Web。
-外部 Provider 只接收 staged 文本/PDF；ChatGPT Web 还要求 `allow_pdf_upload: true`，
-并使用 Vault 外的专用浏览器配置目录。
-分析、渲染和订阅请求会写入 `state/jobs/*.json`，任务状态可通过“查看状态”菜单或
-认证的 `/jobs`、`/jobs/{job_id}` 读取；Core 重启会恢复仍为 `queued` 的任务。如果
-外部 Provider 不可用、登录、验证码或模型选择失败，会明确拒绝并记录原因，不会伪称分析成功；
-ChatGPT Web 的网页会话仍需要用户在专用浏览器配置中完成首次登录。
+默认使用 Mock Provider，也可在 `config.yaml` 配置 Claude 或 Codex。网页分析由 Zotero 的 GPT Pro 在 Edge 完成。连接 Vault Core 后，可留在 Zotero，在控制中心的「分析」页点击「保存已复制的 GPT Pro 回复到 Vault」。此操作会核对当前 PDF 或所选论文。也可从 Obsidian 导入回复，从条目的 PaperFlow 菜单附加当前 AI Markdown。[网页分析使用方法](../../docs/web-analysis-exchange.md)
+
+分析、渲染和订阅请求会写入 `state/jobs/*.json`。在“查看状态”菜单或认证的 `/jobs`、`/jobs/{job_id}` 可读取任务状态和失败原因。Core 重启会恢复仍为 `queued` 的任务。
 
 standalone 订阅源写在 Core `config.yaml` 的 `subscriptions.sources` 中，例如：
 

@@ -69,14 +69,13 @@ interval, or request an immediate sync. Changes are shared with
   status.
 - **Collect a paper:** add an arXiv ID, DOI, PDF URL, or web URL with priority
   and optional immediate AI analysis.
-- **Analyze a paper:** reanalyze an imported Paper UID using the saved Agent
-  configuration or an explicitly selected provider.
-  Expand **Web AI and ReadPaper repository** to stage a single PDF for a
-  signed-in ChatGPT, Gemini, or DeepSeek web session, or apply the returned
-  JSON. For a job-bound ChatGPT reply from an attached Edge session, select
-  **ChatGPT (attached Edge)** for preparation and return. The same panel opens the local ReadPaper catalog, imports an archived
-  PDF by UID, and consumes a result already saved by the selected provider.
-- **Agent settings:** choose the profile, Codex/Claude/ChatGPT Web/OpenAI-compatible API/Mock provider, model,
+- **Analyze an imported paper:** open the paper or PDF, select a web service,
+  and copy the prompt for Zotero GPT Pro. Run the analysis in Zotero using Edge.
+  Click **Import copied GPT Pro reply** or **Import JSON file** to apply the result.
+  PaperFlow reads the paper and provider from the reply and checks the local PDF.
+  Expand **ReadPaper repository and other providers** to use the catalog,
+  import archived content or run another analysis backend by UID.
+- **Agent settings:** choose the profile, Codex/Claude/OpenAI-compatible API/Mock provider, model,
   Codex reasoning effort, timeout, fallback, Feed-analysis reuse, and
   reanalysis policy. Saving is one atomic backend operation and never reads or
   stores AI credentials.

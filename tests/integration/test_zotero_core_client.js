@@ -88,10 +88,35 @@ async function main() {
   assert.match(requests[16].url, /subscriptions\/inbox\/arxiv%3A2504\.16054$/);
   assert.match(requests[17].url, /subscriptions\/status$/);
   assert.match(requests[18].url, /subscriptions\/inbox\/decision$/);
+  await client.importCopiedReply("doi:10.0/paper", "copyable GPT Pro reply");
+  assert.match(requests.at(-1).url, /web-result\/doi%3A10.0%2Fpaper$/);
+  assert.equal(requests.at(-1).options.body, "copyable GPT Pro reply");
+  assert.equal(requests.at(-1).options.headers.Authorization, `Bearer ${token}`);
   assert.throws(() => new sandbox.PaperFlowCoreClient("https://example.com", token), /loopback/);
   assert.throws(() => client.setToken("short"), /invalid/);
   const noToken = new sandbox.PaperFlowCoreClient();
   await assert.rejects(() => noToken.itemStatus("ABCD1234"), /not configured/);
+
+  const delays = [];
+  const sent = [];
+  let busy = 2;
+  sandbox.setTimeout = (fn, ms) => { delays.push(ms); fn(); };
+  const originalFetch = sandbox.fetch;
+  sandbox.fetch = async (url, options) => {
+    sent.push([url, options.body]);
+    if (busy-- > 0) return { ok: false, status: 409, json: async () => ({status: "workspace-busy"}) };
+    return { ok: true, status: 200, json: async () => ({ paper_uid: "doi:paper" }) };
+  };
+  await client.importCopiedReply("doi:paper", "original", "gemini-web");
+  assert.deepEqual(delays, [300, 900]);
+  assert.ok(sent.every(([url, body]) => url.endsWith("doi%3Apaper?accept_provider=gemini-web") && body === "original"));
+  busy = 10;
+  await assert.rejects(() => client.importCopiedReply("doi:paper", "original"), /409/);
+  assert.deepEqual(delays.slice(2), [300, 900, 1800]);
+  sandbox.fetch = async () => ({ ok: false, status: 409, json: async () => ({status: "handoff-mismatch"}) });
+  await assert.rejects(() => client.importCopiedReply("doi:paper", "original"), /409/);
+  assert.equal(delays.length, 5);
+  sandbox.fetch = originalFetch;
 
   const refreshRequests = [];
   let protectedCalls = 0;

@@ -200,13 +200,48 @@ class PaperFlowControlCenter {
         this._button(doc, "导入并分析", () => this.actions.analyze?.()),
       ]),
     );
+    const replyStatus = this._html(doc, "p");
+    replyStatus.setAttribute("role", "status");
+    let resume = null;
+    const saveReply = this._button(doc, "保存已复制的 GPT Pro 回复到 Vault", () => save(this.actions.saveCopiedReply));
+    const retryReply = this._button(doc, "", () => { if (resume) return save(resume); });
+    const dismissReply = this._button(doc, "取消", () => {
+      resume = null;
+      retryReply.hidden = dismissReply.hidden = true;
+      saveReply.hidden = false;
+      replyStatus.textContent = "已取消保存。";
+    });
+    retryReply.hidden = dismissReply.hidden = true;
+    async function save(action) {
+      if (saveReply.disabled) return;
+      saveReply.disabled = true;
+      resume = null;
+      retryReply.hidden = dismissReply.hidden = true;
+      replyStatus.textContent = "正在保存…";
+      try {
+        const result = await action();
+        replyStatus.textContent = result.message;
+        resume = result.resume;
+        if (resume) {
+          retryReply.textContent = result.label;
+          retryReply.hidden = dismissReply.hidden = false;
+        }
+      } catch (error) {
+        replyStatus.textContent = `保存未完成 · ${error.message || error}`;
+      } finally {
+        saveReply.hidden = Boolean(resume);
+        saveReply.disabled = false;
+      }
+    }
     panels.get("analysis").append(
       this._card(doc, "AI 分析", "可发起分析，也可将 ReadPaper 中已有的分析附加到选中的 Zotero 条目。", [
         this._button(doc, "分析当前条目", () => this.actions.analyze?.()),
+        saveReply,
         this._button(doc, "附加 AI Markdown", () => this.actions.attachAiMarkdown?.()),
         this._button(doc, "刷新分析状态", () => this.refresh()),
       ]),
     );
+    panels.get("analysis").append(replyStatus, retryReply, dismissReply);
     panels.get("reading").append(readerCard);
     panels.get("subscriptions").append(
       this._card(doc, "订阅 Inbox", "同步可信来源并确认是否导入 Zotero。", [
