@@ -11,6 +11,7 @@ class PaperFlowZoteroUi {
     this.openControlCenter = options.openControlCenter || null;
     this.statusProvider = options.statusProvider || null;
     this.eventPublisher = options.eventPublisher || null;
+    this.isArchiveWrite = options.isArchiveWrite || (() => false);
     this.annotationProvider = options.annotationProvider || null;
     this.collectionName = options.collectionName || "PaperFlow";
     this.analysisProfile = options.analysisProfile || "";
@@ -284,15 +285,15 @@ class PaperFlowZoteroUi {
       const normalized = String(key);
       const previous = this.status.get(normalized) || {};
       this.status.set(normalized, { ...previous, sync: "待同步", updated_at: new Date().toISOString() });
-      this.pending.set(normalized, Date.now());
+      this.pending.set(normalized, this.pending.get(normalized) || !this.isArchiveWrite(key));
     }
     if (this.timer) return;
     this.timer = setTimeout(async () => {
-      const keysToRefresh = [...this.pending.keys()];
+      const keysToRefresh = [...this.pending];
       this.pending.clear();
       this.timer = null;
-      for (const key of keysToRefresh) {
-        if (this.eventPublisher) {
+      for (const [key, publish] of keysToRefresh) {
+        if (publish && this.eventPublisher) {
           try {
             await this.eventPublisher(key, {
               collectionName: this.collectionName,

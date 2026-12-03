@@ -192,6 +192,10 @@ class PaperFlowCoreClient {
     return value;
   }
 
+  readpaperSync() {
+    return this._request("GET", "/zotero/readpaper-sync");
+  }
+
   getPaper(paperUid) {
     return this._request("GET", `/papers/${encodeURIComponent(String(paperUid || ""))}`);
   }

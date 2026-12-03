@@ -804,6 +804,13 @@ function controlCommands(action, payload = {}) {
     case "readpaper-sync":
       return [["readpaper", "sync", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
         "--vault", cleanText(payload.vault, "Vault", 4096)]];
+    case "readpaper-auto-enable":
+      return [["readpaper", "auto-sync", "enable", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
+        "--provider", webProviderName(payload.provider), "--vault", cleanText(payload.vault, "Vault", 4096)]];
+    case "readpaper-auto-pause":
+    case "readpaper-auto-status":
+      return [["readpaper", "auto-sync", action === "readpaper-auto-pause" ? "pause" : "status",
+        "--vault", cleanText(payload.vault, "Vault", 4096)]];
     case "readpaper-add":
       return [["readpaper", "add-paper", cleanText(payload.paperUid, "Paper UID", 300),
         "--repository", cleanText(payload.repository, "ReadPaper", 4096), "--vault", cleanText(payload.vault, "Vault", 4096)]];
@@ -2055,6 +2062,17 @@ class PaperFlowAutomationPlugin extends Plugin {
           message = text(`已保存 ${receipt.paper_uid} 的回复${receipt.readpaper ? "，并已更新 ReadPaper" : ""}。`,
             `Saved the reply for ${receipt.paper_uid}${receipt.readpaper ? " and updated ReadPaper" : ""}.`);
         }
+      }
+      if (action.startsWith("readpaper-auto-") && result.code === 0) {
+        const state = JSON.parse(result.stdout);
+        const count = Object.keys(state.papers || {}).length;
+        const checked = state.checked_at && new Date(state.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+        const problem = Object.values(state.errors || {})[0] || (state.git?.startsWith("local-cache:") ? state.git : "");
+        message = !state.enabled ? text("ReadPaper 自动同步已暂停。", "ReadPaper auto-sync paused.")
+          : problem ? text(`上次检查有问题：${problem}`, `Last check reported: ${problem}`)
+          : !state.checked_at ? text("自动同步已开启，等待此 Vault 的 Core 运行。", "Auto-sync enabled, waiting for this vault’s Core.")
+          : text(`上次检查 ${checked}，已同步 ${count} 篇归档论文。`, `Checked ${checked} (Beijing), synced ${count} archived papers.`);
+        if (state.enabled && state.git === "local-changes") message += text(" 仓库有本地改动，本轮使用本地内容。", " Local changes present, using the local checkout.");
       }
       this.updateStatus(message);
       if (!(payload.checkHandoff && receipt?.status === "handoff-mismatch")) {
@@ -3338,6 +3356,10 @@ class PaperFlowControlCenterView extends ItemView {
         "Copy a Paper UID from the catalog to add the archived PDF to this vault and import its web analysis.") });
     const repo = () => ({ repository: this.control().readpaperRepository, vault: this.plugin.vaultRoot() });
     const actionsRepo = this.buttonRow(web);
+    this.button(actionsRepo, text("开启归档 PDF 和解读自动同步", "Auto-sync archived PDFs and reading materials"), "refresh-cw", "readpaper-auto-enable",
+      () => ({ ...repo(), provider: this.control().webProvider }));
+    this.button(actionsRepo, text("暂停自动同步", "Pause auto-sync"), "pause", "readpaper-auto-pause", repo);
+    this.button(actionsRepo, text("查看自动同步状态", "View auto-sync status"), "activity", "readpaper-auto-status", repo);
     const writeback = actionsRepo.createEl("button", { cls: "paperflow-action", text: text("将已复制的追问写入本机 ReadPaper", "Save copied follow-up to local ReadPaper") });
     writeback.addEventListener("click", () => {
       const repository = String(this.control().readpaperRepository || "").trim();

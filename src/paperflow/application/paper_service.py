@@ -12,6 +12,7 @@ from paperflow.ai.edge_handoff import (
     prepare_edge_analysis,
 )
 from paperflow.ai.web_exchange import load_web_result, prepare_web_exchange
+from paperflow.clock import parse_aware_datetime
 from paperflow.config import Config, ensure_layout, load_config
 from paperflow.data.user_store import (
     merge_user_data,
@@ -273,7 +274,8 @@ class PaperApplicationService:
         }
 
     def import_web_result(
-        self, paper_uid: str | None, result_path: Path | dict[str, Any], *, expected_provider: str | None = None
+        self, paper_uid: str | None, result_path: Path | dict[str, Any], *,
+        expected_provider: str | None = None, preserve_newer: bool = False,
     ) -> OperationResult:
         if self.config.workspace is None:
             raise ValueError("Web analysis exchange requires a PaperFlow Workspace")
@@ -281,6 +283,12 @@ class PaperApplicationService:
             provider, captured = load_web_result(self.config.root, paper_uid, result_path)
             if expected_provider is not None and expected_provider != provider:
                 raise ValueError("Web result provider does not match the selected repository file")
+            if preserve_newer:
+                uid = captured.pdf.paper_uid
+                record = json.loads(self._record_path(uid).read_bytes())
+                current = record.get("ai_analyzed_at")
+                if current and parse_aware_datetime(current) > parse_aware_datetime(captured.analyzed_at):
+                    return OperationResult("newer-local-analysis", uid, artifacts={"record": record})
             from paperflow.readpaper import attach_known_reading
 
             attach_known_reading(self.config.root, captured.pdf)

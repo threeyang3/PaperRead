@@ -337,6 +337,10 @@ async function main() {
     assert.throws(() => controlCommands("web-prepare", payload));
     assert.deepEqual(controlCommands("web-prepare", { ...payload, allowPdfUpload: true }),
       [["paper", "analyze", uid, "--web-prepare", provider, "--allow-pdf-upload", "--gpt-pro"]]);
+    assert.deepEqual(controlCommands("readpaper-auto-enable", payload),
+      [["readpaper", "auto-sync", "enable", "--repository", repository, "--provider", provider, "--vault", fixtureVaultRoot]]);
+    assert.deepEqual(controlCommands("readpaper-auto-pause", payload), [["readpaper", "auto-sync", "pause", "--vault", fixtureVaultRoot]]);
+    assert.deepEqual(controlCommands("readpaper-auto-status", payload), [["readpaper", "auto-sync", "status", "--vault", fixtureVaultRoot]]);
     assert.deepEqual(controlCommands("readpaper-import", payload),
       [["readpaper", "import-analysis", uid, "--provider", provider, "--repository", repository, "--vault", fixtureVaultRoot]]);
   }

@@ -2292,6 +2292,25 @@ def readpaper_retry_writebacks(
         raise typer.Exit(1)
 
 
+@readpaper_app.command("auto-sync")
+def readpaper_auto_sync(
+    action: Annotated[str, typer.Argument()] = "status",
+    repository: Annotated[Path | None, typer.Option("--repository", file_okay=False)] = None,
+    provider: Annotated[str, typer.Option("--provider")] = "chatgpt-web",
+    vault: Annotated[Path | None, typer.Option("--vault")] = None,
+):
+    """Enable, pause or inspect the Vault Core's ReadPaper synchronization."""
+    from paperflow.readpaper_sync import configure, status
+
+    root = resolve_vault_root(vault)
+    if action == "status":
+        _echo_json(status(root))
+    elif action in {"enable", "pause"}:
+        _echo_json(configure(root, repository, provider, enabled=action == "enable"))
+    else:
+        raise typer.BadParameter("Use enable, pause or status")
+
+
 @readpaper_app.command("sync")
 def readpaper_sync(
     repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),

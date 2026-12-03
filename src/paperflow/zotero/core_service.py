@@ -327,6 +327,12 @@ class _Handler(BaseHTTPRequestHandler):
                 paper_uid = unquote(path.removeprefix("/zotero/pdf/"))
                 self._send_pdf(self.core.paper_pdf(paper_uid))
                 return
+            if path == "/zotero/readpaper-sync":
+                from paperflow.readpaper_sync import status as readpaper_status
+
+                state = readpaper_status(self.core.root)
+                self._send(200, {key: state.get(key) for key in ("enabled", "id", "papers")})
+                return
             if path.startswith("/zotero/markdown/"):
                 paper_uid = unquote(path.removeprefix("/zotero/markdown/"))
                 item_key = parse_qs(parsed.query).get("item_key", [""])[0]
@@ -1090,7 +1096,8 @@ class PaperFlowCoreService:
         if wait and self.worker and self.worker is not threading.current_thread():
             timeout = None if timeout_seconds is None else max(0.0, float(timeout_seconds))
             self.worker.join(timeout=timeout)
-        if self.worker and self.worker.is_alive():
+        if ((self.worker and self.worker.is_alive()) or
+                (self.scheduler_thread and self.scheduler_thread.is_alive())):
             # Python threads cannot be force-killed safely. `force` is kept in
             # the API so callers can explicitly learn that process exit is
             # required without the service claiming a false stopped state.
@@ -2093,9 +2100,17 @@ class PaperFlowCoreService:
         }
 
     def _start_scheduler(self) -> None:
+        from paperflow.readpaper_sync import refresh
+
         def loop() -> None:
             while not self.worker_stop.is_set():
                 self.scheduler.tick()
+                try:
+                    refresh(self.root)
+                except LockBusyError:
+                    pass
+                except Exception as exc:
+                    self.scheduler.status["readpaper_error"] = str(exc)
                 if self.worker_stop.wait(20):
                     break
         self.scheduler_thread = threading.Thread(target=loop, name="paperflow-scheduler", daemon=True)

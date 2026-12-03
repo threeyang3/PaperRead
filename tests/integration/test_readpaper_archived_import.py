@@ -347,3 +347,75 @@ def test_old_version_queue_recovers_independently_of_a_bad_entry(archived):
     notes = (repo / entry["metadata_path"]).parent / "notes"
     assert all((notes / file).read_text().count(packet["answer"]) == 1 for file in ("explainer.zh-CN.md", "dialogue.md"))
     assert retry_writebacks(service.config, repo)["completed"] == 0
+
+
+def test_auto_sync_pulls_new_reading_preserves_edits_and_resumes(archived, tmp_path):
+    import subprocess
+    from paperflow.readpaper_sync import configure, refresh, status
+    from paperflow.zotero.core_service import PaperFlowCoreService
+
+    upstream, vault, entry = archived
+
+    def git(repo, *args):
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            capture_output=True,
+            check=True,
+        )
+
+    folder = upstream / "papers/archived/notes"
+    folder.mkdir()
+    explainer = folder / "explainer.zh-CN.md"
+    explainer.write_text("# Reading v1")
+    entry["notes"] = [explainer.relative_to(upstream).as_posix()]
+    atomic_json(upstream / "catalog.json", {"schema_version": 1, "papers": [entry]})
+    git(upstream, "init", "-b", "main")
+    git(upstream, "add", ".")
+    git(upstream, "commit", "-m", "initial")
+    checkout = tmp_path / "client"
+    git(tmp_path, "clone", str(upstream), str(checkout))
+    refresh(vault)
+    assert status(vault) == {"enabled": False, "papers": {}}
+    configure(vault, checkout, "chatgpt-web", enabled=True)
+    refresh(vault)
+    initial = status(vault)
+    assert initial["git"] == "up-to-date" and initial["errors"] == {}
+    assert initial["papers"][UID]["pdf_sha256"] == entry["pdf_sha256"]
+    core = PaperFlowCoreService(vault)
+    markdown = core.ai_markdown(UID)["content_sha256"]
+    private = vault / PaperApplicationService(vault).inspect(UID)["user_note"]["path"]
+    private.write_text("private annotation")
+    explainer.write_text("# Reading v2")
+    git(upstream, "commit", "-am", "update reading without changing catalog")
+    refresh(vault)
+    assert status(vault) == initial
+    refresh(vault, force=True)
+    assert status(vault)["revision"] != initial["revision"]
+    assert core.ai_markdown(UID)["content_sha256"] != markdown
+    assert private.read_text() == "private annotation"
+    assert any(p.read_text() == "# Reading v2" for p in vault.rglob("explainer.zh-CN.md"))
+    local_note = checkout / entry["notes"][0]
+    local_note.write_text("# unpublished local discussion")
+    refresh(vault, force=True)
+    assert status(vault)["git"] == "local-changes"
+    assert local_note.read_text() == "# unpublished local discussion"
+    configure(vault, None, "", enabled=False)
+    refresh(vault, force=True)
+    assert not status(vault)["enabled"]
+    git(checkout, "restore", ".")
+    upstream.rename(tmp_path / "offline")
+    configure(vault, checkout, "chatgpt-web", enabled=True)
+    refresh(vault, force=True)
+    assert status(vault)["git"].startswith("local-cache:")
+    assert UID in status(vault)["papers"] and private.read_text() == "private annotation"

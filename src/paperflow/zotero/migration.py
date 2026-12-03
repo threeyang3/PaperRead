@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from paperflow.paths.templates import safe_component
+from paperflow.sources.url_parser import DOI_RE
 from paperflow.utils import atomic_json, iso_beijing
 from paperflow.zotero.mapping_index import rebuild_mapping_index
 from paperflow.zotero.mapping import match_record
@@ -114,7 +115,11 @@ def ingest_plugin_results(root: Path, results: dict[str, Any]) -> dict[str, Any]
             continue
         paper_uid = str(item.get("paper_uid") or "").strip()
         zotero_key = str(item.get("item_key") or "").strip()
-        if not paper_uid or not zotero_key or any(char in paper_uid + zotero_key for char in "\\/\x00"):
+        doi = paper_uid.removeprefix("doi:")
+        match = DOI_RE.fullmatch(doi) if paper_uid.startswith("doi:") else None
+        valid_slash = match and match["doi"] == doi
+        if (not paper_uid or not zotero_key or any(char in zotero_key for char in "\\/\x00")
+                or any(char in paper_uid for char in "\\\x00") or ("/" in paper_uid and not valid_slash)):
             rejected.append({"paper_uid": paper_uid, "reason": "missing-or-invalid-identity"})
             continue
         attachments = []
@@ -151,6 +156,9 @@ def ingest_plugin_results(root: Path, results: dict[str, Any]) -> dict[str, Any]
         }
         mapping_root = root / "data/connectors/zotero/mappings" if (root / "data").is_dir() and not (root / ".paperflow").exists() else root / ".paperflow/data/connectors/zotero/mappings"
         path = mapping_root / f"{safe_component(paper_uid.replace(':', '_'))}.json"
+        if path.is_file() and json.loads(path.read_bytes()).get("paper_uid") != paper_uid:
+            rejected.append({"paper_uid": paper_uid, "reason": "mapping-filename-conflict"})
+            continue
         atomic_json(path, mapping)
         written.append(path.relative_to(root).as_posix())
     if written:

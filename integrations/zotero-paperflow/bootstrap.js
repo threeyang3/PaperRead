@@ -5,6 +5,9 @@
 const observers = [];
 const annotationTimers = new Map();
 const projectionTimers = new Map();
+let cancelArchiveTimer = null;
+let archiveGeneration = 0;
+const archiveWrites = new Set();
 let menuItem = null;
 let collectionMenuItem = null;
 let migrateMenuItem = null;
@@ -813,6 +816,79 @@ async function syncMigrationSnapshot() {
   }
 }
 
+async function syncArchivePapers(client, api, active = () => true) {
+  const state = await client.readpaperSync();
+  if (!active()) return;
+  const papers = Object.entries(state.enabled ? state.papers || {} : {});
+  if (!papers.length) return;
+  const pref = "extensions.paperflow-zotero.archiveReceipts";
+  let receipts;
+  try { receipts = JSON.parse(prefGet(pref, "{}")); } catch (_error) {}
+  if (receipts?.id !== state.id || !receipts?.papers) receipts = { id: state.id, papers: {} };
+  for (const [uid, source] of papers) {
+    if (!active()) break;
+    try {
+      const old = receipts.papers[uid] || {};
+      let item = old.key && await api.findItemByKey(old.key);
+      if (item?.deleted) continue;
+      if (!item || api.paperUid(item) !== uid || old.pdf !== source.pdf_sha256) {
+        const { paper } = await client.getPaper(uid);
+        if (paper?.paper_uid !== uid) throw new Error("Core paper identity changed");
+        const pdf = await client.paperPdf(uid);
+        if (pdf.sha256 !== source.pdf_sha256) throw new Error("Core PDF differs from archive");
+        if (!active()) break;
+        archiveWrites.add(uid);
+        item = (await api.createBibliographicItem(paper, "PaperFlow")).item;
+        if (api.paperUid(item) !== uid) throw new Error("Zotero paper identity differs from archive");
+        await api.attachStoredPdf(item, pdf.bytes, { filename: pdf.filename, sha256: pdf.sha256 });
+      }
+      const rendered = await client.aiMarkdown(uid, item.key);
+      if (!rendered.content || !rendered.content_sha256 || rendered.paper_uid !== uid) {
+        throw new Error("Missing Markdown for archive paper");
+      }
+      if (!active()) break;
+      if (old.key === item.key && old.pdf === source.pdf_sha256 && old.markdown === rendered.content_sha256) continue;
+      archiveWrites.add(uid);
+      await api.attachAiMarkdown(item, rendered.content, { filename: rendered.filename, sha256: rendered.content_sha256 });
+      const snapshot = await api.migrationSnapshot([item], "PaperFlow");
+      const result = await client.migrationResults(snapshot);
+      if (result.mappings?.length !== 1 || result.rejected?.length) throw new Error("Core rejected paper mapping");
+      receipts.papers[uid] = { key: item.key, pdf: source.pdf_sha256, markdown: rendered.content_sha256 };
+      prefSet(pref, JSON.stringify(receipts));
+    } catch (error) {
+      Zotero.debug?.(`PaperFlow ReadPaper sync (${uid}): ${error}`);
+    } finally {
+      archiveWrites.delete(uid);
+    }
+  }
+}
+
+function startArchivePolling() {
+  const timers = typeof setTimeout === "function" && typeof clearTimeout === "function"
+    ? { setTimeout, clearTimeout }
+    : globalThis.ChromeUtils?.importESModule?.("resource://gre/modules/Timer.sys.mjs");
+  if (!timers?.setTimeout) return;
+  let timer;
+  cancelArchiveTimer = () => timers.clearTimeout(timer);
+  const generation = ++archiveGeneration;
+  const active = () => generation === archiveGeneration;
+  const poll = async () => {
+    if (!active()) return;
+    try {
+      const client = coreClient;
+      if (client && (client.token || client.pairingSecret)) {
+        const Api = loadZoteroApi();
+        if (Api) await syncArchivePapers(client, new Api(Zotero), () => active() && client === coreClient);
+      }
+    } catch (error) {
+      Zotero.debug?.(`PaperFlow ReadPaper Core unavailable: ${error}`);
+    } finally {
+      if (active()) timer = timers.setTimeout(poll, 60_000);
+    }
+  };
+  timer = timers.setTimeout(poll, 5_000);
+}
+
 async function importPaperFromCore() {
   if (!coreClient) coreClient = configuredCore();
   const Api = loadZoteroApi();
@@ -1080,6 +1156,7 @@ function startup(data = {}) {
   for (const win of Zotero.getMainWindows?.() || [Zotero.getMainWindow?.()]) addToolsMenu(win);
   addMenuItem();
   coreClient = configuredCore();
+  startArchivePolling();
   const Reader = loadZoteroReader();
   if (Reader) {
     readerIntegration = new Reader(Zotero, {
@@ -1105,6 +1182,13 @@ function startup(data = {}) {
       debounceMs: Number(prefGet("extensions.paperflow-zotero.eventDebounceMs", "10000")),
       analysisProfile: prefGet("extensions.paperflow-zotero.analysisProfile", "full_analysis"),
       eventPublisher: (itemKey, options) => publishZoteroEvent(itemKey, options),
+      isArchiveWrite: (id) => {
+        if (!archiveWrites.size) return false;
+        const Api = loadZoteroApi();
+        const item = Zotero.Items?.get?.(id);
+        const parent = item?.parentItem || item;
+        return Boolean(Api && parent && archiveWrites.has(new Api(Zotero).paperUid(parent)));
+      },
     });
     zoteroUi.start();
   }
@@ -1128,6 +1212,10 @@ function startup(data = {}) {
 }
 
 function shutdown() {
+  archiveGeneration++;
+  cancelArchiveTimer?.();
+  cancelArchiveTimer = null;
+  archiveWrites.clear();
   for (const timer of annotationTimers.values()) clearTimeout(timer);
   annotationTimers.clear();
   for (const timer of projectionTimers.values()) clearTimeout(timer);
