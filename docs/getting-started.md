@@ -1,6 +1,8 @@
 # Getting started
 
-## 图形安装（1.7.0 本地预览）
+## 图形安装（1.7.0）
+
+[下载桌面安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.0/PaperFlow-Offline-Installer-1.7.0.zip)
 
 准备 Obsidian Desktop 并至少启动一次 Zotero。首次安装请保持联网。安装器按平台自动下载并校验专用 Python 和 Git，存入当前用户的 PaperFlow 目录。以后打开客户端或再次安装时会复用。
 
@@ -19,19 +21,14 @@ maintainers, see [PaperFlow 用户与维护者指南](维护者与用户指南.m
 
 ## Download PaperFlow
 
-Download `PaperFlow-Offline-Installer-1.6.0.zip` and `SHA256SUMS` from the
-PaperFlow 1.6.0 release. Verify the ZIP against its checksum, then extract the
-whole bundle. Install Core from the wheel beside the installer script and
-the matching Obsidian and Zotero plugins from `clients/`.
-[GitHub Releases](https://github.com/threeyang3/PaperRead/releases) · [Windows](installation/windows.md) · [macOS](installation/macos.md) · [Linux](installation/linux.md)
+Download `PaperFlow-Offline-Installer-1.7.0.zip` and `SHA256SUMS`, verify
+the ZIP, then extract the entire bundle. Open the installer for your platform and
+select your vault. [Release and checksums](https://github.com/threeyang3/PaperRead/releases/tag/v1.7.0) · [Windows](installation/windows.md) · [macOS](installation/macos.md) · [Linux](installation/linux.md)
 
 ## Initialize a Vault
 
-PaperFlow 1.6.0 supports initialization from Obsidian's PaperFlow
-first-run wizard. Install Python/Core separately, open the intended Vault, enable
-the plugin, review its initialization preview, and follow the connection step.
-New Vaults leave automation disabled. The frontend plugins do not bundle the
-runtime. See [Windows installation](installation/windows.md) for setup and scope.
+The desktop installer initializes the selected directory. Open it as a vault in
+Obsidian and restart Zotero. If you installed Core manually, you can use the CLI.
 
 ```powershell
 $vault = "D:/Obsidian/MyResearch"

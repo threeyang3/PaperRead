@@ -6,7 +6,7 @@ ReadPaper 是新公开分析的统一存放位置。它用 `paper_uid` 关联目
 git clone https://github.com/threeyang3/ReadPaper.git ReadPaper
 ```
 
-本地 1.7.0 预览支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local:`。手稿可以只有题名。在 Zotero 建立书目条目后，PaperFlow 首次使用它时会自动编号。已绑定的编号可在条目「其他（Extra）」的 `PaperFlow UID` 行查看。归档时将完整值填入 ReadPaper 的 `metadata.json` 的 `id`；Obsidian 论文笔记属性和精读、讨论索引都用同一个 `paper_uid`。后来补齐 DOI 或上传新版 PDF 时继续沿用原编号。
+PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local:`。手稿可以只有题名。在 Zotero 建立书目条目后，PaperFlow 首次使用它时会自动编号。已绑定的编号可在条目「其他（Extra）」的 `PaperFlow UID` 行查看。归档时将完整值填入 ReadPaper 的 `metadata.json` 的 `id`；Obsidian 论文笔记属性和精读、讨论索引都用同一个 `paper_uid`。后来补齐 DOI 或上传新版 PDF 时继续沿用原编号。
 
 ## 自动同步到 Obsidian 和 Zotero
 
