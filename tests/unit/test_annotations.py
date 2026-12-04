@@ -17,6 +17,7 @@ from paperflow.annotations.reanchor import reanchor_quote
 from paperflow.annotations.service import AnnotationService
 from paperflow.annotations.store import AnnotationStore
 from paperflow.cli import app
+from paperflow.obsidian.frontmatter import read_note
 from paperflow.workspace import WorkspaceSettings, default_workspace_dict, init_workspace
 from paperflow.zotero.core_service import PaperFlowCoreService
 
@@ -49,20 +50,65 @@ def test_reader_mirror_updates_obsidian_index_and_preserves_private_annotations(
              "comment": "PaperFlow 同步测试 [[untrusted]] <script>"}
     service.mirror_annotation(event)
     body = target.read_text(encoding="utf-8")
+    assert read_note(target)[0]["annotation_count"] == 2
     assert "PaperFlow 同步测试" in body and "Reader quote" in body
     assert "zotero://select/library/items/ITEM0001" in body
     assert "[[untrusted]]" not in body and "<script>" not in body
     assert "我的个人笔记" in body and "ann-test" in body
     event["comment"] = "修改后的评论"
     service.mirror_annotation(event)
+    assert read_note(target)[0]["annotation_count"] == 2
     assert "修改后的评论" in target.read_text(encoding="utf-8")
     assert "PaperFlow 同步测试" not in target.read_text(encoding="utf-8")
     service.mirror_annotation({"event": "delete", "annotation_id": "TEST0001"})
     body = target.read_text(encoding="utf-8")
+    assert read_note(target)[0]["annotation_count"] == 1
+    assert "暂无标注" not in body
     assert "TEST0001" not in body and "我的个人笔记" in body and "ann-test" in body
     assert (tmp_path / saved["markdown"]).read_bytes() == original
     mirror = tmp_path / ".paperflow/data/annotations/zotero/arxiv-2607.00001/TEST0001.json"
     assert json.loads(mirror.read_text(encoding="utf-8"))["deleted"] is True
+
+
+def test_reader_only_index_rebuild_and_last_deletion(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    uid = "doi:10.1000/reader"
+    service = PaperFlowCoreService(tmp_path, port=0)
+    event = {"paper_uid": uid, "annotation_id": "QUOTE001", "parent_item_key": "ITEM0001",
+             "page": "1", "text": "Quoted passage", "comment": "Reader comment"}
+    service.mirror_annotation(event)
+    index = tmp_path / "60 Annotations/doi_10.1000_reader/index.md"
+    metadata, body = read_note(index)
+    assert metadata["annotation_count"] == 1
+    assert "暂无标注" not in body and "Reader comment" in body
+
+    # An existing 1.7.0 page should repair even without another Reader event.
+    before = index.read_text(encoding="utf-8").replace("annotation_count: 1", "annotation_count: 0")
+    before = before.replace("## Zotero Reader", "- 暂无标注 / No annotations yet.\n\n## Zotero Reader")
+    index.write_text(before + "\n我的阅读笔记\n", encoding="utf-8")
+    runner = CliRunner()
+    args = ["workspace", "rebuild-annotation-index", "--vault", str(tmp_path)]
+    preview = runner.invoke(app, [*args, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    report = json.loads(preview.stdout)
+    assert report["annotations"] == report["paper_indexes"][0]["annotations"] == 1
+    assert report["entries"] == []  # Reader mirrors stay out of the private Markdown index.
+    assert read_note(index)[0]["annotation_count"] == 0
+    applied = runner.invoke(app, [*args, "--apply"])
+    assert applied.exit_code == 0, applied.output
+    metadata, body = read_note(index)
+    assert metadata["annotation_count"] == 1
+    assert "暂无标注" not in body and "我的阅读笔记" in body
+    assert body.count("### Zotero") == 1
+
+    service.mirror_annotation({**event, "annotation_id": "QUOTE002", "text": "Second passage"})
+    assert read_note(index)[0]["annotation_count"] == 2
+    for key in ("QUOTE001", "QUOTE002"):
+        service.mirror_annotation({"event": "delete", "annotation_id": key})
+    metadata, body = read_note(index)
+    assert metadata["annotation_count"] == 0
+    assert "暂无标注" in body and "Zotero Reader" not in body
+    assert "我的阅读笔记" in body
 
 
 def _pdf(vault: Path, version: int = 1) -> Path:

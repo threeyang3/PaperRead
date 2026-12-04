@@ -248,7 +248,7 @@ func run(args []string) error {
 		return fmt.Errorf("安装未完成。%s\n日志：%s\n可重新双击安装器继续。", reason, log.Name())
 	}
 	if len(args) == 0 {
-		msg := "已安装到 " + vault + "。\n在 Obsidian 打开此目录，并按提示信任插件。重新打开 Zotero，如有提示请启用 PaperFlow。"
+		msg := "已安装到 " + vault + "。\n在 Obsidian 打开此目录，并按提示信任社区插件。\n重新打开 Zotero。首次使用时，在「工具 → 插件」中打开「PaperFlow for Zotero」开关。启用后会自动连接此库，无需填写令牌。"
 		var receipt struct {
 			RestartCore bool `json:"restart_core"`
 		}

@@ -12,6 +12,7 @@ from paperflow.ai.edge_handoff import (
     prepare_edge_analysis,
 )
 from paperflow.ai.web_exchange import load_web_result, prepare_web_exchange
+from paperflow.annotations.store import zotero_mirrors
 from paperflow.clock import parse_aware_datetime
 from paperflow.config import Config, ensure_layout, load_config
 from paperflow.data.user_store import (
@@ -436,6 +437,10 @@ class PaperApplicationService:
                     continue
                 if str(frontmatter.get("paper_uid") or "") == canonical_uid:
                     annotation_count += 1
+            annotation_count += sum(
+                1 for mirror in zotero_mirrors(self.config.root, canonical_uid)
+                if not mirror.get("deleted")
+            )
 
         reasons: list[str] = []
         topic_review = (

@@ -99,7 +99,7 @@ def audit(cfg: Config) -> list[dict[str, Any]]:
             }
         )
 
-    add("可安装应用版本", APPLICATION_VERSION == "1.7.0", APPLICATION_VERSION)
+    add("可安装应用版本", APPLICATION_VERSION == "1.7.1", APPLICATION_VERSION)
     source_package = (
         project_root / "src/paperflow" if project_root is not None else package_root
     )

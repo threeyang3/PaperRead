@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from paperflow.annotations.markdown_parser import parse_annotation
@@ -26,6 +27,46 @@ LEGACY_SCAFFOLD_LINES = {
 }
 
 
+def zotero_mirrors(vault: Path, paper_uid: str | None = None) -> Iterator[dict]:
+    """Read Reader mirrors, including deletion records used to rebuild empty pages."""
+    root = vault / ".paperflow/data/annotations/zotero"
+    paths = (root / safe_component(paper_uid)).glob("*.json") if paper_uid else root.glob("*/*.json")
+    for path in sorted(paths):
+        if not path.resolve().is_relative_to(vault):
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        uid = value.get("paper_uid")
+        if not isinstance(uid, str) or not uid or (paper_uid is not None and uid != paper_uid):
+            continue
+        if path.parent.name == safe_component(uid) and re.fullmatch(
+            r"[A-Za-z0-9_-]+", str(value.get("annotation_id") or "")
+        ):
+            yield value
+
+
+def _render_zotero_entry(value: dict) -> str:
+    def literal(text: object) -> str:
+        return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(
+            ">", "&gt;"
+        ).replace("[", "&#91;").replace("]", "&#93;").replace("`", "&#96;")
+
+    sections = [f"### Zotero · p.{literal(value.get('page'))} · {value['annotation_id']}"]
+    parent = str(value.get("parent_item_key") or "")
+    if re.fullmatch(r"[A-Z0-9]{8}", parent):
+        sections.append(f"[打开 Zotero 条目](zotero://select/library/items/{parent})")
+    for label, field in (("摘录", "text"), ("评论", "comment")):
+        if value.get(field):
+            sections.append(f"**{label}**\n" + "\n".join(
+                "> " + line for line in literal(value[field]).splitlines()
+            ))
+    return "\n\n".join(sections)
+
+
 class AnnotationStore:
     """Markdown is authoritative; JSON is a rebuildable private sidecar."""
 
@@ -43,7 +84,7 @@ class AnnotationStore:
     @staticmethod
     def paper_id(paper_uid: str) -> str:
         value = safe_slug(paper_uid) if paper_uid.startswith("doi:") else paper_uid.replace(":", "_")
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+        if value in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", value):
             raise ValueError("unsafe paper_uid")
         return value
 
@@ -57,40 +98,6 @@ class AnnotationStore:
             path for path in sorted(self.markdown_root.glob(f"*/{paper_id}/index.md"))
             if path.resolve() != canonical
         ]
-
-    def _zotero_entries(self, paper_uid: str) -> list[str]:
-        """Render private Reader mirrors without turning them into User annotations."""
-        root = self.vault / ".paperflow/data/annotations/zotero" / safe_component(paper_uid)
-        entries = []
-        for path in sorted(root.glob("*.json")):
-            if not path.resolve().is_relative_to(self.vault):
-                continue
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(value, dict) or value.get("paper_uid") != paper_uid or value.get("deleted"):
-                continue
-            annotation_id = str(value.get("annotation_id") or "")
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", annotation_id):
-                continue
-            # Reader comments are untrusted Markdown: prevent embedded vault links/HTML.
-            def literal(text: object) -> str:
-                return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(
-                    ">", "&gt;"
-                ).replace("[", "&#91;").replace("]", "&#93;").replace("`", "&#96;")
-
-            page = literal(value.get("page"))
-            entries.append(f"### Zotero · p.{page} · {annotation_id}")
-            parent = str(value.get("parent_item_key") or "")
-            if re.fullmatch(r"[A-Z0-9]{8}", parent):
-                entries.append(f"[打开 Zotero 条目](zotero://select/library/items/{parent})")
-            for label, field in (("摘录", "text"), ("评论", "comment")):
-                if value.get(field):
-                    entries.append(f"**{label}**\n" + "\n".join(
-                        "> " + line for line in literal(value[field]).splitlines()
-                    ))
-        return entries
 
     @staticmethod
     def _user_body(body: str) -> str:
@@ -142,25 +149,30 @@ class AnnotationStore:
             entries.append(
                 f"- [[{relative}|{annotation.kind} · p.{anchor.page}]]"
             )
-        generated = "\n".join(entries) or "- 暂无标注 / No annotations yet."
-        zotero_entries = self._zotero_entries(paper_uid)
+        zotero_entries = [
+            _render_zotero_entry(value) for value in zotero_mirrors(self.vault, paper_uid)
+            if not value.get("deleted")
+        ]
+        count = len(entries) + len(zotero_entries)
+        blocks = ["\n".join(entries)] if entries else []
         if zotero_entries:
-            generated += "\n\n## Zotero Reader 标注（只读镜像）\n\n" + "\n\n".join(zotero_entries)
-            generated += "\n\n> 请在 Zotero Reader 修改这些标注；个人补充请写在生成区块之外。"
+            blocks.extend(["## Zotero Reader 标注（只读镜像）", *zotero_entries,
+                           "> 请在 Zotero Reader 修改这些标注；个人补充请写在生成区块之外。"])
+        generated = "\n\n".join(blocks) or "- 暂无标注 / No annotations yet."
         sections = [item for item in [*preserved, *imported] if item]
         sections.append(f"{INDEX_START}\n# 标注 / Annotations\n\n{generated}\n{INDEX_END}")
         metadata = {
             **metadata,
             "type": "paperflow-annotation-index-note",
             "paper_uid": paper_uid,
-            "annotation_count": len(annotations),
+            "annotation_count": count,
         }
         if not dry_run:
             atomic_write(target, dump_frontmatter(metadata) + "\n" + "\n\n".join(sections) + "\n")
         return {
             "paper_uid": paper_uid,
             "path": target.relative_to(self.vault).as_posix(),
-            "annotations": len(annotations),
+            "annotations": count,
             "legacy_indexes": [
                 path.relative_to(self.vault).as_posix()
                 for path in self._legacy_indexes(paper_uid)
@@ -207,8 +219,15 @@ class AnnotationStore:
             for annotation in sorted(by_id.values(), key=lambda item: item.annotation_id)
         ]
         paper_indexes = []
-        paper_uids = sorted({annotation.paper_uid for annotation in by_id.values()})
-        for paper_uid in paper_uids:
+        paper_uids = {annotation.paper_uid for annotation in by_id.values()}
+        for mirror in zotero_mirrors(self.vault):
+            uid = mirror["paper_uid"]
+            try:
+                self.paper_id(uid)
+            except ValueError:
+                continue
+            paper_uids.add(uid)
+        for paper_uid in sorted(paper_uids):
             paper_indexes.append(self.rebuild_paper_index(
                 paper_uid,
                 [item for item in by_id.values() if item.paper_uid == paper_uid],
@@ -221,6 +240,8 @@ class AnnotationStore:
                 "entries": entries,
             })
         return {
-            "dry_run": dry_run, "annotations": len(entries), "entries": entries,
+            "dry_run": dry_run,
+            "annotations": sum(item["annotations"] for item in paper_indexes),
+            "entries": entries,
             "paper_indexes": paper_indexes,
         }

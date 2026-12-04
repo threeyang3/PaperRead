@@ -100,6 +100,8 @@ def test_zotero_new_doi_reaches_vault_reading_workflow(tmp_path: Path) -> None:
         assert mirrored["status"] == "mirrored"
         index = list(tmp_path.rglob("doi_10.1000_full-workflow/index.md"))
         assert len(index) == 1 and "Private Zotero note" in index[0].read_text(encoding="utf-8")
+        inspected = _json(CliRunner().invoke(app, ["paper", "inspect", uid, "--vault", str(tmp_path)]))
+        assert inspected["annotations"]["count"] == read_note(index[0])[0]["annotation_count"] == 1
         review = _json(CliRunner().invoke(app, ["review", "create", uid, "--apply", "--vault", str(tmp_path)]))
         assert (tmp_path / review["path"]).is_file()
         assert verify_workspace_v3(tmp_path)["ok"]
