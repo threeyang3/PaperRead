@@ -45,6 +45,7 @@ def _profile_candidates() -> list[Path]:
         appdata / "Zotero/Zotero/profiles.ini",
         appdata / "Zotero/profiles.ini",
         home / ".zotero/zotero/profiles.ini",
+        home / "Library/Application Support/Zotero/profiles.ini",
         home / "Library/Application Support/Zotero/Profiles/profiles.ini",
     ]
     return list(dict.fromkeys(path for path in candidates if path.is_file()))

@@ -88,9 +88,19 @@ def match_record(record: dict[str, Any], item: dict[str, Any]) -> Match:
     key = _text(item.get("key") or data.get("key"))
     reasons: list[str] = []
     score = 0
-    paper_arxiv = normalize_arxiv_id(record.get("paper_arxiv_id") or paper_uid)
+    extra = str(data.get("extra") or "")
+    binding = re.search(r"^PaperFlow UID \[([A-Z0-9]{8})\]: (\S+)$", extra, re.M)
+    if binding and binding[1] == key:
+        if binding[2] == paper_uid:
+            return Match(paper_uid, key, "exact", 250, ("exact-paperflow-uid",))
+        return Match(paper_uid, key, "manual-review", 0, ("different-paperflow-uid",))
+    if binding:
+        extra = extra[:binding.start()] + extra[binding.end():]
+    paper_arxiv = normalize_arxiv_id(record.get("paper_arxiv_id") or (
+        paper_uid if paper_uid.startswith("arxiv:") else ""
+    ))
     zotero_arxiv = normalize_arxiv_id(
-        data.get("extra") or data.get("url") or data.get("archiveLocation")
+        extra.strip() or data.get("url") or data.get("archiveLocation")
     )
     paper_doi = normalize_doi(record.get("paper_doi"))
     zotero_doi = normalize_doi(data.get("DOI") or data.get("doi"))

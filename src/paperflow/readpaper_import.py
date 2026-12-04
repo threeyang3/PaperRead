@@ -20,7 +20,7 @@ from paperflow.pipeline.visuals import refresh_record_visuals, save_visual_proje
 from paperflow.reading import archive_snapshot
 from paperflow.readpaper import _catalog, _entry_file, _object, _paper_folder, remember_checkout
 from paperflow.security.paths import resolve_under
-from paperflow.sources.url_parser import ARXIV_RE, DOI_RE
+from paperflow.sources.url_parser import ARXIV_RE, DOI_RE, PORTABLE_UID_RE, normalize_url
 from paperflow.utils import sha256_bytes, sha256_file
 from paperflow.zotero.core_service import MAX_PDF_BYTES, PaperFlowCoreService
 
@@ -28,28 +28,32 @@ from paperflow.zotero.core_service import MAX_PDF_BYTES, PaperFlowCoreService
 def _metadata(entry: dict[str, Any], source: dict[str, Any]) -> PaperMetadata:
     uid = entry["paper_uid"]
     kind, identifier = uid.split(":", 1)
-    matched = (ARXIV_RE if kind == "arxiv" else DOI_RE).fullmatch(identifier)
-    if (
-        not matched
-        or (kind == "arxiv" and matched["version"])
-        or (kind == "doi" and matched["doi"] != identifier)
-    ):
+    if kind in {"arxiv", "doi"}:
+        matched = (ARXIV_RE if kind == "arxiv" else DOI_RE).fullmatch(identifier)
+        if not matched or (kind == "arxiv" and matched["version"]) or (
+            kind == "doi" and matched["doi"] != identifier
+        ):
+            raise ValueError(f"Invalid ReadPaper paper UID: {uid}")
+        declared = source.get(kind)
+        if declared and str(declared).casefold() != identifier.casefold():
+            raise ValueError("ReadPaper metadata identifier differs from its catalog UID")
+    elif not PORTABLE_UID_RE.fullmatch(uid):
         raise ValueError(f"Invalid ReadPaper paper UID: {uid}")
-    declared = source.get("arxiv" if kind == "arxiv" else "doi")
-    if declared and str(declared).casefold() != identifier.casefold():
-        raise ValueError("ReadPaper metadata identifier differs from its catalog UID")
     for key in ("title", "authors", "year", "arxiv_version"):
-        if entry.get(key) != source.get(key):
+        declared_value = source.get(key)
+        if key == "authors" and kind in {"local", "url"} and declared_value is None:
+            declared_value = []
+        if entry.get(key) != declared_value:
             raise ValueError(f"ReadPaper catalog and metadata disagree on {key}")
-    version = str(entry.get("arxiv_version") or ("1" if kind == "doi" else ""))
+    version = str(entry.get("arxiv_version") or ("1" if kind != "arxiv" else ""))
     if not re.fullmatch(r"v?[1-9][0-9]*", version):
         raise ValueError("ReadPaper requires a positive source version")
     authors, year, title = entry.get("authors"), entry.get("year"), entry.get("title")
     if (
         not isinstance(title, str)
         or not title.strip()
-        or type(year) is not int
-        or not 1000 <= year <= 9999
+        or (year is None and kind in {"doi", "arxiv"})
+        or (year is not None and (type(year) is not int or not 1000 <= year <= 9999))
     ):
         raise ValueError("ReadPaper requires a paper title and a four-digit year")
     if not isinstance(authors, list) or not all(
@@ -86,13 +90,18 @@ def _metadata(entry: dict[str, Any], source: dict[str, Any]) -> PaperMetadata:
                 raise ValueError(
                     "ReadPaper arXiv URL conflicts with the selected identity or version"
                 )
+    if kind == "url":
+        canonical = normalize_url(urls["source_url"] or urls["source_pdf"])
+        if not canonical or sha256_bytes(canonical.encode())[:16] != identifier:
+            raise ValueError("ReadPaper source URL conflicts with the selected identity")
+        urls["source_url"] = canonical
     return PaperMetadata(
         paper_uid=uid,
         paper_source=kind,
         paper_title=title,
         paper_year=year,
         paper_arxiv_id=identifier if kind == "arxiv" else "",
-        paper_doi=identifier if kind == "doi" else source.get("journal_doi", ""),
+        paper_doi=identifier if kind == "doi" else source.get("journal_doi") or source.get("doi") or "",
         paper_arxiv_version=int(version.removeprefix("v")),
         paper_authors=authors,
         paper_first_author=authors[0] if authors else "",

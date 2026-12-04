@@ -3,12 +3,14 @@
       onload="Zotero_Preferences.getScope('paperflow-zotero-preferences').PaperFlowPreferences.init(document)">
   <groupbox>
     <label><html:h2>PaperFlow · 本机 Core 连接</html:h2></label>
-    <description>无需选中论文即可连接。首次配对后，Core 重启会自动续期。</description>
+    <description>使用图形安装器时，插件会自动连接所选论文库。</description>
+    <html:details id="paperflow-prefs-manual"><html:summary>手动连接其他 Core</html:summary>
     <html:label for="paperflow-prefs-url">Core 地址</html:label>
     <html:input id="paperflow-prefs-url" type="url" style="width:100%"/>
     <html:label for="paperflow-prefs-token">首次连接的会话令牌</html:label>
     <html:input id="paperflow-prefs-token" type="password" autocomplete="off" placeholder="粘贴本机 Core 会话令牌" style="width:100%"/>
     <description>已保存的令牌不回显；配对完成后输入框会清空。</description>
+    </html:details>
     <hbox>
       <button id="paperflow-prefs-connect" label="连接并配对" oncommand="Zotero_Preferences.getScope('paperflow-zotero-preferences').PaperFlowPreferences.connect()"/>
       <button id="paperflow-prefs-check" label="检查连接" oncommand="Zotero_Preferences.getScope('paperflow-zotero-preferences').PaperFlowPreferences.check()"/>

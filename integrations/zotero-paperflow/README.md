@@ -9,7 +9,9 @@
 - 事件观察器默认等待 10 秒（可在 Zotero 偏好中用 `extensions.paperflow-zotero.eventDebounceMs` 调整）再发送公开条目字段到已认证的 loopback Core；Core 再决定是否满足 Collection、真实 PDF 和身份条件，插件回调中不会运行 AI；
 - Item Tree 状态列、Item Pane、PaperFlow Collection 和“分析选中论文”菜单均已接入。
 
-插件的“PaperFlow：查看状态”菜单先探测 loopback Core 的 `/health`，再访问受保护的 job 接口验证会话，不会把 Zotero 数据发送到公网。论文数据接口仍要求每次 Core 启动随机生成的 PaperFlow session token；首次连接还会建立一个本机设备配对。配对密钥只保存于 Zotero 本机偏好设置，Core 只在被忽略的本机 state 中保存其哈希。Core 重启后插件用设备配对自动换取新的 session token，不再要求用户反复复制粘贴。配对密钥和 session token都不写入插件源码或 Zotero 数据库。
+1.7.0 图形安装器会把所选库登记到本机 Zotero 默认配置里。首次启用插件后即可自动启动并连接该库的 Core，无需填写令牌。每次连接受保护的接口前，插件会核对本次 Core 实例，并读取当前会话凭据。可在 **设置 → PaperFlow → 检查连接** 验证。
+
+独立安装时，插件的“PaperFlow：查看状态”菜单先探测 loopback Core 的 `/health`，再访问受保护的 job 接口验证会话，不会把 Zotero 数据发送到公网。论文数据接口仍要求每次 Core 启动随机生成的 PaperFlow session token；首次连接还会建立一个本机设备配对。配对密钥只保存于 Zotero 本机偏好设置，Core 只在被忽略的本机 state 中保存其哈希。Core 重启后插件用设备配对自动换取新的 session token，不再要求用户反复复制粘贴。配对密钥和 session token都不写入插件源码或 Zotero 数据库。
 
 在 PaperFlow Core 中先运行：
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from paperflow.git_runtime import git_runtime
 from paperflow.ai.web_exchange import MAX_RESULT_BYTES, WEB_PROVIDERS, parse_web_packet
 from paperflow.application import PaperApplicationService
 from paperflow.locking import FileLock
@@ -27,9 +28,10 @@ def _read(path: Path) -> dict[str, Any]:
     return _object(path) if path.is_file() else {}
 
 
-def _git(repo: Path, *args: str) -> str:
+def _git(repo: Path, *args: str, timeout: int = 30) -> str:
+    git, env = git_runtime()
     cmd = [
-        "git",
+        git or "git",
         "-c",
         f"core.hooksPath={os.devnull}",
         "-c",
@@ -47,9 +49,9 @@ def _git(repo: Path, *args: str) -> str:
         text=True,
         errors="replace",
         stdin=subprocess.DEVNULL,
-        timeout=30,
+        timeout=timeout,
         env={
-            **os.environ,
+            **env,
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_ASKPASS": "false",
             "GCM_INTERACTIVE": "never",

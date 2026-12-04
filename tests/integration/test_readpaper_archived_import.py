@@ -455,3 +455,53 @@ def test_auto_sync_pulls_new_reading_preserves_edits_and_resumes(archived, tmp_p
     refresh(vault, force=True)
     assert status(vault)["git"].startswith("local-cache:")
     assert UID in status(vault)["papers"] and private.read_text() == "private annotation"
+
+
+@pytest.mark.parametrize("kind", ["local", "url"])
+def test_unpublished_identity_roundtrip(archived, kind):
+    from paperflow.zotero.core_service import PaperFlowCoreService
+    from paperflow.zotero.mapping import match_record
+
+    repository, vault, entry = archived
+    canonical = "https://example.org/paper"
+    uid = ("local:ed9754c0-8116-4d14-89a3-911fb9da645e" if kind == "local"
+           else "url:" + sha256_bytes(canonical.encode())[:16])
+    source = canonical + "?utm_source=fixture" if kind == "url" else ""
+    common = {"title": "Working manuscript", "authors": [], "source_url": source,
+              "source_pdf": "", "year": None, "arxiv_version": None}
+    entry.update(common, paper_uid=uid)
+    # The archive index supplies an empty list for missing authors.
+    metadata = {**common, "id": uid, "paper_file": "paper.pdf"}
+    del metadata["authors"]
+    atomic_json(repository / entry["metadata_path"], metadata)
+    atomic_json(repository / "catalog.json", {"schema_version": 1, "papers": [entry]})
+    imported = add_archived_paper(repository, vault, uid)
+    assert imported["source_version"] == 1
+    assert add_archived_paper(repository, vault, uid)["status"] == "reused"
+    record_path = vault_paper_record_path(vault, uid)
+    record = json.loads(record_path.read_text())
+    assert record["paper_uid"] == uid and not record["paper_doi"]
+    core = PaperFlowCoreService(vault)
+    core.mirror_annotation({"paper_uid": uid, "annotation_id": "ANN00001",
+                            "annotation_type": "highlight", "text": "manuscript annotation"})
+    core.import_paper({"paper_uid": uid, "paper_title": common["title"], "paper_doi": "10.5555/later"})
+    assert json.loads(record_path.read_text())["paper_doi"] == "10.5555/later"
+    assert core.annotation_list(uid)["active_count"] == 1
+    assert len(list(record_path.parent.glob("*.json"))) == 1
+    item = {"key": "ENTRY001", "extra": f"PaperFlow UID [ENTRY001]: {uid}"}
+    assert match_record(record, item).status == "exact"
+    assert match_record(record, {**item, "key": "ENTRY002"}).status != "exact"
+    assert match_record({**record, "paper_uid": "doi:10.5555/later"}, item).status != "exact"
+
+
+@pytest.mark.parametrize("uid", ["local:same-title", "url:0123456789abcdef"])
+def test_malformed_or_unverified_portable_uid_creates_no_paper(archived, uid):
+    repository, vault, entry = archived
+    entry.update(paper_uid=uid, source_url="https://example.org/other", source_pdf="")
+    metadata = {"id": uid, "paper_file": "paper.pdf",
+                **{key: entry[key] for key in ("title", "authors", "year", "arxiv_version", "source_url", "source_pdf")}}
+    atomic_json(repository / entry["metadata_path"], metadata)
+    atomic_json(repository / "catalog.json", {"schema_version": 1, "papers": [entry]})
+    with pytest.raises(ValueError):
+        add_archived_paper(repository, vault, uid)
+    assert not vault_paper_record_path(vault, uid).exists()

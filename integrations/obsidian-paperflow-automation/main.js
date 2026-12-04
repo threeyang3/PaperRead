@@ -1351,6 +1351,16 @@ class PaperFlowAutomationPlugin extends Plugin {
         this.openSetupWizard();
         return;
       }
+      const root = this.vaultRoot();
+      if (fs.existsSync(path.join(root, ".paperflow", "runtime", "desktop-install.json"))) {
+        const python = resolveWorkspacePython(root, this.settings);
+        try {
+          const result = await this.spawnPaperFlow(python, "", root,
+            ["-I", "-m", "paperflow.cli", "zotero", "service", "start", "--auto-port", "--vault", root],
+            { action: "core-start" });
+          if (result.code !== 0) new Notice(text("论文库的 Core 启动失败，请查看 PaperFlow 日志。", "Core startup failed. See the PaperFlow log."));
+        } catch (error) { this.updateStatus(String(error.message || error)); }
+      }
       await this.startAutomation();
       if (this.settings.openControlCenterOnStartup) {
         try {
@@ -2519,7 +2529,9 @@ class PaperFlowSetupModal extends Modal {
         const core = await this.verifyCore();
         this.message = text(`Core 连接已验证：${core.base_url}`, `Core connection verified: ${core.base_url}`);
       });
-      this.button(el, text("复制 Zotero 配对令牌", "Copy Zotero pairing token"), async () => {
+      if (fs.existsSync(path.join(this.plugin.vaultRoot(), ".paperflow/runtime/desktop-install.json"))) {
+        el.createEl("p", { text: text("Zotero 会连接安装器最近选择的论文库，可在 Zotero 设置 → PaperFlow 检查连接。", "Zotero connects to the vault selected during installation. Check the connection in Zotero Settings → PaperFlow.") });
+      } else this.button(el, text("复制 Zotero 配对令牌", "Copy Zotero pairing token"), async () => {
         await this.verifyCore();
         const token = fs.readFileSync(path.join(this.plugin.vaultRoot(), ".paperflow/runtime/zotero-core-session.token"), "utf8").trim();
         await navigator.clipboard.writeText(token);

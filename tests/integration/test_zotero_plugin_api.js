@@ -186,11 +186,12 @@ async function main() {
       this.saveTx = async () => {
         if (!this.key) {
           this.id = 77 + libraryItems.length;
-          this.key = `ITEM${this.id}`;
+          this.key = `ITEM${String(this.id).padStart(4, "0")}`;
           libraryItems.push(this);
         }
         createdCalls.push("item-save");
       };
+      this.save = this.saveTx;
       this.getCollections = () => ["PFCOLL02"];
       this.getAttachments = () => [];
       this.getField = (field) => this.fields[field] || "";
@@ -218,9 +219,9 @@ async function main() {
   const urlFixture = urlPaper("https://fixture.invalid/paper.pdf");
   const urlItem = await createApi.createBibliographicItem(urlFixture);
   assert.equal(urlItem.status, "created");
-  assert.equal(urlItem.item.getField("extra"), `PaperFlow UID: ${urlFixture.paper_uid}`);
+  assert.equal(urlItem.item.getField("extra"), `PaperFlow UID: ${urlFixture.paper_uid}\nPaperFlow UID [${urlItem.item.key}]: ${urlFixture.paper_uid}`);
   assert.equal(createApi.paperUid(urlItem.item), urlFixture.paper_uid);
-  assert.equal(createApi.paperSnapshot(urlItem.item).paper_source, "url");
+  assert.equal((await createApi.paperSnapshot(urlItem.item)).paper_source, "url");
   assert.equal((await createApi.migrationSnapshot([urlItem.item])).items[0].paper_uid, urlFixture.paper_uid);
   const repeatedUrl = await createApi.createBibliographicItem(urlFixture);
   assert.equal(repeatedUrl.status, "reused");
@@ -242,12 +243,12 @@ async function main() {
   libraryItems.push(legacyItem);
   assert.equal(createApi.paperUid(legacyItem), "");
   assert.equal((await createApi.createBibliographicItem(legacyFixture)).item, legacyItem);
-  assert.equal(legacyItem.fields.extra, `${extraText}\nPaperFlow UID: ${legacyFixture.paper_uid}`);
+  assert.equal(legacyItem.fields.extra, `${extraText}\nPaperFlow UID: ${legacyFixture.paper_uid}\nPaperFlow UID [LEGACY01]: ${legacyFixture.paper_uid}`);
   assert.equal(createApi.paperUid(legacyItem), legacyFixture.paper_uid);
   legacyItem.fields.DOI = "10.1000/Preferred";
-  assert.equal(createApi.paperUid(legacyItem), "doi:10.1000/preferred");
+  assert.equal(createApi.paperUid(legacyItem), legacyFixture.paper_uid);
   legacyItem.fields.url = "https://arxiv.org/abs/2504.16054v2";
-  assert.equal(createApi.paperUid(legacyItem), "arxiv:2504.16054");
+  assert.equal(createApi.paperUid(legacyItem), legacyFixture.paper_uid);
   await assert.rejects(createApi.createBibliographicItem({ ...urlFixture, paper_abs_url: legacyFixture.paper_abs_url }), /URL does not match its identity/);
   const ambiguousFixture = urlPaper("https://fixture.invalid/ambiguous.pdf");
   libraryItems.push(
@@ -256,6 +257,60 @@ async function main() {
   );
   await assert.rejects(createApi.createBibliographicItem(ambiguousFixture), /Multiple Zotero items/);
   assert.equal(libraryItems.length, 5);
+
+  // Identical titles and no external identifiers are common for manuscripts.
+  let saves = 0;
+  function manuscript(key, extra = "") {
+    return {
+      key, libraryID: 1, fields: { title: "Untitled working paper", extra },
+      getField(field) { return this.fields[field] || ""; },
+      setField(field, value) { this.fields[field] = value; },
+      async saveTx() { saves++; },
+    };
+  }
+  const first = manuscript("ENTRY001", "my notes");
+  const second = manuscript("ENTRY002");
+  const runtime = {
+    Libraries: { userLibraryID: 1 },
+    URI: { getItemURI: item => "http://zotero.org/users/123/items/" + item.key },
+    Items: { getAsync: async id => id === 11 ? annotationPdf : id === 10 ? first : annotation },
+  };
+  const resolver = new Api(runtime);
+  const [uid, sameUid] = await Promise.all([resolver.ensurePaperUid(first), resolver.ensurePaperUid(first)]);
+  assert.match(uid, /^local:[0-9a-f-]{36}$/);
+  assert.equal(uid, sameUid);
+  assert.equal(saves, 1);
+  assert.equal(first.fields.extra, "my notes\n" + `PaperFlow UID [ENTRY001]: ${uid}`);
+  assert.equal(await resolver.ensurePaperUid(manuscript("ENTRY001")), uid);
+  assert.notEqual(await resolver.ensurePaperUid(second), uid);
+  assert.notEqual(await resolver.ensurePaperUid(manuscript("ENTRY003", first.fields.extra)), uid);
+  assert.equal(await resolver.ensurePaperUid({ isAttachment: () => true }), "");
+  first.fields.DOI = "10.5555/Later";
+  first.fields.url = "https://arxiv.org/abs/2601.00001v2";
+  const enriched = await new Api(runtime).paperSnapshot(first);
+  assert.equal(enriched.paper_uid, uid);
+  assert.equal(enriched.paper_doi, "10.5555/later");
+  assert.equal(enriched.paper_abs_url, first.fields.url);
+  assert.equal(enriched.paper_arxiv_id, "");
+  assert.equal(enriched.paper_arxiv_version, 1);
+  const published = manuscript("ENTRY005");
+  published.fields.url = "https://arxiv.org/abs/2601.00001v2";
+  const preprint = await resolver.paperSnapshot(published);
+  assert.equal(preprint.paper_uid, "arxiv:2601.00001");
+  assert.equal(preprint.paper_arxiv_version, 2);
+  assert.equal((await resolver.annotationPayload("ANN00001")).paper_uid, uid);
+  assert.equal((await resolver.migrationSnapshot([first])).items[0].paper_uid, uid);
+  const restored = await createApi.createBibliographicItem(enriched);
+  assert.equal(createApi.paperUid(restored.item), uid);
+  assert.equal((await createApi.createBibliographicItem(enriched)).item, restored.item);
+  await assert.rejects(createApi.createBibliographicItem({ ...enriched, paper_uid: "doi:10.5555/later" }),
+    /already links this source/);
+  const failed = manuscript("ENTRY004", "untouched");
+  failed.saveTx = async () => { throw Error("save failed"); };
+  await assert.rejects(resolver.ensurePaperUid(failed), /save failed/);
+  assert.equal(failed.fields.extra, "untouched");
+  failed.saveTx = async () => {};
+  assert.match(await resolver.ensurePaperUid(failed), /^local:/);
 
   const markdownApi = new Api({
     Libraries: { userLibraryID: 1 },

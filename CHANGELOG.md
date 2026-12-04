@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.7.0 (unreleased)
+
+- Preserve paper IDs across Zotero edits and ReadPaper imports. Zotero assigns a
+  local UUID to manuscripts without an external identifier on first use.
+- Provision private, checksum-verified Python and Git from the desktop launcher.
+- Add a desktop installer that sets up Core, the Obsidian and Zotero plugins,
+  and automatic ReadPaper archive sync for a selected Vault.
+- Let either desktop client start the Vault's local Core. Zotero checks the
+  active instance and uses its current session without asking for a token.
+
 ## 1.6.0 - 2026-12-03
 
 - Automatically refresh the ReadPaper catalog and archived PDFs in a Vault.

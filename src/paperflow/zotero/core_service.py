@@ -500,6 +500,7 @@ class PaperFlowCoreService:
         self.host = host
         self.requested_port = port
         self.token = token or secrets.token_urlsafe(32)
+        self.instance_id = secrets.token_hex(24)
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.worker: threading.Thread | None = None
@@ -530,6 +531,7 @@ class PaperFlowCoreService:
         return {
             "ok": True,
             "service": "paperflow-core",
+            "instance_id": self.instance_id,
             "version": __version__,
             "base_url": self.url,
             "auth": "bearer-token-required-except-health",
@@ -549,6 +551,7 @@ class PaperFlowCoreService:
                 "host": self.host,
                 "port": self.port,
                 "base_url": self.url,
+                "instance_id": self.instance_id,
                 "token_sha256": hashlib.sha256(self.token.encode("utf-8")).hexdigest(),
                 "started_at": iso_utc(),
                 "network_scope": "loopback-only",

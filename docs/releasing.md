@@ -1,5 +1,8 @@
 # Releasing
 
+Desktop release builds require Go 1.22+ on the packaging machine to cross-compile the launchers. The Go build uses only the standard library. Platform downloads and SHA-256 digests are pinned in `scripts/desktop/launcher/assets.json`. Update pins against the upstream release assets. [Python distributions](https://github.com/astral-sh/python-build-standalone/releases) · [Portable Git distributions](https://github.com/desktop/dugite-native/releases)
+
+
 ## 1.5 post-audit Release Candidate gate
 
 CI and tag-triggered Release call `.github/workflows/quality-gates.yml`. Routine CI

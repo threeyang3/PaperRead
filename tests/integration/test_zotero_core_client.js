@@ -169,6 +169,30 @@ async function main() {
     refreshRequests[2].options.headers.Authorization,
     "Bearer fedcba9876543210fedcba9876543210"
   );
+  let live = { baseUrl: "http://127.0.0.1:24561", instanceId: "first", token };
+  let expected = live.instanceId;
+  const managedRequests = [];
+  sandbox.fetch = async (url, options) => {
+    managedRequests.push({ url, options });
+    return { ok: true, async json() { return url.endsWith("/health")
+      ? { service: "paperflow-core", status: "ready", instance_id: expected }
+      : { ok: true, jobs: [] }; } };
+  };
+  const managed = new sandbox.PaperFlowCoreClient(undefined, "", { localSession: async () => live });
+  for (const id of ["first", "second"]) {
+    live = { ...live, instanceId: id, token: token + id };
+    expected = id;
+    assert.equal((await managed.jobs(1)).ok, true);
+    const [proof, jobs] = managedRequests.splice(0);
+    assert.equal(proof.url, live.baseUrl + "/health");
+    assert.equal(proof.options.headers?.Authorization, undefined);
+    assert.equal(jobs.options.headers.Authorization, "Bearer " + live.token);
+    assert.equal(jobs.options.redirect, "error");
+  }
+  expected = "different";
+  await assert.rejects(() => managed.jobs(1), /会话已改变/);
+  assert.equal(managedRequests.length, 1);
+  assert.equal(managedRequests[0].options.headers?.Authorization, undefined);
   console.log("PaperFlow Zotero Core client tests passed");
 }
 

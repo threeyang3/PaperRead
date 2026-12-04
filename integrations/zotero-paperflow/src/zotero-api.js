@@ -5,6 +5,21 @@
 const PAPERFLOW_URL_UID = /^url:[0-9a-f]{16}$/;
 const PAPERFLOW_URL_UID_FIELD = /^PaperFlow UID:[ \t]*(url:[0-9a-f]{16})[ \t]*$/m;
 
+const LOCAL_PAPER_UID = /^local:[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const BOUND_UID = /^PaperFlow UID \[([A-Z0-9]{8})\]: ([^\s]+)$/m;
+function validPaperUid(uid) {
+  return LOCAL_PAPER_UID.test(uid) || PAPERFLOW_URL_UID.test(uid) ||
+    /^arxiv:(?:[0-9]{4}\.[0-9]{4,5}|[a-z.-]+\/[0-9]{7})$/i.test(uid) ||
+    /^doi:10\.\d{4,9}\/\S+$/i.test(uid);
+}
+
+// RFC 9562 URL namespace for UUIDv5.
+const URL_NAMESPACE = Uint8Array.of(
+  0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1,
+  0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8
+);
+const pendingIdentities = new WeakMap();
+
 class PaperFlowZoteroApi {
   constructor(zotero) {
     if (!zotero) throw new Error("Zotero runtime is required");
@@ -90,17 +105,91 @@ class PaperFlowZoteroApi {
   }
 
   paperUid(item) {
-    const candidates = [this._field(item, "url"), this._field(item, "extra"), this._field(item, "archiveLocation")];
-    for (const value of candidates) {
-      const match = value.match(/(?:arxiv(?:\.org)?\/(?:abs|pdf)\/|arXiv:)\s*([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?)/i);
-      // paper_uid is the stable work identity. arXiv version suffixes belong
-      // in paper_arxiv_version and must never split mappings/jobs into a
-      // second canonical paper such as arxiv:2504.16054v1.
-      if (match) return `arxiv:${match[1].replace(/v[0-9]+$/i, "")}`;
+    const extra = this._field(item, "extra");
+    const binding = extra.match(BOUND_UID);
+    if (binding && binding[1] === item?.key && validPaperUid(binding[2])) return binding[2];
+    const arxiv = this._arxivId(item);
+    if (arxiv) return "arxiv:" + arxiv;
+    const doi = this._doi(item);
+    if (doi) return "doi:" + doi;
+    return extra.match(PAPERFLOW_URL_UID_FIELD)?.[1] || "";
+  }
+
+  _arxivId(item) {
+    return this._arxivReference(item)?.[1] || "";
+  }
+
+  _arxivReference(item) {
+    const extra = this._field(item, "extra").replace(BOUND_UID, "");
+    const location = this._field(item, "archiveLocation");
+    const archiveRef = this._field(item, "archive").toLowerCase() === "arxiv" ? "arXiv:" + location : location;
+    for (const value of [this._field(item, "url"), extra, archiveRef]) {
+      const match = value.match(/(?:\barxiv(?:\.org)?\/(?:abs|pdf)\/|\barXiv:)\s*([0-9]{4}\.[0-9]{4,5}|[a-z.-]+\/[0-9]{7})(?:v([0-9]+))?(?![\w])/i);
+      if (match) return match;
     }
+    return null;
+  }
+
+  _doi(item) {
     const doi = this._field(item, "DOI") || this._field(item, "doi");
-    if (doi) return `doi:${doi.toLowerCase()}`;
-    return this._field(item, "extra").match(PAPERFLOW_URL_UID_FIELD)?.[1] || "";
+    const url = this._field(item, "url");
+    const candidate = doi || (/^https?:\/\/(?:dx\.)?doi\.org\//i.test(url) ? url : "");
+    const normalized = candidate.replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/i, "").trim().toLowerCase();
+    return /^10\.\d{4,9}\/\S+$/.test(normalized) ? normalized : "";
+  }
+
+  // Resolve only papers actually used by PaperFlow. Looking through a library
+  // for an existing match must never assign IDs to unrelated items.
+  async ensurePaperUid(item) {
+    if (!item || item.isAttachment?.() || item.isNote?.() || item.isAnnotation?.() ||
+        (item.isRegularItem && !item.isRegularItem())) return "";
+    const pending = pendingIdentities.get(item);
+    if (pending) return pending;
+    const operation = this._bindPaperUid(item);
+    pendingIdentities.set(item, operation);
+    try { return await operation; }
+    finally { pendingIdentities.delete(item); }
+  }
+
+  async _bindPaperUid(item) {
+    let uid = this.paperUid(item);
+    if (!/^[A-Z0-9]{8}$/.test(item.key || "")) return uid;
+    const extra = this._field(item, "extra");
+    const binding = extra.match(BOUND_UID);
+    if (uid && binding?.[1] === item.key && binding[2] === uid) return uid;
+    const writable = typeof item.setField === "function" && typeof item.saveTx === "function" &&
+      this.Zotero.Libraries?.get?.(item.libraryID)?.editable !== false;
+    if (!uid) {
+      // UUIDv5 over Zotero's library-scoped URI gives concurrent clients the
+      // same ID for a synced item, without disclosing account or item keys.
+      const uri = this.Zotero.URI?.getItemURI?.(item);
+      if (uri) {
+        const name = new TextEncoder().encode(uri);
+        const bytes = new Uint8Array(URL_NAMESPACE.length + name.length);
+        bytes.set(URL_NAMESPACE);
+        bytes.set(name, URL_NAMESPACE.length);
+        const hash = new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
+        hash[6] = (hash[6] & 15) | 0x50;
+        hash[8] = (hash[8] & 63) | 0x80;
+        const hex = Array.from(hash.slice(0, 16), b => b.toString(16).padStart(2, "0")).join("");
+        uid = "local:" + [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+      } else if (writable) {
+        uid = "local:" + crypto.randomUUID();
+      }
+    }
+    if (!uid || !writable) return uid;
+    // Re-read Extra after hashing and preserve unrelated user edits.
+    const before = String(item.getField("extra") || "");
+    const line = `PaperFlow UID [${item.key}]: ${uid}`;
+    const after = BOUND_UID.test(before) ? before.replace(BOUND_UID, () => line)
+      : before + (before && !before.endsWith("\n") ? "\n" : "") + line;
+    item.setField("extra", after);
+    try { await item.saveTx(); }
+    catch (error) {
+      if (item.getField("extra") === after) item.setField("extra", before);
+      throw error;
+    }
+    return uid;
   }
 
   _attachmentKeys(item) {
@@ -146,25 +235,28 @@ class PaperFlowZoteroApi {
     } catch (_error) { return []; }
   }
 
-  paperSnapshot(item) {
+  async paperSnapshot(item) {
     const paper = item && typeof item === "object" ? item : null;
     if (!paper) throw new Error("Zotero paper item is required");
-    const paperUid = this.paperUid(paper);
+    const paperUid = await this.ensurePaperUid(paper);
     if (!paperUid) throw new Error("Zotero item has no verifiable paper identity");
-    const arxivMatch = paperUid.match(/^arxiv:(.+)$/i);
+    // Core also uses paper_arxiv_id to locate versioned files. Only an arXiv
+    // primary has this storage key. A later arXiv link stays in paper_abs_url.
+    const arxivKey = paperUid.startsWith("arxiv:") ? paperUid.slice(6) : "";
+    const arxiv = arxivKey ? this._arxivReference(paper) : null;
     const title = this._field(paper, "title");
     if (!title) throw new Error("Zotero item has no title");
     const authors = this._creators(paper);
     const date = this._field(paper, "date");
     const yearMatch = date.match(/\b(19|20)\d{2}\b/);
-    const doi = this._field(paper, "DOI") || this._field(paper, "doi");
+    const doi = this._doi(paper);
     const url = this._field(paper, "url");
     const abstract = this._field(paper, "abstractNote");
     return {
       paper_uid: paperUid,
       paper_source: paperUid.split(":", 1)[0],
-      paper_arxiv_id: arxivMatch ? arxivMatch[1].replace(/v\d+$/i, "") : "",
-      paper_arxiv_version: 1,
+      paper_arxiv_id: arxivKey,
+      paper_arxiv_version: arxiv?.[1] === arxivKey ? Number(arxiv[2]) || 1 : 1,
       paper_doi: doi,
       paper_title: title,
       paper_authors: authors,
@@ -420,7 +512,7 @@ class PaperFlowZoteroApi {
       if (!item || item.isAttachment?.() || item.isNote?.()) continue;
       const collections = typeof item.getCollections === "function" ? item.getCollections() || [] : [];
       output.push({
-        paper_uid: this.paperUid(item),
+        paper_uid: await this.ensurePaperUid(item),
         item_key: String(item.key || ""),
         library_id: libraryID,
         collection_keys: collections.map((value) => String(value)),
@@ -461,7 +553,7 @@ class PaperFlowZoteroApi {
     ) {
       parent = await this.getItemById(attachment.parentID);
     }
-    const paperUid = this.paperUid(parent);
+    const paperUid = event === "delete" ? this.paperUid(parent) : await this.ensurePaperUid(parent);
     if (event !== "delete" && !paperUid) return null;
     const position = this._annotationField(annotation, "annotationPosition");
     let parsedPosition = position;
@@ -553,6 +645,8 @@ class PaperFlowZoteroApi {
       && (firstPdf.mtime === null || secondPdf.mtime === null || firstPdf.mtime === secondPdf.mtime)
     );
     const isRegular = typeof item.isRegularItem === "function" ? item.isRegularItem() : !item.isAttachment?.();
+    const inCollection = this._inCollection(item, options.collectionName || "PaperFlow");
+    const uid = isRegular && inCollection ? await this.ensurePaperUid(item) : this.paperUid(item);
     return {
       item_key: String(item.key || itemKey),
       event: String(event),
@@ -560,14 +654,14 @@ class PaperFlowZoteroApi {
       attachment_keys: attachmentKeys,
       timestamp: new Date().toISOString(),
       is_regular: Boolean(isRegular),
-      in_collection: this._inCollection(item, options.collectionName || "PaperFlow"),
+      in_collection: inCollection,
       has_pdf: hasPdf,
       // A PDF is stable only after two public-object snapshots agree.  The
       // Core still validates the staged bytes before analysis.
       pdf_stable: pdfStable,
       pdf_sha256: secondPdf?.sha256 || firstPdf?.sha256 || "",
-      identity_resolved: Boolean(this.paperUid(item)),
-      paper_uid: this.paperUid(item),
+      identity_resolved: Boolean(uid),
+      paper_uid: uid,
       analysis_profile: String(options.analysisProfile || ""),
     };
   }
@@ -619,12 +713,17 @@ class PaperFlowZoteroApi {
       throw new Error(`Zotero item enumeration failed: ${error.message || error}`);
     }
     const legacy = [];
+    let conflictingUid = "";
     for (const item of items) {
       if (!item || item.isAttachment?.() || item.isNote?.()) continue;
       const currentUid = this.paperUid(item);
       if (currentUid === String(paperUid || "")) return item;
+      if (currentUid && (paperUid === "doi:" + this._doi(item) ||
+          paperUid === "arxiv:" + this._arxivId(item) ||
+          (legacyUrl && legacyUrl === this._field(item, "url")))) conflictingUid = currentUid;
       if (legacyUrl && !currentUid && this._field(item, "url") === legacyUrl) legacy.push(item);
     }
+    if (conflictingUid) throw new Error(`Zotero already links this source to ${conflictingUid}; check the existing paper`);
     if (legacy.length > 1) throw new Error("Multiple Zotero items share this paper URL; resolve the duplicates before importing");
     return legacy[0] || null;
   }
@@ -645,7 +744,7 @@ class PaperFlowZoteroApi {
     if (!paper || typeof paper !== "object") throw new Error("PaperFlow paper snapshot is required");
     const paperUid = String(paper.paper_uid || "").trim();
     const title = String(paper.paper_title || paper.title || "").trim();
-    if (!paperUid || !title) throw new Error("PaperFlow paper identity and title are required");
+    if (!validPaperUid(paperUid) || !title) throw new Error("PaperFlow paper identity and title are required");
     const isUrlPaper = PAPERFLOW_URL_UID.test(paperUid);
     const url = String(paper.paper_abs_url || paper.url || "");
     const uidField = isUrlPaper ? `PaperFlow UID: ${paperUid}` : "";
@@ -665,6 +764,7 @@ class PaperFlowZoteroApi {
         existing.setField("extra", `${extra}${separator}${uidField}`);
         await existing.saveTx();
       }
+      await this.ensurePaperUid(existing);
       const membership = await this.addItemToCollection(ensured.collection, existing);
       return { status: "reused", item: existing, collection: ensured, membership };
     }
@@ -679,7 +779,7 @@ class PaperFlowZoteroApi {
       DOI: String(paper.paper_doi || paper.doi || ""),
       archive: paper.paper_source === "arxiv" ? "arXiv" : "",
       archiveLocation: String(paper.paper_arxiv_id || ""),
-      extra: paper.paper_arxiv_id ? `arXiv:${paper.paper_arxiv_id}` : uidField,
+      extra: [paper.paper_arxiv_id ? `arXiv:${paper.paper_arxiv_id}` : "", uidField].filter(Boolean).join("\n"),
     };
     for (const [field, value] of Object.entries(fields)) {
       if (!value || typeof item.setField !== "function") continue;
@@ -689,7 +789,18 @@ class PaperFlowZoteroApi {
     const creators = authors.map((value) => this._creatorForZotero(value)).filter(Boolean);
     if (creators.length && typeof item.setCreators === "function") item.setCreators(creators);
     if (typeof item.saveTx !== "function") throw new Error("Zotero Item save API is unavailable");
-    await item.saveTx();
+    // Zotero assigns a key on the first save. Save both the item and its
+    // binding in a single DB transaction when restoring a PaperFlow paper.
+    const save = async () => {
+      await item.save();
+      const extra = this._field(item, "extra");
+      item.setField("extra", (extra ? extra + "\n" : "") + `PaperFlow UID [${item.key}]: ${paperUid}`);
+      await item.save();
+    };
+    if (!this.Zotero.DB?.executeTransaction || typeof item.save !== "function") {
+      throw new Error("Zotero transaction API is required to import a paper identity");
+    }
+    await this.Zotero.DB.executeTransaction(save);
     const membership = await this.addItemToCollection(ensured.collection, item);
     return { status: "created", item, collection: ensured, membership };
   }

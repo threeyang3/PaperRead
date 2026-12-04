@@ -65,6 +65,7 @@ class PaperFlowCoreClient {
     this.token = "";
     this.pairingId = "";
     this.pairingSecret = "";
+    this.localSession = options.localSession || null;
     this.onSession = typeof options.onSession === "function" ? options.onSession : null;
     this.setToken(token);
     this.setPairing(options.pairingId || "", options.pairingSecret || "");
@@ -100,7 +101,30 @@ class PaperFlowCoreClient {
   }
 
   async _fetch(method, path, { headers = {}, body, auth = true, retry = true } = {}) {
-    if (auth && !this.token) {
+    // Bind this request to a snapshot of the selected Vault's live session.
+    let local;
+    try {
+      local = this.localSession ? await this.localSession() : null;
+    } catch (error) {
+      error.coreUnreachable = true;
+      throw error;
+    }
+    const base = local ? normalizeLoopbackUrl(local.baseUrl) : this.baseUrl;
+    if (local && auth) {
+      let proof;
+      try {
+        proof = await fetch(base + "/health", { cache: "no-store", redirect: "error" });
+      } catch (error) {
+        error.coreUnreachable = true;
+        throw error;
+      }
+      const identity = proof.ok && await proof.json();
+      if (!identity || identity.service !== "paperflow-core" || identity.status !== "ready" ||
+          !local.instanceId || identity.instance_id !== local.instanceId) {
+        throw new Error("所选论文库的 Core 会话已改变，请稍后重试。");
+      }
+    }
+    if (auth && !local && !this.token) {
       if (this.pairingId && this.pairingSecret) await this.refreshSession();
       else {
         const error = new Error("Core session token is not configured");
@@ -109,10 +133,11 @@ class PaperFlowCoreClient {
       }
     }
     const requestHeaders = { ...headers };
-    if (auth) requestHeaders.Authorization = `Bearer ${this.token}`;
+    if (auth) requestHeaders.Authorization = `Bearer ${local ? local.token : this.token}`;
     let response;
     try {
-      response = await fetch(`${this.baseUrl}${path}`, {
+      response = await fetch(`${base}${path}`, {
+        redirect: "error",
         method,
         headers: requestHeaders,
         body,
@@ -123,7 +148,7 @@ class PaperFlowCoreClient {
       error.coreUnreachable = true;
       throw error;
     }
-    if (auth && retry && response.status === 401 && this.pairingId && this.pairingSecret) {
+    if (!local && auth && retry && response.status === 401 && this.pairingId && this.pairingSecret) {
       await this.refreshSession();
       return this._fetch(method, path, { headers, body, auth, retry: false });
     }

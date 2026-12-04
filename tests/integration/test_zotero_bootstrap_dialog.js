@@ -271,7 +271,7 @@ async function testSavedReplyRecovery() {
   vm.runInContext(source, ui);
   ui.loadZoteroApi = () => class {
     currentReplyPaper() { return current; }
-    paperUid(item) { return item; }
+    ensurePaperUid(item) { return item; }
   };
   let reason = "workspace-busy";
   ui.configuredCore = () => ({
