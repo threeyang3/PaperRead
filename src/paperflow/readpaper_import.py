@@ -30,8 +30,10 @@ def _metadata(entry: dict[str, Any], source: dict[str, Any]) -> PaperMetadata:
     kind, identifier = uid.split(":", 1)
     if kind in {"arxiv", "doi"}:
         matched = (ARXIV_RE if kind == "arxiv" else DOI_RE).fullmatch(identifier)
-        if not matched or (kind == "arxiv" and matched["version"]) or (
-            kind == "doi" and matched["doi"] != identifier
+        if (
+            not matched
+            or (kind == "arxiv" and matched["version"])
+            or (kind == "doi" and matched["doi"] != identifier)
         ):
             raise ValueError(f"Invalid ReadPaper paper UID: {uid}")
         declared = source.get(kind)
@@ -101,7 +103,9 @@ def _metadata(entry: dict[str, Any], source: dict[str, Any]) -> PaperMetadata:
         paper_title=title,
         paper_year=year,
         paper_arxiv_id=identifier if kind == "arxiv" else "",
-        paper_doi=identifier if kind == "doi" else source.get("journal_doi") or source.get("doi") or "",
+        paper_doi=identifier
+        if kind == "doi"
+        else source.get("journal_doi") or source.get("doi") or "",
         paper_arxiv_version=int(version.removeprefix("v")),
         paper_authors=authors,
         paper_first_author=authors[0] if authors else "",

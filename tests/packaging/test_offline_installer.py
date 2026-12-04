@@ -39,13 +39,22 @@ def test_offline_bundle_does_not_claim_true_portability() -> None:
         executable = archive.getinfo(prefix + "Install PaperFlow.app/Contents/MacOS/install")
         assert executable.external_attr >> 16 & 0o111
         assert archive.read(prefix + "Install-PaperFlow.exe")[:2] == b"MZ"
-        for entry in ("Install-PaperFlow.sh", "launchers/linux-arm64", "launchers/linux-amd64",
-                      "Install PaperFlow.app/Contents/MacOS/install-arm64",
-                      "Install PaperFlow.app/Contents/MacOS/install-amd64"):
+        for entry in (
+            "Install-PaperFlow.sh",
+            "launchers/linux-arm64",
+            "launchers/linux-amd64",
+            "Install PaperFlow.app/Contents/MacOS/install-arm64",
+            "Install PaperFlow.app/Contents/MacOS/install-amd64",
+        ):
             assert archive.getinfo(prefix + entry).external_attr >> 16 & 0o111
-        for name in ("install-core.py", "VERSION", "workspace-template.yaml",
-                     f"paperflow-{VERSION}-py3-none-any.whl",
-                     f"clients/PaperFlow-Zotero-{VERSION}.xpi", f"clients/PaperFlow-Obsidian-{VERSION}.zip"):
+        for name in (
+            "install-core.py",
+            "VERSION",
+            "workspace-template.yaml",
+            f"paperflow-{VERSION}-py3-none-any.whl",
+            f"clients/PaperFlow-Zotero-{VERSION}.xpi",
+            f"clients/PaperFlow-Obsidian-{VERSION}.zip",
+        ):
             assert archive.read(resources + name) == archive.read(prefix + name)
         assert prefix + "install.ps1" in names
         assert prefix + "uninstall.ps1" in names

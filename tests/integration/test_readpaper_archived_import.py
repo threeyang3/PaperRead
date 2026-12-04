@@ -464,11 +464,20 @@ def test_unpublished_identity_roundtrip(archived, kind):
 
     repository, vault, entry = archived
     canonical = "https://example.org/paper"
-    uid = ("local:ed9754c0-8116-4d14-89a3-911fb9da645e" if kind == "local"
-           else "url:" + sha256_bytes(canonical.encode())[:16])
+    uid = (
+        "local:ed9754c0-8116-4d14-89a3-911fb9da645e"
+        if kind == "local"
+        else "url:" + sha256_bytes(canonical.encode())[:16]
+    )
     source = canonical + "?utm_source=fixture" if kind == "url" else ""
-    common = {"title": "Working manuscript", "authors": [], "source_url": source,
-              "source_pdf": "", "year": None, "arxiv_version": None}
+    common = {
+        "title": "Working manuscript",
+        "authors": [],
+        "source_url": source,
+        "source_pdf": "",
+        "year": None,
+        "arxiv_version": None,
+    }
     entry.update(common, paper_uid=uid)
     # The archive index supplies an empty list for missing authors.
     metadata = {**common, "id": uid, "paper_file": "paper.pdf"}
@@ -482,9 +491,17 @@ def test_unpublished_identity_roundtrip(archived, kind):
     record = json.loads(record_path.read_text())
     assert record["paper_uid"] == uid and not record["paper_doi"]
     core = PaperFlowCoreService(vault)
-    core.mirror_annotation({"paper_uid": uid, "annotation_id": "ANN00001",
-                            "annotation_type": "highlight", "text": "manuscript annotation"})
-    core.import_paper({"paper_uid": uid, "paper_title": common["title"], "paper_doi": "10.5555/later"})
+    core.mirror_annotation(
+        {
+            "paper_uid": uid,
+            "annotation_id": "ANN00001",
+            "annotation_type": "highlight",
+            "text": "manuscript annotation",
+        }
+    )
+    core.import_paper(
+        {"paper_uid": uid, "paper_title": common["title"], "paper_doi": "10.5555/later"}
+    )
     assert json.loads(record_path.read_text())["paper_doi"] == "10.5555/later"
     assert core.annotation_list(uid)["active_count"] == 1
     assert len(list(record_path.parent.glob("*.json"))) == 1
@@ -498,8 +515,14 @@ def test_unpublished_identity_roundtrip(archived, kind):
 def test_malformed_or_unverified_portable_uid_creates_no_paper(archived, uid):
     repository, vault, entry = archived
     entry.update(paper_uid=uid, source_url="https://example.org/other", source_pdf="")
-    metadata = {"id": uid, "paper_file": "paper.pdf",
-                **{key: entry[key] for key in ("title", "authors", "year", "arxiv_version", "source_url", "source_pdf")}}
+    metadata = {
+        "id": uid,
+        "paper_file": "paper.pdf",
+        **{
+            key: entry[key]
+            for key in ("title", "authors", "year", "arxiv_version", "source_url", "source_pdf")
+        },
+    }
     atomic_json(repository / entry["metadata_path"], metadata)
     atomic_json(repository / "catalog.json", {"schema_version": 1, "papers": [entry]})
     with pytest.raises(ValueError):
