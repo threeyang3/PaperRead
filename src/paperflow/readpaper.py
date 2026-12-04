@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 from paperflow.locking import pipeline_lock
 from paperflow.pdf_resolver import ResolvedPdf
 from paperflow.paths.service import vault_paper_record_path
+from paperflow.sources.url_parser import PORTABLE_UID_RE
 from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json, atomic_write, sha256_bytes, sha256_file
 from paperflow.workspace import load_workspace_settings
@@ -47,8 +48,8 @@ def _catalog_entries(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if not isinstance(entry, dict):
             raise ValueError("Invalid ReadPaper catalog entry")
         uid = entry.get("paper_uid")
-        if not isinstance(uid, str) or not uid.startswith(("arxiv:", "doi:")):
-            raise ValueError("ReadPaper entry requires an arXiv or DOI paper_uid")
+        if not isinstance(uid, str) or not (uid.startswith(("arxiv:", "doi:")) or PORTABLE_UID_RE.fullmatch(uid)):
+            raise ValueError("ReadPaper entry requires a supported paper_uid")
         key = uid.casefold()
         if key in entries:
             raise ValueError(f"Duplicate ReadPaper identity: {uid}")

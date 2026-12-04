@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import plistlib
 import json
 import shutil
 import subprocess
@@ -47,7 +49,13 @@ def zip_tree(output: Path, source: Path, prefix: str = "") -> None:
                 relative = path.relative_to(source).as_posix()
                 clean_prefix = prefix.rstrip("/\\")
                 arcname = f"{clean_prefix}/{relative}" if clean_prefix else relative
-                archive.write(path, arcname)
+                if "/Contents/MacOS/" in relative or relative.startswith("launchers/") or relative == "Install-PaperFlow.sh":
+                    info = zipfile.ZipInfo.from_file(path, arcname)
+                    info.create_system = 3
+                    info.external_attr = 0o100755 << 16
+                    archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+                else:
+                    archive.write(path, arcname)
 
 
 def copy_selected(stage: Path, names: list[str]) -> None:
@@ -93,6 +101,30 @@ def audit_archive(path: Path, *, template_vault: bool = False) -> None:
         forbidden.extend(name for name in names if "/.obsidian/" in f"/{name}")
     if forbidden:
         raise SystemExit(f"Release archive contains forbidden user data: {forbidden[:10]}")
+
+
+def build_desktop_launchers(stage: Path) -> None:
+    """Cross-compile self-contained entry points. End users need no compiler."""
+    mac = stage / "Install PaperFlow.app/Contents/MacOS"
+    targets = {
+        ("windows", "amd64"): stage / "Install-PaperFlow.exe",
+        ("darwin", "amd64"): mac / "install-amd64",
+        ("darwin", "arm64"): mac / "install-arm64",
+        ("linux", "amd64"): stage / "launchers/linux-amd64",
+        ("linux", "arm64"): stage / "launchers/linux-arm64",
+    }
+    # Source checkouts can keep the release compiler alongside their venv tools.
+    local_go = Path(sys.executable).parent / ("go.exe" if os.name == "nt" else "go")
+    go = str(local_go) if local_go.is_file() else shutil.which("go")
+    if not go:
+        raise SystemExit("Building desktop release launchers requires Go 1.22+ on the build machine")
+    for (system, arch), target in targets.items():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        flags = "-s -w" + (" -H=windowsgui" if system == "windows" else "")
+        subprocess.run([go, "build", "-trimpath", "-buildvcs=false", "-ldflags", flags, "-o", str(target), "."],
+                       cwd=ROOT / "scripts/desktop/launcher", check=True,
+                       env={**os.environ, "GOOS": system, "GOARCH": arch, "CGO_ENABLED": "0",
+                            "GOTOOLCHAIN": "local", "GOWORK": "off", "GOPROXY": "off"})
 
 
 def main() -> None:
@@ -164,11 +196,28 @@ def main() -> None:
     (offline_stage / "install.sh").write_text(
         (ROOT / "scripts/install.sh").read_text(encoding="utf-8"), encoding="utf-8", newline="\n",
     )
+    launcher = ROOT / "scripts/desktop"
+    for source, target in [
+        ("install-core.py", offline_stage / "install-core.py"),
+        ("linux-launcher.sh", offline_stage / "Install-PaperFlow.sh"),
+        ("macos-launcher.sh", offline_stage / "Install PaperFlow.app/Contents/MacOS/install"),
+    ]:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text((launcher / source).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    build_desktop_launchers(offline_stage)
+    (offline_stage / "Install PaperFlow.app/Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "org.paperflow.install", "CFBundleName": "Install PaperFlow",
+        "CFBundlePackageType": "APPL", "CFBundleExecutable": "install", "CFBundleVersion": VERSION,
+        "CFBundleShortVersionString": VERSION, "LSUIElement": True,
+    }))
     (offline_stage / "OFFLINE-INSTALL.txt").write_text(
         "PaperFlow Offline Installer Bundle\n\n"
+        "Extract the whole archive. On macOS double-click Install PaperFlow.app. On Windows "
+        "double-click Install-PaperFlow.exe. Linux desktops can run Install-PaperFlow.sh. Select a vault folder to install Core, "
+        "both client plugins and ReadPaper sync. The launcher downloads and verifies private copies of Python and Git. Start Zotero once first.\n\n"
         "This archive contains the wheel, installers, documentation, templates, "
         "and integration resources. It is not a self-contained portable runtime; "
-        "installation uses pipx, uv, or pip and then invokes the installed "
+        "the manual command-line installation uses pipx, uv, or pip and then invokes the installed "
         "`paperflow` console script.\n\n"
         "PowerShell examples:\n"
         "  .\\install.ps1 -Method pipx\n"
@@ -248,6 +297,12 @@ def main() -> None:
     clients.mkdir()
     for plugin in (obsidian_plugin, zotero_plugin):
         shutil.copy2(plugin, clients / plugin.name)
+    shutil.copy2(ROOT / "examples/minimal-config/workspace.yaml", offline_stage / "workspace-template.yaml")
+    resources = offline_stage / "Install PaperFlow.app/Contents/Resources"
+    resources.mkdir()
+    for entry in ("VERSION", "install-core.py", "workspace-template.yaml", wheel.name):
+        shutil.copy2(offline_stage / entry, resources / entry)
+    shutil.copytree(clients, resources / "clients")
     offline = DIST / f"PaperFlow-Offline-Installer-{VERSION}.zip"
     zip_tree(offline, offline_stage, offline_stage.name)
     audit_archive(offline)

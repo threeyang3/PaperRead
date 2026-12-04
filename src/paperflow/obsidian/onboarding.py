@@ -97,7 +97,7 @@ def initialize(vault: Path, digest: str) -> dict:
                 start_relative = "00 Dashboard/PaperFlow Start.md"
                 (stage / start_relative).write_text("# PaperFlow\n\n资料库已初始化。\n\n"
                     "- 从 PaperFlow 控制中心配置 AI 并导入第一篇论文。\n"
-                    "- 在 Zotero 设置 → PaperFlow 中连接本机 Core。\n"
+                    "- 图形安装后，Zotero 会自动连接；可在 Zotero 设置 → PaperFlow 检查连接。\n"
                     "- 安装并启用 Form Flow，以使用手动论文录入表单。\n"
                     "- 自动调度暂未启用；请完成配置后再启用。\n", encoding="utf-8")
                 errors = validate_path_settings(stage, settings) + validate_bases(stage)
@@ -192,6 +192,8 @@ def check_core(vault: Path) -> dict:
             health = json.loads(response.read(65537))
         if not isinstance(health, dict) or health.get("service") != "paperflow-core" or health.get("status") != "ready" or not health.get("ok"):
             raise ValueError("Core is not ready")
+        if session.get("instance_id") and session["instance_id"] != health.get("instance_id"):
+            raise ValueError("Core session identity changed")
         request = urllib.request.Request(base_url + "/jobs?limit=1", headers={"Authorization": f"Bearer {token}"})
         with opener.open(request, timeout=3) as response:
             jobs = json.loads(response.read(65537))

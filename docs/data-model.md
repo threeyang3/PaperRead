@@ -11,6 +11,21 @@ round trips. Feed schema 2 retains v1 Raw/AI paths and adds opt-in Community
 Contributions, per-paper manifests, profiles, and retractions. Feed v1 remains
 readable as a source without community capability.
 
+## Paper identity
+
+The `paper_uid` joins the paper, its private annotations, analyses and discussions.
+Existing arXiv IDs omit version suffixes. DOI IDs use normalized lowercase DOIs.
+Core assigns `url:<16 hex digits>` to papers imported from a generic source URL,
+using the first 16 hexadecimal digits of the SHA-256 of its normalized URL.
+
+In the 1.7.0 preview, the Zotero plugin assigns `local:<UUID>` on first use
+when a bibliographic item has no recognized identity. A title alone is enough.
+The plugin stores the chosen UID in the editable item's Extra field and retains it
+when a DOI or arXiv ID is added later. A loose PDF must first have a bibliographic
+parent. A read-only library cannot persist a new binding in Extra.
+Copy the same UID into ReadPaper's `metadata.json` as `id` when archiving the
+paper. Two independent registrations of a manuscript can have different UIDs.
+
 Annotation schema 1 and Review schema 1 are private User protocols. Community
 schema 1 is separate and never reuses private JSON directly. Zotero Reader
 annotations do not use Annotation schema 1 as their editable store; Core

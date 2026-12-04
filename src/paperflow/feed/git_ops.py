@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from paperflow.git_runtime import git_runtime
 
 
 def normalize_github_repository_url(value: str) -> str:
@@ -50,10 +51,12 @@ def _git(
     *arguments: str,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    if not shutil.which("git"):
+    git, env = git_runtime()
+    if not git:
         raise RuntimeError("Git is not installed or is not on PATH")
     result = subprocess.run(
-        ["git", "-C", str(feed_root), *arguments],
+        [git, "-C", str(feed_root), *arguments],
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -106,7 +109,7 @@ def init_feed_repository(
 
 
 def feed_git_status(feed_root: Path) -> dict[str, Any]:
-    if not shutil.which("git"):
+    if not git_runtime()[0]:
         return {
             "available": False,
             "repository": False,

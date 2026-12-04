@@ -1,0 +1,72 @@
+{
+  "darwin-arm64": {
+    "python": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "268742d897c489ab565f7d6d00079ddf27cf5960abae4901dfb9abe51a774474",
+      "bytes": 25542879,
+      "executable": "python/bin/python3"
+    },
+    "git": {
+      "url": "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-macOS-arm64.tar.gz",
+      "sha256": "a882ec6882416b57d212a22bac845ae27944f96cf73453a864f6a12c17863a79",
+      "bytes": 63505330,
+      "executable": "bin/git"
+    }
+  },
+  "darwin-amd64": {
+    "python": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18%2B20261201-x86_64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "da5273ffab2c8ea9dcade58c3f9fbf9df8cc43c7838b7d1e65b0a00b8c2e4e06",
+      "bytes": 25287203,
+      "executable": "python/bin/python3"
+    },
+    "git": {
+      "url": "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-macOS-x64.tar.gz",
+      "sha256": "3fdb0c2f102fe0273d64b5d5fb77315c19f2b4648a154593723cb9ed98f2bc7d",
+      "bytes": 67474588,
+      "executable": "bin/git"
+    }
+  },
+  "linux-arm64": {
+    "python": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18%2B20261201-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "13df21530cd9a7b6eb08dc9ee3d8a20ddfc68bf4ab8b06c209d026d59a893291",
+      "bytes": 29727685,
+      "executable": "python/bin/python3"
+    },
+    "git": {
+      "url": "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-ubuntu-arm64.tar.gz",
+      "sha256": "8626f036e1235f5b209d8331c368d85a9790988fb21a443e5f61662a178abcb6",
+      "bytes": 25267157,
+      "executable": "bin/git"
+    }
+  },
+  "linux-amd64": {
+    "python": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "6b9a3ca15bd1a14613d89ad374d7bd2e020e7a5ac7df2ad0159fd10d8605a182",
+      "bytes": 35668434,
+      "executable": "python/bin/python3"
+    },
+    "git": {
+      "url": "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-ubuntu-x64.tar.gz",
+      "sha256": "e5bc3e8e80b57a5bcd8da18d59b23f5b39533d19019ac1d50b0bd34f051d111d",
+      "bytes": 67476577,
+      "executable": "bin/git"
+    }
+  },
+  "windows-amd64": {
+    "python": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "sha256": "cf57a88854708ab4db73fbc025cad94bc690edf199302e64c6dcad5723417382",
+      "bytes": 22395253,
+      "executable": "python/python.exe"
+    },
+    "git": {
+      "url": "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-windows-x64.tar.gz",
+      "sha256": "e9fa2c78952aa2c2154c26dbd4999f93269896e9fc902fa9fe840412d4ffdb04",
+      "bytes": 47024188,
+      "executable": "cmd/git.exe"
+    }
+  }
+}

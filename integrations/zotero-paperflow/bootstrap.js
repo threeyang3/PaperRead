@@ -158,10 +158,58 @@ function loadCoreClient() {
   }
 }
 
+function installedVaultRecord() {
+  if (!Zotero.Profile?.dir || !Zotero.File?.getContents) return null;
+  const marker = Zotero.File.pathToFile(Zotero.Profile.dir);
+  marker.append("paperflow-vault.json");
+  if (!marker.exists()) return null;
+  const binding = JSON.parse(Zotero.File.getContents(marker, "UTF-8", 16384));
+  if (binding.version !== 1 || typeof binding.vault !== "string" || !binding.vault) {
+    throw new Error("PaperFlow 安装记录无效，请重新选择论文库。");
+  }
+  return binding;
+}
+
+async function startInstalledCore() {
+  const binding = installedVaultRecord();
+  if (!binding?.python) return;
+  const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
+  const child = await Subprocess.call({
+    command: binding.python,
+    arguments: ["-I", "-m", "paperflow.cli", "zotero", "service", "start", "--auto-port", "--vault", binding.vault],
+    stderr: "stdout",
+  });
+  const { exitCode } = await child.wait();
+  if (exitCode) throw new Error("无法启动所选论文库的 Core，请在插件设置中检查连接。");
+}
+
+function installedVaultBinding() {
+  const binding = installedVaultRecord();
+  if (!binding) return null;
+  const root = Zotero.File.pathToFile(binding.vault);
+  const read = (folder, name) => {
+    const file = root.clone();
+    for (const part of [".paperflow", folder, name]) file.append(part);
+    return Zotero.File.getContentsAsync(file, "UTF-8", 16384);
+  };
+  return async () => {
+    const session = JSON.parse(await read("state", "zotero-core-session.json"));
+    const token = (await read("runtime", "zotero-core-session.token")).trim();
+    if (!Number.isInteger(session.port) || session.port < 1 || session.port > 65535 ||
+        session.base_url !== `http://127.0.0.1:${session.port}` ||
+        !/^[0-9a-f]{48}$/.test(session.instance_id || "") || !/^[A-Za-z0-9_-]{16,256}$/.test(token)) {
+      throw new Error("请在所选论文库启动新版 PaperFlow Core。");
+    }
+    return { baseUrl: session.base_url, instanceId: session.instance_id, token };
+  };
+}
+
 function configuredCore() {
   const Client = loadCoreClient();
   if (!Client) return null;
   try {
+    const localSession = installedVaultBinding();
+    if (localSession) return new Client(undefined, "", { localSession });
     return new Client(
       prefGet("extensions.paperflow-zotero.coreBaseUrl", "http://127.0.0.1:23140"),
       prefGet("extensions.paperflow-zotero.coreToken", ""),
@@ -239,6 +287,7 @@ function confirmAction(title, message) {
 }
 
 async function configureCore() {
+  if (configuredCore()?.localSession) return coreStatus();
   const baseUrl = promptValue("PaperFlow Core", "请输入 loopback Core 地址：", prefGet("extensions.paperflow-zotero.coreBaseUrl", "http://127.0.0.1:23140"));
   if (baseUrl === null) return;
   const token = promptValue("PaperFlow Core", "请输入 Core 会话令牌（不会写入 Vault）：", "");
@@ -340,7 +389,7 @@ async function syncAiMarkdownProjection(itemKey) {
   if (!item || item.isAttachment?.() || item.isNote?.()) {
     throw new Error("Zotero parent item is unavailable");
   }
-  const paperUid = api.paperUid(item);
+  const paperUid = await api.ensurePaperUid(item);
   if (!paperUid) throw new Error("Zotero item has no resolved paper identity");
   const rendered = await coreClient.aiMarkdown(paperUid, String(item.key || itemKey));
   if (!rendered?.content) throw new Error("Core did not return AI Markdown");
@@ -473,7 +522,7 @@ async function analyzeSelectedItems() {
   let pdfConflicts = 0;
   for (const item of selected) {
     try {
-      const snapshot = api.paperSnapshot(item);
+      const snapshot = await api.paperSnapshot(item);
       const attachment = await api.pdfAttachment(item);
       if (!attachment) {
         skipped += 1;
@@ -530,7 +579,7 @@ async function saveCopiedGptProReply(snapshot, acceptedProvider) {
   try {
     const Api = loadZoteroApi();
     const api = new Api(Zotero);
-    const uid = api.paperUid(await api.currentReplyPaper());
+    const uid = await api.ensurePaperUid(await api.currentReplyPaper());
     if (snapshot && snapshot.uid !== uid) {
       return {
         message: `请先回到 ${snapshot.uid}，再继续保存这份回复。`,
@@ -581,8 +630,8 @@ async function attachSelectedAiMarkdown() {
   const failed = [];
   for (const item of selected.slice(0, 20)) {
     try {
-      const paperUid = api.paperUid(item);
-      if (!paperUid) throw new Error("缺少可验证 arXiv/DOI 身份");
+      const paperUid = await api.ensurePaperUid(item);
+      if (!paperUid) throw new Error("无法确定论文条目标识");
       const rendered = await coreClient.aiMarkdown(paperUid, String(item.key || ""));
       if (!rendered?.content) throw new Error("Core 未返回 AI Markdown");
       const result = await api.attachAiMarkdown(item, rendered.content, { filename: rendered.filename, sha256: rendered.content_sha256 });
@@ -876,7 +925,7 @@ function startArchivePolling() {
     if (!active()) return;
     try {
       const client = coreClient;
-      if (client && (client.token || client.pairingSecret)) {
+      if (client && (client.localSession || client.token || client.pairingSecret)) {
         const Api = loadZoteroApi();
         if (Api) await syncArchivePapers(client, new Api(Zotero), () => active() && client === coreClient);
       }
@@ -1115,6 +1164,7 @@ function startup(data = {}) {
     get: prefGet,
     set: prefSet,
     connect: connectCore,
+    installedVault: () => Boolean(configuredCore()?.localSession),
     status: authenticatedCoreStatus,
     async jobs() {
       coreClient = configuredCore();
@@ -1156,6 +1206,7 @@ function startup(data = {}) {
   for (const win of Zotero.getMainWindows?.() || [Zotero.getMainWindow?.()]) addToolsMenu(win);
   addMenuItem();
   coreClient = configuredCore();
+  if (coreClient?.localSession) startInstalledCore().catch(error => Zotero.debug?.(String(error)));
   startArchivePolling();
   const Reader = loadZoteroReader();
   if (Reader) {

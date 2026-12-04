@@ -17,8 +17,14 @@ var PaperFlowPreferences = {
     this.field("profile").value = bridge.get("extensions.paperflow-zotero.analysisProfile", "full_analysis");
     this.field("debounce").value = Number(bridge.get("extensions.paperflow-zotero.eventDebounceMs", 10000)) / 1000;
     this.field("token").value = "";
+    if (bridge.installedVault?.()) {
+      if (this.field("manual")) this.field("manual").hidden = true;
+      this.field("connect").hidden = true;
+      this.message("已绑定安装时选择的论文库，点击检查连接查看 Core 状态。");
+      return;
+    }
     this.message(bridge.get("extensions.paperflow-zotero.pairingId", "")
-      ? "本机配对已保存；点击检查连接确认 Core 状态。" : "尚未配对。请粘贴会话令牌并连接。");
+      ? "本机配对已保存；点击检查连接确认 Core 状态。" : "可用 PaperFlow 图形安装器自动连接，或展开手动连接。");
   },
   options() {
     const baseUrl = this.bridge().validateUrl(this.field("url").value.trim());
@@ -44,7 +50,7 @@ var PaperFlowPreferences = {
     if (this.busy) return;
     try {
       this.apply(this.options());
-      this.message("设置已保存；地址如有变化，请重新连接并配对。");
+      this.message(this.bridge().installedVault?.() ? "设置已保存。" : "设置已保存；地址如有变化，请重新连接并配对。");
     } catch (error) { this.message(error.message || String(error)); }
   },
   async run(action) {

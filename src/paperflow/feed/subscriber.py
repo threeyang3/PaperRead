@@ -8,6 +8,8 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from ruamel.yaml import YAML
+
+from paperflow.git_runtime import git_runtime
 from paperflow.feed.publisher import resolve_feed_file, validate_feed
 from paperflow.feed.conflicts import copy_preserving_conflicts
 from paperflow.net.pdf_download import download_pdf_safely
@@ -43,8 +45,9 @@ def _acquire(url: str, branch: str, destination: Path) -> Path:
     local = _local_source(url)
     if local is not None:
         return local
+    git, env = git_runtime()
     command = [
-        "git",
+        git or "git",
         "-c",
         "core.hooksPath=NUL",
         "clone",
@@ -59,6 +62,7 @@ def _acquire(url: str, branch: str, destination: Path) -> Path:
     ]
     result = subprocess.run(
         command,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",

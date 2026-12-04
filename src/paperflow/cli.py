@@ -8,18 +8,18 @@ import threading
 import time
 import uuid
 import signal
-import urllib.error
-import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Annotated
 import typer
 from ruamel.yaml import YAML
 
+from paperflow.git_runtime import git_runtime
 from paperflow.application import PaperApplicationService
 from paperflow.config import ensure_layout, load_config
 from paperflow.database import Database
 from paperflow.doctor import run_doctor
-from paperflow.locking import FileLock, pid_alive as _pid_alive
+from paperflow.locking import FileLock, LockBusyError, pid_alive as _pid_alive
 from paperflow.obsidian.bases import rebuild_bases
 from paperflow.obsidian.frontmatter import read_note
 from paperflow.obsidian.automation_status import automation_status
@@ -373,13 +373,14 @@ def zotero_service_serve(
     vault: Path | None = typer.Option(None, "--vault"),
     core_root: Path | None = typer.Option(None, "--data-root"),
     port: int | None = typer.Option(None, "--port", min=1024, max=65535),
+    auto_port: bool = typer.Option(False, "--auto-port", help="由操作系统分配空闲的本机端口。"),
 ):
     """在前台运行 loopback-only Core 服务；供 `service start` 使用。"""
     root = _service_root(vault, core_root)
     if port is None and (root / ".paperflow/workspace.yaml").is_file():
         _, settings = load_workspace_settings(root)
         port = settings.zotero.environment.core_service_port
-    port = port or 23140
+    port = 0 if auto_port else (port or 23140)
     service = PaperFlowCoreService(root, port=port)
     # The desktop Core only consumes web replies, including for older saved profiles.
     os.environ["PAPERFLOW_WEB_ANALYSIS_PRODUCER"] = "gpt-pro"
@@ -420,17 +421,34 @@ def zotero_service_start(
     vault: Path | None = typer.Option(None, "--vault"),
     core_root: Path | None = typer.Option(None, "--data-root"),
     port: int | None = typer.Option(None, "--port", min=1024, max=65535),
+    auto_port: bool = typer.Option(False, "--auto-port", help="由操作系统分配空闲的本机端口。"),
 ):
     """启动后台 Core 服务；只创建随机会话令牌，不接受命令执行。"""
     root = _service_root(vault, core_root)
+    # Both desktop clients can open the same Vault at login.
+    with ExitStack() as stack:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                stack.enter_context(FileLock(runtime_root(root) / "zotero-core-start.lock"))
+                break
+            except LockBusyError:
+                if time.monotonic() >= deadline:
+                    raise typer.BadParameter("Timed out waiting for the other Core launcher") from None
+                time.sleep(0.1)
+        _start_core_process(root, core_root, port, auto_port)
+
+
+def _start_core_process(root: Path, core_root: Path | None, port: int | None, auto_port: bool):
+    from paperflow.obsidian.onboarding import check_core
+
     if port is None and (root / ".paperflow/workspace.yaml").is_file():
         _, settings = load_workspace_settings(root)
         port = settings.zotero.environment.core_service_port
-    port = port or 23140
+    port = 0 if auto_port else (port or 23140)
     session_path = state_root(root) / "zotero-core-session.json"
     existing = read_session(root)
     if existing and _pid_alive(existing.get("pid")):
-        from paperflow.obsidian.onboarding import check_core
         try:
             verified = check_core(root)
         except ValueError as exc:
@@ -443,6 +461,7 @@ def zotero_service_start(
     flag = "--data-root" if core_root is not None else "--vault"
     command = [
         sys.executable,
+        "-I",
         "-m",
         "paperflow.cli",
         "zotero",
@@ -450,8 +469,7 @@ def zotero_service_start(
         "serve",
         flag,
         str(root),
-        "--port",
-        str(port),
+        *(["--auto-port"] if auto_port else ["--port", str(port)]),
     ]
     creationflags = 0
     if os.name == "nt":
@@ -475,24 +493,26 @@ def zotero_service_start(
         # for the entire Core lifetime even though the launch command has exited.
         close_fds=True,
     )
-    session = None
     for _ in range(50):
         time.sleep(0.1)
         session = read_session(root)
-        if not session or not session.get("base_url"):
+        if process.poll() is not None:
+            break
+        if not session:
             continue
         try:
-            with urllib.request.urlopen(session["base_url"] + "/health", timeout=0.25):
-                break
-        except (OSError, urllib.error.URLError):
+            check_core(root)
+        except ValueError:
             continue
-    if not session:
-        if process.poll() is None:
-            process.terminate()
-        raise typer.BadParameter(
-            f"Core service did not publish a live session; inspect {runtime.relative_to(root).as_posix()}/zotero-core-service.err.log"
-        )
-    _echo_json({"status": "started", "pid": session.get("pid"), "base_url": session.get("base_url"), "session_state": session_path.relative_to(root).as_posix(), "root_mode": "standalone" if core_root is not None else "vault"})
+        _echo_json({"status": "started", "pid": session.get("pid"), "base_url": session["base_url"],
+                    "session_state": session_path.relative_to(root).as_posix(),
+                    "root_mode": "standalone" if core_root is not None else "vault"})
+        return
+    if process.poll() is None:
+        process.terminate()
+    raise typer.BadParameter(
+        f"Core service did not publish a live session; inspect {runtime.relative_to(root).as_posix()}/zotero-core-service.err.log"
+    )
 
 
 @zotero_service_app.command("status")
@@ -1836,9 +1856,11 @@ def publish_commit(
             "Feed output is not a Git repository. Keep it separate from the "
             "PaperFlow program repository."
         )
-    subprocess.run(["git", "-C", str(root), "add", "--all"], check=True)
+    git, env = git_runtime()
+    subprocess.run([git or "git", "-C", str(root), "add", "--all"], check=True, env=env)
     result = subprocess.run(
-        ["git", "-C", str(root), "commit", "-m", message],
+        [git or "git", "-C", str(root), "commit", "-m", message],
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1867,15 +1889,17 @@ def publish_push(
     findings = scan_feed(feed_root)
     if findings:
         raise typer.BadParameter(f"Privacy scan failed: {findings}")
+    git, env = git_runtime()
     result = subprocess.run(
         [
-            "git",
+            git or "git",
             "-C",
             str(feed_root),
             "push",
             "origin",
             settings.publishing.branch,
         ],
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
