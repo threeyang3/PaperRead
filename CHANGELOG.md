@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.1 - 2026-12-05
+
+- Count active Zotero Reader annotations alongside Obsidian annotations in the paper index and in `paper inspect`. Rebuilding the index also refreshes papers with only Zotero annotations.
+- Show the first-use Zotero plugin switch in the desktop installer’s completion message.
+
 ## 1.7.0 - 2026-12-04
 
 - Preserve paper IDs across Zotero edits and ReadPaper imports. Zotero assigns a

@@ -2,7 +2,7 @@
   "integration": "paperflow-automation",
   "integration_version": 10,
   "plugin_id": "paperflow-automation",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "requires_obsidian_open": true,
   "scheduler": "obsidian-plugin-lifecycle",
   "uses_windows_task_scheduler": false

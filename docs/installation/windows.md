@@ -1,16 +1,16 @@
 # Windows 安装
 
-## 图形安装（1.7.0）
+## 图形安装（1.7.1）
 
-[下载桌面安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.0/PaperFlow-Offline-Installer-1.7.0.zip)
+[下载桌面安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.1/PaperFlow-Offline-Installer-1.7.1.zip)
 
 准备 Obsidian Desktop 并至少启动一次 Zotero。首次安装请保持联网。安装器按平台自动下载并校验专用 Python 和 Git，存入当前用户的 PaperFlow 目录。以后打开客户端或再次安装时会复用。
 
 1. 解压整个安装包。macOS 双击 **Install PaperFlow.app**，Windows 双击 **Install-PaperFlow.exe**。
 2. 选择一个新建的文件夹，或选择已有的 Obsidian 论文库。安装器会安装独立 Core、两个 PaperFlow 插件，初始化论文库并开启 ReadPaper 自动同步。
-3. 在 Obsidian 打开所选文件夹。若应用提示信任社区插件，请确认。重新打开 Zotero；首次安装如显示 PaperFlow 已停用，在 **工具 → 插件** 启用一次。随后可在 **设置 → PaperFlow → 检查连接** 查看状态。
+3. 在 Obsidian 打开所选文件夹。若应用提示信任社区插件，请确认。重新打开 Zotero。首次使用时，进入 **工具 → 插件**，打开 **PaperFlow for Zotero** 开关。启用后会自动连接所选库，无需填写令牌。可在 **设置 → PaperFlow → 检查连接** 查看状态。
 
-若重启后 Zotero 的插件列表仍未出现 PaperFlow，可在插件窗口齿轮菜单选择「从文件安装插件」，选安装包内的 `clients/PaperFlow-Zotero-1.7.0.xpi`，论文库绑定会自动生效。
+若重启后 Zotero 的插件列表仍未出现 PaperFlow，可在插件窗口齿轮菜单选择「从文件安装插件」，选安装包内的 `clients/PaperFlow-Zotero-1.7.1.xpi`，论文库绑定会自动生效。
 
 正常安装无需终端、Core 地址或令牌。两端都可以在启动时唤起对应的本机 Core。更换 Zotero 要连接的论文库时，重新运行安装器并选择新目录。现有论文库保留笔记和插件设置，改动前会备份已有 Obsidian 配置。单独安装客户端或使用无 Vault 的独立 Core 仍支持手动配对。
 
