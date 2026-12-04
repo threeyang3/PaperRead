@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.7.0 (unreleased)
+## 1.7.0 - 2026-12-04
 
 - Preserve paper IDs across Zotero edits and ReadPaper imports. Zotero assigns a
   local UUID to manuscripts without an external identifier on first use.

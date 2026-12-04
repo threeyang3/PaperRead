@@ -18,7 +18,7 @@ Existing arXiv IDs omit version suffixes. DOI IDs use normalized lowercase DOIs.
 Core assigns `url:<16 hex digits>` to papers imported from a generic source URL,
 using the first 16 hexadecimal digits of the SHA-256 of its normalized URL.
 
-In the 1.7.0 preview, the Zotero plugin assigns `local:<UUID>` on first use
+In PaperFlow 1.7.0, the Zotero plugin assigns `local:<UUID>` on first use
 when a bibliographic item has no recognized identity. A title alone is enough.
 The plugin stores the chosen UID in the editable item's Extra field and retains it
 when a DOI or arXiv ID is added later. A loose PDF must first have a bibliographic

@@ -1,6 +1,8 @@
 # Windows 安装
 
-## 图形安装（1.7.0 本地预览）
+## 图形安装（1.7.0）
+
+[下载桌面安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.0/PaperFlow-Offline-Installer-1.7.0.zip)
 
 准备 Obsidian Desktop 并至少启动一次 Zotero。首次安装请保持联网。安装器按平台自动下载并校验专用 Python 和 Git，存入当前用户的 PaperFlow 目录。以后打开客户端或再次安装时会复用。
 
@@ -13,7 +15,7 @@
 正常安装无需终端、Core 地址或令牌。两端都可以在启动时唤起对应的本机 Core。更换 Zotero 要连接的论文库时，重新运行安装器并选择新目录。现有论文库保留笔记和插件设置，改动前会备份已有 Obsidian 配置。单独安装客户端或使用无 Vault 的独立 Core 仍支持手动配对。
 
 
-- Applies to PaperFlow 1.6.x
+## 手动安装（适用于 1.6.x）
 - Workspace schema: 3
 - Feed schema: 2
 
@@ -22,7 +24,7 @@ PaperFlow 的 Windows 发布物是
 模板和集成资源，但不包含 Python 运行时，因此不是免安装、完全自包含的
 Portable 程序。安装前需要 Python 3.11+，并建议使用 `pipx` 或 `uv`。
 
-## 普通用户安装
+### 下载 1.6.x 手动安装包
 
 从 PaperRead 发布页下载同一版本的安装包和 `SHA256SUMS`。校验后解压，安装 Core 和 `clients/` 中的 Obsidian、Zotero 插件。1.6.0 包含网页 AI 回传、ReadPaper 自动同步和首次设置向导。[GitHub Releases](https://github.com/threeyang3/PaperRead/releases) · [安装步骤](#从安装包安装-core-和客户端)
 

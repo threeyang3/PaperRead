@@ -1,6 +1,8 @@
 # macOS 安装
 
-## 图形安装（1.7.0 本地预览）
+## 图形安装（1.7.0）
+
+[下载桌面安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.0/PaperFlow-Offline-Installer-1.7.0.zip)
 
 准备 Obsidian Desktop 并至少启动一次 Zotero。首次安装请保持联网。安装器按平台自动下载并校验专用 Python 和 Git，存入当前用户的 PaperFlow 目录。以后打开客户端或再次安装时会复用。
 
@@ -12,9 +14,10 @@
 
 正常安装无需终端、Core 地址或令牌。两端都可以在启动时唤起对应的本机 Core。更换 Zotero 要连接的论文库时，重新运行安装器并选择新目录。现有论文库保留笔记和插件设置，改动前会备份已有 Obsidian 配置。单独安装客户端或使用无 Vault 的独立 Core 仍支持手动配对。
 
+## 手动安装 Core 和客户端
 
 使用 Python 3.11 或更高版本、Obsidian Desktop 和 Zotero 9 或 10。下载
-`PaperFlow-Offline-Installer-1.6.0.zip`，其中包含 Core wheel、两个客户端插件与安装脚本。[获取安装包](../getting-started.md#download-paperflow)
+`PaperFlow-Offline-Installer-1.7.0.zip`，其中包含 Core wheel、两个客户端插件与安装脚本。[获取安装包](../getting-started.md#download-paperflow)
 按构建附带的 `SHA256SUMS` 校验 ZIP，解压整个目录。Python 运行时与第三方依赖需要
 另行准备。完全断网安装时，请提前准备与目标 Mac 的 CPU、Python 版本匹配的依赖 wheel。
 
@@ -25,7 +28,7 @@
 
 ```sh
 vault="$HOME/Documents/ReadPaper"
-bundle="$HOME/Downloads/PaperFlow-Offline-Installer-1.6.0"
+bundle="$HOME/Downloads/PaperFlow-Offline-Installer-1.7.0"
 python3 -m venv "$vault/.paperflow/.venv"
 . "$vault/.paperflow/.venv/bin/activate"
 sh "$bundle/install.sh" pip
