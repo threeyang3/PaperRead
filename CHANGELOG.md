@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.7.3 - 2026-12-06
+
+- Publish new Zotero GPT Pro follow-ups to ReadPaper after enabling publication once per Vault. Core creates or updates the paper by UID, writes the reading notes, discussion log and both indexes, and pushes to `main`. Network failures and concurrent updates are retried from the local queue.
+- Public entries retain the paper source link and PDF version. The personal PDF, annotations and user notes stay in the Vault.
 
 - Recover GPT Pro sidebar replies that finish after a later question or a Zotero restart. Keep each reply in its original discussion topic.
 - Verify the local PDF when an older paper record lacks a checksum. Preserve the recorded version and route conflicting Zotero attachments to manual review.
+
+- Update the release tooling dependency `filelock` to 4.3.3 in the Python 3.11, 3.12 and 3.13 lock files.
 
 ## 1.7.2 - 2026-12-05
 

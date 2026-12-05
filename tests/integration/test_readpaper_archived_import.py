@@ -542,7 +542,9 @@ def test_malformed_or_unverified_portable_uid_creates_no_paper(archived, uid):
     assert not vault_paper_record_path(vault, uid).exists()
 
 
-def test_reader_publication_creates_link_only_archive_retries_and_updates_same_paper(archived, tmp_path, monkeypatch):
+def test_reader_publication_creates_link_only_archive_retries_and_updates_same_paper(
+    archived, tmp_path, monkeypatch
+):
     import subprocess
     from paperflow import readpaper_publication as publication
     from paperflow.zotero.core_service import PaperFlowCoreService
@@ -552,7 +554,9 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
     add_archived_paper(source, vault, UID)
     upstream = tmp_path / "upstream.git"
     checkout = tmp_path / "publishing"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(upstream)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(upstream)], check=True, capture_output=True
+    )
     subprocess.run(["git", "clone", str(upstream), str(checkout)], check=True, capture_output=True)
 
     def git(*args):
@@ -571,13 +575,22 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
     def deliver(packet):
         return core.import_gpt_pro_reply(UID, json.dumps(packet).encode(), ["chatgpt-web"])
 
-    packet = {"paper_uid": UID, "source_version": 2, "pdf_sha256": entry["pdf_sha256"],
-              "producer": "gpt-pro", "protocol": "paperflow.discussion.v1", "section": "experiments",
-              "model": "ChatGPT", "provider": "chatgpt-web", "discussed_at": iso_utc(),
-              "question": "如何评测？", "answer": "分析报告了独立测试的结果。"}
+    packet = {
+        "paper_uid": UID,
+        "source_version": 2,
+        "pdf_sha256": entry["pdf_sha256"],
+        "producer": "gpt-pro",
+        "protocol": "paperflow.discussion.v1",
+        "section": "experiments",
+        "model": "ChatGPT",
+        "provider": "chatgpt-web",
+        "discussed_at": iso_utc(),
+        "question": "如何评测？",
+        "answer": "分析报告了独立测试的结果。",
+    }
     deliver(packet)
     folder = publication._outbox(vault, config)
-    job, = list((folder / "pending").glob("*.json"))
+    (job,) = list((folder / "pending").glob("*.json"))
 
     normal_git = publication._git
 
@@ -595,8 +608,19 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
     other = tmp_path / "maintainer"
     subprocess.run(["git", "clone", str(upstream), str(other)], check=True, capture_output=True)
     (other / "news.md").write_text("parallel archive update")
-    for args in (["add", "news.md"], ["-c", "user.name=Test", "-c", "user.email=test@example.test",
-                                      "commit", "-m", "parallel update"], ["push", "origin", "main"]):
+    for args in (
+        ["add", "news.md"],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-m",
+            "parallel update",
+        ],
+        ["push", "origin", "main"],
+    ):
         subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
     atomic_json(job, {**saved, "retry_after": 0})
     publication.publish_pending(vault)
@@ -605,8 +629,13 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
     first = git("rev-parse", "origin/main")
     assert git("show", "origin/main:news.md") == "parallel archive update"
     assert "[skip ci]" in git("log", "-1", "--format=%s", first)
-    assert json.loads(git("show", "origin/main:catalog.json"))["papers"][0]["pdf_state"] == "link-only"
-    assert all(not p.endswith((".pdf", "personal.txt")) for p in git("ls-tree", "-r", "--name-only", first).splitlines())
+    assert (
+        json.loads(git("show", "origin/main:catalog.json"))["papers"][0]["pdf_state"] == "link-only"
+    )
+    assert all(
+        not p.endswith((".pdf", "personal.txt"))
+        for p in git("ls-tree", "-r", "--name-only", first).splitlines()
+    )
     deliver(packet)
     publication.publish_pending(vault)
     git("fetch", "origin")
