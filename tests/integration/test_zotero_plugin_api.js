@@ -40,7 +40,7 @@ async function testReaderDiscussionDelivery() {
   const scope = { scope_key: "library:1:attachment:ABCD1234", conversation_id: "conversation", metadata_json: '{"parentItemKey":"PARENT01"}', newest: 101, count: 1 };
   const result = value => ({ getResultByName: key => value[key] });
   const rows = [row], stored = [], errors = [];
-  const db = { execute: async (_sql, args) => args.scope ? rows.filter(r => r.time >= args.since).map(result) : [result(scope)] };
+  const db = { execute: async (_sql, args) => args.scope ? rows.filter(r => r.time >= args.since || JSON.parse(args.pendingTimes).includes(r.time)).map(result) : [result(scope)] };
   const opts = { state: { since: 99, conversations: {} }, checkpoint: () => {}, report: e => errors.push(e.message),
     resolve: (library, key, parentKey) => api.readerPaper(library, key, parentKey),
     stage: async resolved => { assert.equal(resolved.attachment, pdf); return source; }, save: async packet => { stored.push(packet); return packet; } };
@@ -62,6 +62,37 @@ async function testReaderDiscussionDelivery() {
   scope.count++;
   await new PaperFlowReaderDiscussions(opts).scan(db);
   assert.deepEqual(stored.map(p => [p.provider, p.section]), [["chatgpt-web", "experiments"], ["gemini-web", "experiments"]]);
+  // GPT Pro can finish an existing row without changing its timestamp or the row count.
+  const late = { ...row, position: 5, time: 102, question: "请展开说明", answer: "" };
+  rows.push(late, { ...row, position: 7, time: 103, question: "有哪些局限？", answer: "Later turn" });
+  scope.count += 2;
+  scope.newest = 103;
+  await service.scan(db);
+  assert.deepEqual(stored.slice(2).map(p => p.question), ["有哪些局限？"]);
+  late.answer = "Completed after the later turn";
+  const restarted = new PaperFlowReaderDiscussions({ ...opts, state: JSON.parse(JSON.stringify(opts.state)) });
+  await restarted.scan(db);
+  await restarted.scan(db);
+  assert.deepEqual(stored.slice(2).map(p => [p.answer, p.section]),
+    [["Later turn", "limitations"], [late.answer, "experiments"]]);
+  rows.push({ ...row, position: 9, time: 104, question: "请再展开一点", answer: "Next turn" });
+  scope.newest = 104;
+  scope.count++;
+  await restarted.scan(db);
+  assert.equal(stored.at(-1).section, "limitations");
+  const sameTime = { ...row, position: 11, time: 105, question: "训练方法？", answer: "" };
+  rows.push(sameTime, { ...row, position: 13, time: 105, question: "成功率？", answer: "Measured results" });
+  scope.count += 2;
+  scope.newest = 105;
+  await restarted.scan(db);
+  sameTime.answer = "Earlier method";
+  await restarted.scan(db);
+  assert.equal(stored.at(-1).section, "method");
+  rows.push({ ...row, position: 15, time: 106, question: "请继续", answer: "More results" });
+  scope.count++;
+  scope.newest = 106;
+  await restarted.scan(db);
+  assert.equal(stored.at(-1).section, "results");
   assert.equal(sidebarPacket({ ...row, url: "https://chatgpt.com.example.com/" }, source), null);
   assert.equal(sidebarPacket({ ...row, answer: JSON.stringify({ ...stored[0], pdf_sha256: "b".repeat(64) }) }, source), null);
   assert.deepEqual(sidebarPacket({ ...row, answer: JSON.stringify(stored[0]) }, source), stored[0]);

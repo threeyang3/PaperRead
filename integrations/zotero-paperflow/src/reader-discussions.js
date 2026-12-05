@@ -41,25 +41,28 @@ function sidebarPacket(turn, source, previous) {
     discussed_at: new Date(turn.time).toISOString(), question: turn.question, answer: turn.answer };
 }
 
+// A placeholder may not have received its provider metadata yet.
+const readerCandidate = `COALESCE(json_extract(a.data_json,'$.api'),'') IN
+  ('','Zotero GPT Connector','https://api.openai.com/v1/chat/completions')`;
+
 const readerHistoryScopes = `
-  SELECT m.scope_key, m.conversation_id, c.metadata_json, MAX(m.created_at) AS newest, COUNT(*) AS count
-  FROM messages m JOIN conversations c USING(surface,scope_key,conversation_id)
-  WHERE m.surface='sidepanel' AND m.role='assistant' AND m.created_at>=:since
-    AND json_extract(m.data_json,'$.api') IN ('Zotero GPT Connector','https://api.openai.com/v1/chat/completions')
-  GROUP BY m.scope_key,m.conversation_id`;
+  SELECT a.scope_key, a.conversation_id, c.metadata_json, MAX(a.created_at) AS newest, COUNT(*) AS count
+  FROM messages a JOIN conversations c USING(surface,scope_key,conversation_id)
+  WHERE a.surface='sidepanel' AND a.role='assistant' AND a.created_at>=:since
+    AND ${readerCandidate}
+  GROUP BY a.scope_key,a.conversation_id`;
 
 const readerHistoryTurns = `
   SELECT a.created_at AS time, a.position, a.branch_id, a.variant_index,
     q.created_at AS asked, COALESCE(NULLIF(json_extract(q.data_json,'$.userInput'),''),q.content) AS question,
     a.content AS answer, json_extract(a.data_json,'$.model') AS model, json_extract(a.data_json,'$.url') AS url,
-    json_extract(a.data_json,'$.api') AS api
+    json_extract(a.data_json,'$.api') AS api, json_extract(a.data_json,'$.failed') AS failed
   FROM messages a JOIN messages q USING(surface,scope_key,conversation_id,branch_id,variant_index)
   WHERE a.surface='sidepanel' AND a.scope_key=:scope AND a.conversation_id=:conversation
     AND a.role='assistant' AND q.role='user' AND q.position=a.position-1
-    AND a.created_at>=:since AND q.created_at>=:installed
-    AND json_extract(a.data_json,'$.api') IN ('Zotero GPT Connector','https://api.openai.com/v1/chat/completions')
-    AND NOT COALESCE(json_extract(a.data_json,'$.failed'),0)
-    AND length(trim(a.content))>0
+    AND (a.created_at>=:since OR a.created_at IN (SELECT value FROM json_each(:pendingTimes)))
+    AND q.created_at>=:installed
+    AND ${readerCandidate}
   ORDER BY a.created_at,a.position,a.variant_index`;
 
 class PaperFlowReaderDiscussions {
@@ -70,56 +73,95 @@ class PaperFlowReaderDiscussions {
     const rows = await db.execute(readerHistoryScopes, { since: this.state.since });
     for (const row of rows) {
       if (!this.active) return;
-      const field = key => row.getResultByName(key);
-      const scope = field("scope_key"), conversation = field("conversation_id");
-      const key = JSON.stringify([scope, conversation]);
-      const cursor = this.state.conversations[key] || { time: this.state.since, seen: [] };
-      if (cursor.completeThrough === field("newest") && cursor.count === field("count")) continue;
-      try {
-        const meta = JSON.parse(field("metadata_json") || "{}");
-        // Modern Reader scope includes the library. Legacy attachment-only scopes
-        // are accepted only with an explicit matching library in the conversation.
-        const match = /^library:(\d+):attachment:([A-Z0-9]{8})$/.exec(scope);
-        const library = Number(match?.[1] || meta.libraryID);
-        const attachment = match?.[2] || scope;
-        if (!/^[A-Z0-9]{8}$/.test(attachment) || (meta.attachmentKey && meta.attachmentKey !== attachment)
-            || (meta.libraryID && Number(meta.libraryID) !== library)) continue;
-        const paper = await this.resolve(library, attachment, meta.parentItemKey);
-        if (!paper) continue;
-        const turns = await db.execute(readerHistoryTurns, { scope, conversation, since: cursor.time, installed: this.state.since });
-        let source;
-        for (const record of turns) {
-          if (!this.active) return;
-          const at = name => record.getResultByName(name);
-          const time = at("time");
-          const turnKey = JSON.stringify([at("branch_id"), at("variant_index"), at("position")]);
-          if (time === cursor.time && cursor.seen.includes(turnKey)) continue;
-          if (!source) source = await this.stage(paper);
-          if (!source?.sha256 || source.status === "manual-review") throw Error("waiting for matching PDF");
-          // Keep later questions usable if an attachment was replaced between turns.
-          const changed = source.modified > at("asked");
-          if (changed) this.report(Error("PDF 在提问后已更换，原回复保留在 GPT Pro 中"));
-          const packet = !changed && sidebarPacket({
-            time, url: at("url"), api: at("api"), model: at("model"), question: at("question"), answer: at("answer"),
-          }, source, cursor.section);
-          if (packet) {
-            if (!this.active) return;
-            const receipt = await this.save(packet);
-            if (receipt?.paper_uid !== source.snapshot.paper_uid) throw Error("missing PaperFlow receipt");
-            if (packet.section) cursor.section = packet.section;
-          }
-          cursor.seen = time === cursor.time ? [...cursor.seen, turnKey] : [turnKey];
-          cursor.time = time;
-          this.state.conversations[key] = cursor;
-          this.checkpoint(this.state);
-        }
-        cursor.count = field("count");
-        cursor.completeThrough = field("newest");
-        this.state.conversations[key] = cursor;
-        this.checkpoint(this.state);
-      } catch (error) { complete = false; this.report(error); }
+      try { await this.scanConversation(db, row); }
+      catch (error) { complete = false; this.report(error); }
     }
     return complete;
+  }
+
+  saveCursor(key, cursor, pending) {
+    const conversations = { ...this.state.conversations, [key]: { ...cursor, pending: { ...pending } } };
+    this.checkpoint({ ...this.state, conversations });
+    this.state.conversations = conversations;
+  }
+
+  async scanConversation(db, row) {
+    const field = key => row.getResultByName(key);
+    const scope = field("scope_key"), conversation = field("conversation_id");
+    const key = JSON.stringify([scope, conversation]);
+    const cursor = { time: this.state.since, seen: [], ...this.state.conversations[key] };
+    if (cursor.pending && !Object.keys(cursor.pending).length &&
+        cursor.completeThrough === field("newest") && cursor.count === field("count")) return;
+    const meta = JSON.parse(field("metadata_json") || "{}");
+    // Modern Reader scope includes the library. Legacy attachment-only scopes
+    // are accepted only with an explicit matching library in the conversation.
+    const match = /^library:(\d+):attachment:([A-Z0-9]{8})$/.exec(scope);
+    const library = Number(match?.[1] || meta.libraryID);
+    const attachment = match?.[2] || scope;
+    if (!/^[A-Z0-9]{8}$/.test(attachment) || (meta.attachmentKey && meta.attachmentKey !== attachment)
+        || (meta.libraryID && Number(meta.libraryID) !== library)) return;
+    const paper = await this.resolve(library, attachment, meta.parentItemKey);
+    if (!paper) return;
+    // A reply can complete in place after a later turn is already archived.
+    // Older checkpoints need one scan to discover outstanding placeholders.
+    const since = cursor.pending ? cursor.time : this.state.since;
+    const pendingTurns = { ...cursor.pending };
+    const turns = await db.execute(readerHistoryTurns, {
+      scope, conversation, since, installed: this.state.since,
+      pendingTimes: JSON.stringify([...new Set(Object.values(pendingTurns).map(p => p.time))]),
+    });
+    const remaining = {};
+    let source;
+    for (const record of turns) {
+      if (!this.active) return;
+      const at = name => record.getResultByName(name);
+      const time = at("time");
+      const position = at("position");
+      const turnKey = JSON.stringify([at("branch_id"), at("variant_index"), position]);
+      const pending = pendingTurns[turnKey];
+      if (!at("api") || at("failed") || !at("answer")?.trim() ||
+          (at("api") === "Zotero GPT Connector" && (!at("url") || !at("model")))) {
+        const placeholder = { time, section: pending?.section ?? cursor.section ?? "problem" };
+        remaining[turnKey] = placeholder;
+        pendingTurns[turnKey] = placeholder;
+        continue;
+      }
+      if (!pending && (time < cursor.time || (time === cursor.time && cursor.seen.includes(turnKey)))) continue;
+      if (!source) source = await this.stage(paper);
+      if (!source?.sha256 || source.status === "manual-review") throw Error("waiting for matching PDF");
+      if (!this.active) return;
+      const section = await this.deliverTurn(at, source, pending?.section ?? cursor.section);
+      if (!this.active) return;
+      // A recovered reply can share the later turn's millisecond timestamp.
+      const updatesTopic = time > cursor.time || (time === cursor.time &&
+        (!pending || cursor.seen.every(seen => JSON.parse(seen)[2] <= position)));
+      if (section && updatesTopic) cursor.section = section;
+      delete pendingTurns[turnKey];
+      if (time >= cursor.time) {
+        cursor.seen = time === cursor.time ? [...cursor.seen, turnKey] : [turnKey];
+        cursor.time = time;
+      }
+      this.saveCursor(key, cursor, pendingTurns);
+    }
+    if (!this.active) return;
+    cursor.count = field("count");
+    cursor.completeThrough = field("newest");
+    this.saveCursor(key, cursor, remaining);
+  }
+
+  async deliverTurn(at, source, previousSection) {
+    if (source.modified > at("asked")) {
+      this.report(Error("PDF 在提问后已更换，原回复保留在 GPT Pro 中"));
+      return;
+    }
+    const packet = sidebarPacket({
+      time: at("time"), url: at("url"), api: at("api"), model: at("model"),
+      question: at("question"), answer: at("answer"),
+    }, source, previousSection);
+    if (!packet) return;
+    const receipt = await this.save(packet);
+    if (receipt?.paper_uid !== source.snapshot.paper_uid) throw Error("missing PaperFlow receipt");
+    return packet.section;
   }
 }
 globalThis.PaperFlowReaderDiscussions = PaperFlowReaderDiscussions;

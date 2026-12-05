@@ -32,6 +32,19 @@ def paper_record_path(root: Path, paper_uid: str) -> Path:
     return legacy if legacy.is_file() and not canonical.is_file() else canonical
 
 
+def checked_paper_path(root: Path, paper_uid: str) -> Path:
+    if not paper_uid or len(paper_uid) > 200 or "\x00" in paper_uid:
+        raise ValueError("invalid paper_uid")
+    return paper_record_path(root, paper_uid)
+
+
+def paper_component(value: object) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > 200 or "\x00" in text:
+        raise ValueError("invalid paper UID")
+    return safe_component(text.replace(":", "_"))
+
+
 def state_root(root: Path) -> Path:
     return root / "state" if standalone(root) else root / ".paperflow/state"
 

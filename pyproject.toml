@@ -112,6 +112,7 @@ include = [
   "src/paperflow/pipeline/daily_brief.py",
   "src/paperflow/pipeline/visuals.py",
   "src/paperflow/utils.py",
+  "src/paperflow/zotero/paper_import.py",
   "src/paperflow/zotero/core_service.py",
   "src/paperflow/zotero/mapping.py",
   "src/paperflow/zotero/mapping_index.py",

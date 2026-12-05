@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Recover GPT Pro sidebar replies that finish after a later question or a Zotero restart. Keep each reply in its original discussion topic.
+- Verify the local PDF when an older paper record lacks a checksum. Preserve the recorded version and route conflicting Zotero attachments to manual review.
+
 ## 1.7.2 - 2026-12-05
 
 - Archive new GPT Pro Reader web replies under the matching PDF in the Papers analysis and discussion log.

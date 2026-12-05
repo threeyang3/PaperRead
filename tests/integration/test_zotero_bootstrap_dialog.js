@@ -129,6 +129,27 @@ assert.ok(new loaded() instanceof LoadedCoreClient);
 
 console.log("PaperFlow Zotero Core client loader tests passed");
 
+// Zotero can replace its main window without reloading the plugin sandbox.
+const readerScript = fs.readFileSync(path.resolve(__dirname,
+  "../../integrations/zotero-paperflow/src/reader-discussions.js"), "utf8");
+let readerLoads = 0;
+loaderSandbox.rememberPluginRoot({ rootURI: "file:///plugin/" });
+vm.runInContext("services.scriptloader.loadSubScript = (...args) => reloadReader(...args)", loaderSandbox);
+loaderSandbox.reloadReader = spec => {
+  assert.equal(spec, "file:///plugin/src/reader-discussions.js");
+  readerLoads++;
+  vm.runInContext(readerScript, loaderSandbox);
+};
+loaderSandbox.PathUtils = path;
+loaderSandbox.Zotero.DataDirectory = { dir: "/fixture" };
+const replacementWindow = { setTimeout() { return 1; }, clearTimeout() {} };
+const firstWindow = { ...replacementWindow };
+loaderSandbox.Zotero.getMainWindows = () => [replacementWindow];
+loaderSandbox.startReaderDiscussions(firstWindow);
+loaderSandbox.onMainWindowUnload({ window: firstWindow });
+assert.equal(readerLoads, 1);
+assert.equal(vm.runInContext("readerWindow", loaderSandbox), replacementWindow);
+
 class XpcomLoadedCoreClient {}
 const xpcomPrompt = {
   prompt() { return false; },
