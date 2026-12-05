@@ -2316,6 +2316,18 @@ def readpaper_retry_writebacks(
         raise typer.Exit(1)
 
 
+@readpaper_app.command("publication")
+def readpaper_publication(
+    action: Annotated[str, typer.Argument()] = "status",
+    repository: Annotated[Path | None, typer.Option("--repository", file_okay=False)] = None,
+    vault: Annotated[Path | None, typer.Option("--vault")] = None,
+):
+    """Enable, pause or inspect automatic publication of new GPT Pro replies to main."""
+    from paperflow.readpaper_publication import configure_publication
+
+    _echo_json(configure_publication(resolve_vault_root(vault), action, repository))
+
+
 @readpaper_app.command("auto-sync")
 def readpaper_auto_sync(
     action: Annotated[str, typer.Argument()] = "status",

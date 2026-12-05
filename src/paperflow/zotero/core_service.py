@@ -1152,7 +1152,12 @@ class PaperFlowCoreService:
         mismatch = handoff_mismatch(self.root, packet)
         if mismatch and accepted_providers != [packet.get("provider")]:
             return {**mismatch, "error": "回包与最近准备的提示词不同。"}
-        return PaperApplicationService(self.root).consume_web_packet(packet, paper_uid=paper_uid)
+        receipt = PaperApplicationService(self.root).consume_web_packet(packet, paper_uid=paper_uid)
+        if "discussion_id" in receipt:
+            from paperflow.readpaper_publication import enqueue_turn
+
+            enqueue_turn(self.root, {**packet, "id": receipt["discussion_id"]})
+        return receipt
 
     def ai_markdown(self, paper_uid: str, *, item_key: str = "") -> dict[str, Any]:
         """Return rendered AI Markdown without writing to Zotero or the Vault."""
@@ -1997,12 +2002,14 @@ class PaperFlowCoreService:
         }
 
     def _start_scheduler(self) -> None:
+        from paperflow.readpaper_publication import publish_pending
         from paperflow.readpaper_sync import refresh
 
         def loop() -> None:
             while not self.worker_stop.is_set():
                 self.scheduler.tick()
                 try:
+                    publish_pending(self.root)
                     refresh(self.root)
                 except LockBusyError:
                     pass

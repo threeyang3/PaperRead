@@ -136,6 +136,7 @@ def _import_locked(cfg: Config, packet: dict, repository: Path | None, *, retry:
     result = {
         "paper_uid": uid,
         "discussion_reused": reused,
+        "discussion_id": digest,
         "section": turn["section"],
         "note_path": record["note_path"],
         "dialogue_path": log.relative_to(cfg.root).as_posix(),

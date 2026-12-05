@@ -1,0 +1,183 @@
+"""Durable, per-Vault publication of opted-in GPT Pro follow-ups to ReadPaper main."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from paperflow.clock import parse_aware_datetime
+from paperflow.discussion import _validated_turn
+from paperflow.locking import FileLock
+from paperflow.paths.service import vault_paper_record_path
+from paperflow.pdf_resolver import resolve_pdf_version
+from paperflow.reading import reading_folder
+from paperflow.readpaper import _catalog, _object
+from paperflow.readpaper_discussion import export_discussion
+from paperflow.readpaper_sync import _git
+from paperflow.security.paths import resolve_under
+from paperflow.utils import atomic_json, iso_utc, sha256_bytes
+
+
+def _settings(vault: Path) -> Path:
+    return vault / ".paperflow/runtime/readpaper-publication.json"
+
+
+def _outbox(vault: Path, config: dict) -> Path:
+    return (
+        vault / ".paperflow/state/readpaper-publication" / sha256_bytes(config["remote"].encode())
+    )
+
+
+def _remote(repo: Path) -> str:
+    url = _git(repo, "remote", "get-url", "--push", "origin")
+    if Path(url).is_absolute():
+        return str(Path(url).resolve())
+    parts = urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(
+            "Use an HTTPS ReadPaper origin with credentials kept in Git's credential store"
+        )
+    return url
+
+
+def configure_publication(vault: Path, action: str, repo: Path | None = None) -> dict:
+    path = _settings(vault)
+    with FileLock(path.with_suffix(".lock")):
+        config = _object(path) if path.is_file() else {"enabled": False}
+        if action == "enable":
+            if not (vault / ".paperflow/workspace.yaml").is_file() or repo is None:
+                raise ValueError("Select an initialized Vault and a ReadPaper checkout")
+            repo = repo.resolve()
+            if repo.is_relative_to(vault.resolve()) or vault.resolve().is_relative_to(repo):
+                raise ValueError("Select a checkout separate from the Vault")
+            _catalog(repo)
+            remote = _remote(repo)
+            if _git(repo, "symbolic-ref", "--short", "HEAD") != "main":
+                raise ValueError("Select the ReadPaper main checkout")
+            if not config.get("enabled") or config.get("remote") != remote:
+                config["since"] = iso_utc()
+            config.update(enabled=True, repository=str(repo), remote=remote)
+            atomic_json(path, config)
+        elif action == "pause":
+            config["enabled"] = False
+            atomic_json(path, config)
+        elif action != "status":
+            raise ValueError("Use enable, pause or status")
+        if "remote" in config:
+            folder = _outbox(vault, config)
+            state = folder / "last-result.json"
+            return {
+                **config,
+                "pending": len(list((folder / "pending").glob("*.json"))),
+                "last_result": _object(state) if state.is_file() else None,
+            }
+        return config
+
+
+def enqueue_turn(vault: Path, turn: dict, *, include_existing: bool = False) -> None:
+    path = _settings(vault)
+    if turn["producer"] != "gpt-pro" or not path.is_file():
+        return
+    config = _object(path)
+    if not config.get("enabled") or (
+        not include_existing
+        and parse_aware_datetime(turn["discussed_at"]) < parse_aware_datetime(config["since"])
+    ):
+        return
+    item = resolve_under(_outbox(vault, config), "pending", turn["id"] + ".json")
+    if not item.is_file():
+        atomic_json(item, {k: turn[k] for k in ("id", "paper_uid", "source_version")})
+
+
+def _read_turn(vault: Path, item: dict) -> tuple[dict, dict]:
+    uid = item["paper_uid"]
+    record = _object(vault_paper_record_path(vault, uid))
+    pdf = resolve_pdf_version(vault, uid, item["source_version"], record)
+    folder = reading_folder(vault, pdf.relative_path)
+    raw = _object(resolve_under(folder, "turns", item["id"] + ".json"))
+    turn = _validated_turn({k: v for k, v in raw.items() if k not in {"id", "local_date"}})
+    if (
+        turn != raw
+        or turn["id"] != item["id"]
+        or turn["paper_uid"] != uid
+        or turn["producer"] != "gpt-pro"
+        or turn["source_version"] != pdf.version
+        or turn["pdf_sha256"] != pdf.sha256
+    ):
+        raise ValueError("Archived GPT Pro reply and local paper version disagree")
+    return turn, record
+
+
+def _publish(config: dict, vault: Path, item: dict) -> str:
+    turn, record = _read_turn(vault, item)
+    repo, remote = Path(config["repository"]), config["remote"]
+    if _remote(repo) != remote:
+        raise ValueError("Configured ReadPaper origin has changed")
+    # Build only on the remote main tree. User edits, staged files and local-only
+    # commits from the regular checkout cannot enter this publication.
+    with tempfile.TemporaryDirectory(prefix="paperflow-publication-") as temp:
+        stage = Path(temp)
+        _git(stage, "init", "--quiet")
+        _git(stage, "fetch", "--no-tags", "--depth=1", repo.as_uri(), "HEAD")
+        _git(
+            stage, "fetch", "--no-tags", "--depth=1", remote, "refs/heads/main", authenticated=True
+        )
+        _git(stage, "checkout", "--detach", "--quiet", "FETCH_HEAD")
+        result = export_discussion(stage, vault, turn, public_record=record)
+        notes = [Path(path).relative_to(stage.resolve()).as_posix() for path in result.values()]
+        metadata = _catalog(stage)[turn["paper_uid"].casefold()]["metadata_path"]
+        _git(stage, "add", "--", "catalog.json", "analysis-index.json", metadata, *notes)
+        if _git(stage, "diff", "--cached", "--name-only"):
+            _git(
+                stage,
+                "-c",
+                "user.name=PaperFlow",
+                "-c",
+                "user.email=paperflow@users.noreply.github.com",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-m",
+                f"Archive GPT Pro discussion for {turn['paper_uid']} [skip ci]",
+            )
+            _git(stage, "push", remote, "HEAD:refs/heads/main", authenticated=True)
+        return _git(stage, "rev-parse", "HEAD")
+
+
+def publish_pending(vault: Path) -> None:
+    path = _settings(vault)
+    if not path.exists():
+        return
+    with FileLock(path.with_suffix(".lock")):
+        config = _object(path)
+        if not config.get("enabled"):
+            return
+        folder = _outbox(vault, config)
+        pending = folder / "pending"
+        for job in sorted(pending.glob("*.json"), key=lambda p: p.stat().st_mtime_ns):
+            item = _object(job)
+            if time.time() < item.get("retry_after", 0):
+                continue
+            result = {"id": item["id"], "paper_uid": item["paper_uid"], "at": iso_utc()}
+            try:
+                if not re.fullmatch(r"[0-9a-f]{64}", job.stem) or job.stem != item["id"]:
+                    raise ValueError("Invalid publication queue identity")
+                result["commit"] = _publish(config, vault, item)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                item.update(error=str(exc), retry_after=time.time() + 60)
+                atomic_json(job, item)
+                result["error"] = str(exc)
+            atomic_json(folder / "last-result.json", result)
+            if "commit" in result:
+                job.unlink()

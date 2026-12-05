@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -28,14 +30,24 @@ def _read(path: Path) -> dict[str, Any]:
     return _object(path) if path.is_file() else {}
 
 
-def _git(repo: Path, *args: str, timeout: int = 30) -> str:
+def _git(repo: Path, *args: str, timeout: int = 30, authenticated: bool = False) -> str:
     git, env = git_runtime()
+    helpers = [] if authenticated else ["-c", "credential.helper="]
+    if authenticated and any(a.startswith("https://github.com/") for a in args):
+        gh = shutil.which("gh", path=env.get("PATH"))
+        installed = Path.home() / ".local/bin/gh"
+        if not gh and installed.is_file():
+            gh = str(installed)
+        if gh:
+            helpers.extend([
+                "-c", "credential.https://github.com.helper=", "-c",
+                "credential.https://github.com.helper=!" + shlex.quote(gh) + " auth git-credential",
+            ])
     cmd = [
         git or "git",
         "-c",
         f"core.hooksPath={os.devnull}",
-        "-c",
-        "credential.helper=",
+        *helpers,
         "-c",
         "credential.interactive=false",
         "-c",

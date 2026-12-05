@@ -76,7 +76,7 @@ paperflow paper import-web-result "<result.json>" --vault "<Vault>"
 
 1.7.2 也支持从追问开始。首次保存追问后，从论文主页点 **AI 分析** 即可看到对应章节，从 **后续讨论** 可读到同一条原答。完整分析和质量评分可在日后补上。
 
-日常导入写入 Vault。需要把这一轮也保存在本机 ReadPaper 时，在控制中心展开 **ReadPaper 仓库与其他分析后端**，填写一次本机仓库目录，点击 **将已复制的追问写入本机 ReadPaper**。文件方式如下。
+日常导入写入 Vault。开启[自动发布](readpaper.md#自动发布-zotero-gpt-pro-追问到阅览室)后，Zotero 新追问随之发布到 ReadPaper 的 `main`。需要单独把某一轮保存在本机 ReadPaper 时，在控制中心展开 **ReadPaper 仓库与其他分析后端**，填写一次本机仓库目录，点击 **将已复制的追问写入本机 ReadPaper**。文件方式如下。
 
 ```text
 paperflow paper import-web-result "<追问.json>" --vault "<Vault>" --write-to-readpaper "<ReadPaper checkout>"
