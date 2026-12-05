@@ -422,6 +422,7 @@ def zotero_service_start(
     core_root: Path | None = typer.Option(None, "--data-root"),
     port: int | None = typer.Option(None, "--port", min=1024, max=65535),
     auto_port: bool = typer.Option(False, "--auto-port", help="由操作系统分配空闲的本机端口。"),
+    managed: bool = typer.Option(False, "--managed", help="在 macOS 登录会话中托管桌面 Core。"),
 ):
     """启动后台 Core 服务；只创建随机会话令牌，不接受命令执行。"""
     root = _service_root(vault, core_root)
@@ -436,28 +437,16 @@ def zotero_service_start(
                 if time.monotonic() >= deadline:
                     raise typer.BadParameter("Timed out waiting for the other Core launcher") from None
                 time.sleep(0.1)
-        _start_core_process(root, core_root, port, auto_port)
+        _start_core_process(root, core_root, port, auto_port, managed=managed)
 
 
-def _start_core_process(root: Path, core_root: Path | None, port: int | None, auto_port: bool):
+def _start_core_process(root: Path, core_root: Path | None, port: int | None, auto_port: bool, *, managed: bool = False):
     from paperflow.obsidian.onboarding import check_core
 
     if port is None and (root / ".paperflow/workspace.yaml").is_file():
         _, settings = load_workspace_settings(root)
         port = settings.zotero.environment.core_service_port
     port = 0 if auto_port else (port or 23140)
-    session_path = state_root(root) / "zotero-core-session.json"
-    existing = read_session(root)
-    if existing and _pid_alive(existing.get("pid")):
-        try:
-            verified = check_core(root)
-        except ValueError as exc:
-            raise typer.BadParameter("A recorded Core process exists but authentication failed; inspect duplicate instances before restarting") from exc
-        _echo_json({"status": "already-running", "base_url": verified["base_url"],
-                    "authenticated": True, "session_state": session_path.relative_to(root).as_posix()})
-        return
-    if existing:
-        session_path.unlink(missing_ok=True)
     flag = "--data-root" if core_root is not None else "--vault"
     command = [
         sys.executable,
@@ -471,6 +460,23 @@ def _start_core_process(root: Path, core_root: Path | None, port: int | None, au
         str(root),
         *(["--auto-port"] if auto_port else ["--port", str(port)]),
     ]
+    if sys.platform == "darwin":
+        from paperflow.zotero import macos_service
+        if managed or macos_service.configured(root):
+            _echo_json(macos_service.start(root, command, configure=managed, standalone=core_root is not None))
+            return
+    session_path = state_root(root) / "zotero-core-session.json"
+    existing = read_session(root)
+    if existing and _pid_alive(existing.get("pid")):
+        try:
+            verified = check_core(root)
+        except ValueError as exc:
+            raise typer.BadParameter("A recorded Core process exists but authentication failed; inspect duplicate instances before restarting") from exc
+        _echo_json({"status": "already-running", "base_url": verified["base_url"],
+                    "authenticated": True, "session_state": session_path.relative_to(root).as_posix()})
+        return
+    if existing:
+        session_path.unlink(missing_ok=True)
     creationflags = 0
     if os.name == "nt":
         creationflags = (
@@ -488,6 +494,7 @@ def _start_core_process(root: Path, core_root: Path | None, port: int | None, au
         stdout=(runtime / "zotero-core-service.out.log").open("ab"),
         stderr=(runtime / "zotero-core-service.err.log").open("ab"),
         creationflags=creationflags,
+        start_new_session=os.name == "posix",
         # Modern Windows Python supports close_fds with redirected stdio.
         # Inheriting Obsidian's pipes keeps the CLI's Node "close" event pending
         # for the entire Core lifetime even though the launch command has exited.
@@ -576,6 +583,17 @@ def zotero_service_stop(
     core_root: Path | None = typer.Option(None, "--data-root"),
 ):
     root = _service_root(vault, core_root)
+    if sys.platform == "darwin":
+        from paperflow.zotero import macos_service
+        if macos_service.configured(root):
+            with FileLock(runtime_root(root) / "zotero-core-start.lock"):
+                macos_service.unload(root)
+                _stop_core_process(root)
+            return
+    _stop_core_process(root)
+
+
+def _stop_core_process(root: Path) -> None:
     session = read_session(root)
     if not session:
         _echo_json({"status": "already-stopped"})

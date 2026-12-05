@@ -192,7 +192,8 @@ def setup(vault: Path, bundle: Path, app_data: Path) -> dict:
         if not state.get("enabled") or Path(state["repository"]) != checkout:
             configure(vault, checkout, state.get("provider", "chatgpt-web"), enabled=True)
         subprocess.run([sys.executable, "-I", "-m", "paperflow.cli", "zotero", "service", "start",
-                        "--vault", str(vault), "--auto-port"], check=True, timeout=45)
+                        "--vault", str(vault), "--auto-port", *(["--managed"] if sys.platform == "darwin" else [])],
+                       check=True, timeout=45)
         check_core(vault)
         restart_core = not (read_session(vault) or {}).get("instance_id")
         install_zotero(vault, bundle, profile)
