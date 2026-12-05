@@ -2340,7 +2340,7 @@ def readpaper_publication(
     repository: Annotated[Path | None, typer.Option("--repository", file_okay=False)] = None,
     vault: Annotated[Path | None, typer.Option("--vault")] = None,
 ):
-    """Enable, pause or inspect automatic publication of new GPT Pro replies to main."""
+    """Enable, resume, pause or inspect publication of archived and new GPT Pro replies to main."""
     from paperflow.readpaper_publication import configure_publication
 
     _echo_json(configure_publication(resolve_vault_root(vault), action, repository))

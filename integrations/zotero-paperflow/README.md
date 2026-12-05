@@ -9,9 +9,9 @@
 - 事件观察器默认等待 10 秒（可在 Zotero 偏好中用 `extensions.paperflow-zotero.eventDebounceMs` 调整）再将个人文库中新建或变更的书目与 PDF 同步到本机 Core。分类变更和附件稍后到达都可触发同步；
 - Item Tree 状态列、Item Pane、PaperFlow Collection 和“使用 GPT Pro 分析…”菜单均已接入。
 
-1.7.4 图形安装器会把所选库登记到本机 Zotero 默认配置里。首次启用插件后即可自动启动并连接该库的 Core，无需填写令牌。每次连接受保护的接口前，插件会核对本次 Core 实例，并读取当前会话凭据。可在 **设置 → PaperFlow → 检查连接** 验证。
+1.7.5 图形安装器会把所选库登记到本机 Zotero 默认配置里。首次启用插件后即可自动启动并连接该库的 Core，无需填写令牌。每次连接受保护的接口前，插件会核对本次 Core 实例，并读取当前会话凭据。可在 **设置 → PaperFlow → 检查连接** 验证。
 
-1.7.4 支持将 arXiv 论文直接保存到个人文库的任意分类或未分类。Core 收到书目后自动在 Papers 建立论文主页，PDF 校验完成后补上原文链接。要分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…**，选网页服务并点击 **准备 GPT Pro 分析**。在已打开 PDF 的 GPT 侧栏上传附件、粘贴提示词并发送。在阅读侧栏也可以直接就当前 PDF 提问。开启联动后，PaperFlow 会从 GPT Pro 的附件会话自动归档新回复。浮动窗的回复可在分析面板手动导入。已有高光可用 **同步选中论文标注** 导入。[网页分析与追问](../../docs/web-analysis-exchange.md)
+1.7.5 支持将 arXiv 论文直接保存到个人文库的任意分类或未分类。Core 收到书目后自动在 Papers 建立论文主页，PDF 校验完成后补上原文链接。要分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…**，选网页服务并点击 **准备 GPT Pro 分析**。在已打开 PDF 的 GPT 侧栏上传附件、粘贴提示词并发送。在阅读侧栏也可以直接就当前 PDF 提问。开启联动后，PaperFlow 会从 GPT Pro 的附件会话自动归档新回复。浮动窗的回复可在分析面板手动导入。已有高光可用 **同步选中论文标注** 导入。[网页分析与追问](../../docs/web-analysis-exchange.md)
 
 独立安装时，插件的“PaperFlow：查看状态”菜单先探测 loopback Core 的 `/health`，再访问受保护的 job 接口验证会话，不会把 Zotero 数据发送到公网。论文数据接口仍要求每次 Core 启动随机生成的 PaperFlow session token；首次连接还会建立一个本机设备配对。配对密钥只保存于 Zotero 本机偏好设置，Core 只在被忽略的本机 state 中保存其哈希。Core 重启后插件用设备配对自动换取新的 session token，不再要求用户反复复制粘贴。配对密钥和 session token都不写入插件源码或 Zotero 数据库。
 

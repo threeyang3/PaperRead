@@ -2,7 +2,7 @@
 
 GPT Pro 指 Zotero 的 Awesome GPT 插件。在日常流程中，GPT Pro 负责调用本机 Edge 中的 ChatGPT、DeepSeek 或 Gemini；PaperFlow 根据本地 PDF 准备提示词，再校验并导入结构化回复。
 
-## 日常在阅读侧栏追问（1.7.4）
+## 日常在阅读侧栏追问（1.7.5）
 
 在个人文库打开论文 PDF，点阅读器右侧的 **GPT**。连接目标网页后，在 GPT Pro 中给当前论文提问；新会话可选 **PDF 全文** 作为上下文，或先用 GPT Pro 上传当前 PDF。普通中文问题即可。
 
@@ -18,7 +18,7 @@ macOS 上，阅读窗口隐藏时也能提交问题并自动归档。自动化�
 
 ## 日常分析
 
-1. **从 Zotero 开始（1.7.4）**。在 arXiv 点 Zotero Connector，将论文保存到个人文库，放在未分类或任意分类都可以。已有论文也可以直接在阅读侧栏发起追问。书目到达后 Papers 即生成主页，PDF 下载到本机并通过校验后，主页会出现原文链接。
+1. **从 Zotero 开始（1.7.5）**。在 arXiv 点 Zotero Connector，将论文保存到个人文库，放在未分类或任意分类都可以。已有论文也可以直接在阅读侧栏发起追问。书目到达后 Papers 即生成主页，PDF 下载到本机并通过校验后，主页会出现原文链接。
 2. 右键该论文，选择 **PaperFlow：使用 GPT Pro 分析…**。选择 GPT Pro 已连接的 ChatGPT、DeepSeek 或 Gemini，再点 **准备 GPT Pro 分析**。PaperFlow 打开对应的 Zotero PDF 并复制提示词。若 PDF 仍在下载，完成后重试即可。在 Reader 中也可以从 **工具 → PaperFlow → 打开控制中心 → 分析** 进入。
 3. 在该 PDF 的右侧 **GPT** 侧栏点 **上传附件**。确认网页出现 PDF 文件卡片后，在侧栏粘贴提示词并发送。提示词已包含论文标识、版本、PDF 哈希和回复格式。阅读侧栏收到完整结构化回复后，PaperFlow 会核验并自动更新分析页。如果模型只返回普通笔记，这一轮会作为追问保存；需要完整结构化分析时，可以在同一会话要求模型按提示词返回 JSON。
 4. 仍在使用 1.7.1 或需要手动导入时，复制 JSON 代码块或完整回复，在 Zotero 打开 **PaperFlow 控制中心 → 分析 → 保存已复制的 GPT Pro 回复到 Vault**。也可以在 Obsidian 使用 **导入已复制的 GPT Pro 回复**。已有 JSON 文件可点 **导入 JSON 文件**。已开启 ReadPaper 自动同步的归档论文，Zotero 会后台补上新版 Markdown。其他论文可从对应条目的 PaperFlow 菜单附加当前 AI Markdown。[启用自动同步](readpaper.md#自动同步到-obsidian-和-zotero)

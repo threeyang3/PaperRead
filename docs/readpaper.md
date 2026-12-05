@@ -21,15 +21,18 @@ PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local
 
 ## 自动发布 Zotero GPT Pro 追问到阅览室
 
-为使用公开仓库的 Vault 开启一次发布后，Zotero 的 GPT Pro 归档新回复时，Core 会将这一轮的问题、回答、模型、日期和 PDF 版本信息排入发布队列。Core 运行时约每 20 秒处理队列。首次遇到论文时会按 UID 建立带来源链接的条目，之后沿用原条目，更新精读、讨论日志和两份索引，一次提交到远端 `main`。公开阅览室刷新即可看到。论文 PDF、高光和独立的个人笔记留在 Vault。
+从 1.7.5 开始，首次开启或恢复自动发布时，Core 会在后台核对这个 Vault 中各篇论文、各 PDF 版本的 GPT Pro 历史问答，并读取目标仓库最新的 `main`。精读、讨论日志及对应索引都已收录的问答会按编号跳过，缺少的问答会自动补齐。Core 重启后也会重新核对。
+
+Zotero 的 GPT Pro 归档新回复时，Core 会将这一轮的问题、回答、模型、日期和 PDF 版本信息排入发布队列。Core 运行时约每 20 秒处理队列。首次遇到论文时会按 UID 建立带来源链接的条目，之后沿用原条目，更新精读、讨论日志和索引。公开阅览室刷新即可看到。论文 PDF、高光和独立的个人笔记留在 Vault。
 
 ```sh
 paperflow readpaper publication enable --vault "<Vault>" --repository "<ReadPaper checkout>"
 paperflow readpaper publication status --vault "<Vault>"
 paperflow readpaper publication pause --vault "<Vault>"
+paperflow readpaper publication resume --vault "<Vault>"
 ```
 
-目标仓库取自所选 checkout 的 `origin`，需要当前 Git 身份具备推送到 `main` 的权限。发布沿用已有 Git 凭据或已登录的 GitHub CLI。断网、推送被拒或远端同时更新时，任务保存在 Vault 中，Core 稍后从最新 `main` 重试。暂停会保留待发任务。开启前的旧问答维持原有可见范围。
+目标仓库取自所选 checkout 的 `origin`，需要当前 Git 身份具备推送到 `main` 的权限。断网或推送冲突时，Core 会自动重试。暂停会保留待发任务。恢复时沿用已选仓库，并补发暂停期间归档的问答。`status` 中的 `history` 显示最近核对的提交、已齐全和待补的数量，`pending` 显示当前队列长度。先前版本按“仅发布新回复”开启的库，在下一次开启或恢复时纳入历史问答。
 
 ## 按论文查找分析
 

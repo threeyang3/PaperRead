@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.5 - 2026-12-06
+
+- Enabling or resuming ReadPaper publication compares archived GPT Pro replies in the selected vault with the target repository’s latest `main`. Core fills gaps in the reading notes, discussion log and analysis index, including replies saved while publication was paused.
+- A Core restart checks the remote again after historical publication has been enabled. Existing turn IDs are skipped, and a failed comparison retries automatically. Publication status remains readable during a background check.
+- For vaults set up with the earlier new-replies-only policy, enable or resume publication once to include historical replies.
+
 ## 1.7.4 - 2026-12-06
 
 - On macOS, the desktop installer starts a background supervisor for the selected vault. An upgrade can adopt an active Core. If Core exits unexpectedly, the supervisor starts the configured runtime and the open Zotero reader can archive replies already saved by GPT Pro.
