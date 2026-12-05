@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.4 - 2026-12-06
+
+- On macOS, the desktop installer starts a background supervisor for the selected vault. An upgrade can adopt an active Core. If Core exits unexpectedly, the supervisor starts the configured runtime and the open Zotero reader can archive replies already saved by GPT Pro.
+- Recovered replies keep their original paper section and discussion entry. Vaults with ReadPaper publication enabled continue synchronizing each follow-up once. Stopping Core explicitly also stops supervision.
+- On POSIX systems, a background Core starts in its own session so cleanup of the launcher's process group leaves it running.
+
 ## 1.7.3 - 2026-12-06
 
 - Publish new Zotero GPT Pro follow-ups to ReadPaper after enabling publication once per Vault. Core creates or updates the paper by UID, writes the reading notes, discussion log and both indexes, and pushes to `main`. Network failures and concurrent updates are retried from the local queue.

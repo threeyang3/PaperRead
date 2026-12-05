@@ -1,8 +1,8 @@
 # macOS 安装
 
-## 图形安装（1.7.3）
+## 图形安装（1.7.4）
 
-[下载桌面安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.3/PaperFlow-Offline-Installer-1.7.3.zip)
+[下载桌面安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.4/PaperFlow-Offline-Installer-1.7.4.zip)
 
 准备 Obsidian Desktop 并至少启动一次 Zotero。首次安装请保持联网。安装器按平台自动下载并校验专用 Python 和 Git，存入当前用户的 PaperFlow 目录。以后打开客户端或再次安装时会复用。
 
@@ -10,14 +10,18 @@
 2. 选择一个新建的文件夹，或选择已有的 Obsidian 论文库。安装器会安装独立 Core、两个 PaperFlow 插件，初始化论文库并开启 ReadPaper 自动同步。
 3. 在 Obsidian 打开所选文件夹。若应用提示信任社区插件，请确认。重新打开 Zotero。首次使用时，进入 **工具 → 插件**，打开 **PaperFlow for Zotero** 开关。启用后会自动连接所选库，无需填写令牌。可在 **设置 → PaperFlow → 检查连接** 查看状态。
 
-若重启后 Zotero 的插件列表仍未出现 PaperFlow，可在插件窗口齿轮菜单选择「从文件安装插件」，选安装包内的 `clients/PaperFlow-Zotero-1.7.3.xpi`，论文库绑定会自动生效。
+若重启后 Zotero 的插件列表仍未出现 PaperFlow，可在插件窗口齿轮菜单选择「从文件安装插件」，选安装包内的 `clients/PaperFlow-Zotero-1.7.4.xpi`，论文库绑定会自动生效。
 
 正常安装无需终端、Core 地址或令牌。两端都可以在启动时唤起对应的本机 Core。更换 Zotero 要连接的论文库时，重新运行安装器并选择新目录。现有论文库保留笔记和插件设置，改动前会备份已有 Obsidian 配置。单独安装客户端或使用无 Vault 的独立 Core 仍支持手动配对。
+
+## 已安装论文库的断线恢复
+
+在已配置的 Mac 上升级后，安装器会接管当前论文库的 Core。Core 意外退出时，后台进程启动替代实例，已打开的 Zotero 会读取新会话。GPT Pro 在断线期间收到的回复保留在阅读侧栏历史中，恢复后会自动补入对应章节和讨论日志。已开启 ReadPaper 自动发布的库会继续同步。主动停止 Core 会同时停止自动恢复，下次通过客户端启动时恢复生效。
 
 ## 手动安装 Core 和客户端
 
 使用 Python 3.11 或更高版本、Obsidian Desktop 和 Zotero 9 或 10。下载
-`PaperFlow-Offline-Installer-1.7.3.zip`，其中包含 Core wheel、两个客户端插件与安装脚本。[获取安装包](../getting-started.md#download-paperflow)
+`PaperFlow-Offline-Installer-1.7.4.zip`，其中包含 Core wheel、两个客户端插件与安装脚本。[获取安装包](../getting-started.md#download-paperflow)
 按构建附带的 `SHA256SUMS` 校验 ZIP，解压整个目录。Python 运行时与第三方依赖需要
 另行准备。完全断网安装时，请提前准备与目标 Mac 的 CPU、Python 版本匹配的依赖 wheel。
 
@@ -28,7 +32,7 @@
 
 ```sh
 vault="$HOME/Documents/ReadPaper"
-bundle="$HOME/Downloads/PaperFlow-Offline-Installer-1.7.3"
+bundle="$HOME/Downloads/PaperFlow-Offline-Installer-1.7.4"
 python3 -m venv "$vault/.paperflow/.venv"
 . "$vault/.paperflow/.venv/bin/activate"
 sh "$bundle/install.sh" pip

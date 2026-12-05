@@ -72,3 +72,57 @@ def test_background_core_and_venv_child_have_no_console(tmp_path: Path, monkeypa
     result = CliRunner().invoke(cli.app, ["zotero", "service", "start", "--data-root", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert consoles == [0]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_core_outlives_launcher_process_group(tmp_path: Path) -> None:
+    (tmp_path / "data").mkdir()
+    args = [sys.executable, "-I", "-m", "paperflow.cli", "zotero", "service"]
+    scope = ["--data-root", str(tmp_path)]
+    with subprocess.Popen([*args, "start", *scope, "--auto-port"], start_new_session=True,
+                          stdout=subprocess.PIPE, text=True) as launcher:
+        out, _ = launcher.communicate(timeout=30)
+        assert launcher.returncode == 0
+    try:
+        pid = json.loads(out)["pid"]
+        assert os.getpgid(pid) == pid
+        assert os.getpgid(pid) != launcher.pid
+    finally:
+        subprocess.run([*args, "stop", *scope], check=True, capture_output=True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS login-session service")
+def test_managed_core_adopts_live_session_and_recovers_after_exit(tmp_path, monkeypatch):
+    import signal
+    import time
+    from paperflow.obsidian.onboarding import check_core, initialize, setup_plan
+    from paperflow.zotero import macos_service
+    from paperflow.zotero.core_service import read_session
+
+    root = tmp_path / "Papers 'test'"
+    root.mkdir()
+    initialize(root, setup_plan(root)["digest"])
+    settings = tmp_path / "services" / "managed.json"
+    monkeypatch.setattr(macos_service, "_settings", lambda _: settings)
+    args = [sys.executable, "-I", "-m", "paperflow.cli", "zotero", "service"]
+    scope = ["--vault", str(root), "--auto-port"]
+    old = json.loads(subprocess.check_output([*args, "start", *scope]))
+    try:
+        ready = macos_service.start(root, [*args, "serve", *scope], configure=True, standalone=False)
+        assert ready["pid"] == old["pid"]
+        os.kill(old["pid"], signal.SIGTERM)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            new = read_session(root) or {}
+            if new.get("pid") and new["pid"] != old["pid"]:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("the supervisor did not replace the stopped Core")
+        assert check_core(root)["authenticated"]
+        stopped = CliRunner().invoke(cli.app, ["zotero", "service", "stop", "--vault", str(root)])
+        assert stopped.exit_code == 0
+        assert not macos_service._watching(settings)
+    finally:
+        macos_service.unload(root)
+        subprocess.run([*args, "stop", "--vault", str(root)], capture_output=True, check=True)
