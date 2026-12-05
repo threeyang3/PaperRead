@@ -10,7 +10,7 @@ reuse analyses already produced in a browser or saved in a ReadPaper archive.
 - macOS 上的 Core 意外退出后会自动恢复。Zotero 保持打开，GPT Pro 在断线期间收到的回复会补入论文章节和讨论日志。开启自动发布的库会继续同步到 ReadPaper。[断线恢复](docs/installation/macos.md#已安装论文库的断线恢复)
 - 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。已有库保留原论文、PDF、分析和私人笔记，在新电脑运行安装器并选择已有库即可连接两个客户端。[下载 1.7.4 安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.4/PaperFlow-Offline-Installer-1.7.4.zip) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
 - 在 Obsidian 控制中心的 **分析已有论文** 复制当前论文的提示词，通过 Zotero 的 GPT Pro 在 Edge 分析，再点 **导入已复制的 GPT Pro 回复**。已有结果也可直接选 JSON 文件。展开 **ReadPaper 仓库与其他分析后端** 可开启归档 PDF 和解读自动同步，之后在 Obsidian 的 Paper Hub 和 Zotero 的 PaperFlow 集合查看更新。[ReadPaper 目录与论文](docs/readpaper.md) · [GPT Pro 设置与日常用法](docs/web-analysis-exchange.md)
-- **可为每个论文库开启 GPT Pro 追问自动发布。** 启用后，Zotero 新回复归档到 Papers，Core 会在 ReadPaper 建档或更新精读、讨论日志和索引。推送到 `main` 后，刷新阅览室即可查看。[自动发布设置](docs/readpaper.md#自动发布-zotero-gpt-pro-追问到阅览室)
+- **可为每个论文库开启 GPT Pro 追问自动发布。** Zotero 的新回复会自动更新精读、讨论日志和索引。开发版在开启或恢复发布时还会核对历史问答，补齐阅览室缺少的记录。[自动发布设置](docs/readpaper.md#自动发布-zotero-gpt-pro-追问到阅览室)
 - 新的公开论文分析统一写入 **ReadPaper**。在档案根目录按 `paper_uid` 查 `analysis-index.json`，可以找到精读笔记、历史 Feed 分析和网页 AI 结果。日常使用可以关闭 Feed 订阅和发布。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 The application and each Vault are separate:

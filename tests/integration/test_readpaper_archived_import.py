@@ -542,11 +542,9 @@ def test_malformed_or_unverified_portable_uid_creates_no_paper(archived, uid):
     assert not vault_paper_record_path(vault, uid).exists()
 
 
-def test_reader_publication_creates_link_only_archive_retries_and_updates_same_paper(
-    archived, tmp_path, monkeypatch
-):
+@pytest.fixture
+def publishing(archived, tmp_path):
     import subprocess
-    from paperflow import readpaper_publication as publication
     from paperflow.zotero.core_service import PaperFlowCoreService
     from paperflow.utils import iso_utc
 
@@ -569,7 +567,6 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
     git("push", "origin", "main")
     (checkout / "personal.txt").write_text("user's staged changes must stay local")
     git("add", "personal.txt")
-    config = publication.configure_publication(vault, "enable", checkout)
     core = PaperFlowCoreService(vault)
 
     def deliver(packet):
@@ -588,6 +585,18 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
         "question": "如何评测？",
         "answer": "分析报告了独立测试的结果。",
     }
+    return vault, checkout, git, deliver, packet
+
+
+def test_reader_publication_creates_link_only_archive_retries_and_updates_same_paper(
+    publishing, tmp_path, monkeypatch
+):
+    import subprocess
+    from paperflow import readpaper_publication as publication
+
+    vault, checkout, git, deliver, packet = publishing
+    upstream = tmp_path / "upstream.git"
+    config = publication.configure_publication(vault, "enable", checkout)
     deliver(packet)
     folder = publication._outbox(vault, config)
     (job,) = list((folder / "pending").glob("*.json"))
@@ -653,3 +662,83 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
     publication.configure_publication(vault, "pause")
     deliver({**packet, "question": "暂停后会发布吗？"})
     assert not list((folder / "pending").glob("*.json"))
+
+
+def test_history_enable_resume_retry_and_core_restart(publishing, monkeypatch):
+    from paperflow import readpaper_publication as publication
+
+    vault, checkout, git, deliver, packet = publishing
+    historical = {**packet, "discussed_at": "2020-01-01T00:00:00+00:00"}
+    first = deliver(historical)["discussion_id"]
+    publication.configure_publication(vault, "enable", checkout)
+    publication.publish_pending(vault)
+    status = publication.configure_publication(vault, "status")
+    assert (status["history"]["matched"], status["history"]["missing"]) == (0, 1)
+    assert status["last_result"]["id"] == first
+    publication.configure_publication(vault, "pause")
+    second = deliver({**historical, "answer": "同一问题的另一条回复。"})["discussion_id"]
+    assert publication.configure_publication(vault, "status")["pending"] == 0
+    publication.configure_publication(vault, "resume")
+    with publication.FileLock(publication._settings(vault).with_suffix(".lock")):
+        assert publication.configure_publication(vault, "status")["history"]["state"] == "pending"
+
+    def disconnected(*args, **kwargs):
+        raise ValueError("remote unavailable")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(publication, "_remote_main", disconnected)
+        publication.publish_pending(vault)
+    history = publication.configure_publication(vault, "status")["history"]
+    assert history["state"] == "retry" and "unavailable" in history["error"]
+    with monkeypatch.context() as ctx:
+        ctx.setattr(publication.time, "time", lambda: history["retry_after"] + 1)
+        publication.publish_pending(vault)
+    state = publication.configure_publication(vault, "status")
+    assert (state["history"]["matched"], state["history"]["missing"]) == (1, 1)
+    assert state["last_result"]["id"] == second and not state["pending"]
+    head = state["last_result"]["commit"]
+
+    def no_publish(*args, **kwargs):
+        pytest.fail("an existing turn reached the publisher")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(publication, "_publish", no_publish)
+        for startup in (True, False):
+            if not startup:
+                publication.configure_publication(vault, "resume")
+            publication.publish_pending(vault, startup=startup)
+            checked = publication.configure_publication(vault, "status")["history"]
+            assert checked["checked_commit"] == head
+            assert (checked["matched"], checked["missing"]) == (2, 0)
+    assert git("ls-remote", "origin", "refs/heads/main").split()[0] == head
+
+
+@pytest.mark.parametrize("remove", ["discussion", "index"])
+def test_history_repairs_only_missing_projection(publishing, remove):
+    from paperflow import readpaper_publication as publication
+
+    vault, checkout, git, deliver, packet = publishing
+    digest = deliver(packet)["discussion_id"]
+    publication.configure_publication(vault, "enable", checkout)
+    publication.publish_pending(vault)
+    git("reset", "--quiet", "personal.txt")
+    git("pull", "--ff-only", "origin", "main")
+    notes = json.loads(git("show", "HEAD:analysis-index.json"))["entries"]
+    reading, discussion = (n["path"] for n in notes)
+    original = git("show", "HEAD:" + reading)
+    if remove == "discussion":
+        git("rm", discussion)
+    else:
+        index = json.loads((checkout / "analysis-index.json").read_bytes())
+        index["entries"] = [r for r in index["entries"] if r["path"] != discussion]
+        atomic_json(checkout / "analysis-index.json", index)
+        git("add", "analysis-index.json")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "remove log")
+    git("push", "origin", "main")
+    publication.configure_publication(vault, "resume")
+    publication.publish_pending(vault)
+    git("fetch", "origin")
+    assert git("show", "origin/main:" + reading) == original
+    assert git("show", "origin/main:" + discussion).count(f"<!-- paperflow-turn:{digest} -->") == 1
+    restored = json.loads(git("show", "origin/main:analysis-index.json"))["entries"]
+    assert [r["path"] for r in restored] == [reading, discussion]

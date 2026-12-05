@@ -2006,10 +2006,12 @@ class PaperFlowCoreService:
         from paperflow.readpaper_sync import refresh
 
         def loop() -> None:
+            startup = True
             while not self.worker_stop.is_set():
                 self.scheduler.tick()
                 try:
-                    publish_pending(self.root)
+                    publish_pending(self.root, startup=startup)
+                    startup = False
                     refresh(self.root)
                 except LockBusyError:
                     pass
