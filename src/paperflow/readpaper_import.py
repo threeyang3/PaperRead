@@ -22,7 +22,7 @@ from paperflow.readpaper import _catalog, _entry_file, _object, _paper_folder, r
 from paperflow.security.paths import resolve_under
 from paperflow.sources.url_parser import ARXIV_RE, DOI_RE, PORTABLE_UID_RE, normalize_url
 from paperflow.utils import sha256_bytes, sha256_file
-from paperflow.zotero.core_service import MAX_PDF_BYTES, PaperFlowCoreService
+from paperflow.zotero.paper_import import MAX_PDF_BYTES, merge_paper_snapshot, store_verified_pdf
 
 
 def _metadata(entry: dict[str, Any], source: dict[str, Any]) -> PaperMetadata:
@@ -192,19 +192,23 @@ def add_archived_paper(repository: Path, vault: Path, paper_uid: str) -> dict[st
             )
         ):
             raise ValueError("Incomplete Vault record has conflicting bibliography")
-        core = PaperFlowCoreService(vault)
         if not record:
             # This locked archive import renders its own homepage after adding the reading files.
-            core._merge_paper_snapshot({"paper": snapshot}, project_hub=False)
-        if not target.is_file() or not record.get("paper_pdf_path"):
+            merge_paper_snapshot(vault, snapshot, project_hub=False)
+        if (
+            not target.is_file()
+            or not record.get("paper_pdf_path")
+            or not record.get("system_content_hash")
+        ):
             # Reuse Core's atomic promotion for a local, already verified file.
             # Its temporary file lives on the destination volume, including on Windows.
             with TemporaryDirectory(dir=vault / ".paperflow/runtime") as stage:
                 part = Path(stage) / "source.pdf"
                 part.write_bytes(content)
-                result = core._store_pdf_upload(uid, "readpaper", part, digest, "")
+                result = store_verified_pdf(vault, uid, part, digest)
                 if result["status"] not in {"stored", "reused"}:
                     raise ValueError("Existing Vault PDF conflicts with ReadPaper")
+            record = _object(record_path)
         note_files = [
             _entry_file(repository, name, folder / "notes", ".md")
             for name in entry.get("notes", [])

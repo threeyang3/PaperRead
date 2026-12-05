@@ -143,22 +143,22 @@ function prefSet(name, value) {
   }
 }
 
-function loadCoreClient() {
-  if (typeof globalThis.PaperFlowCoreClient === "function") {
-    return globalThis.PaperFlowCoreClient;
-  }
+function loadPluginClass(name, script) {
+  if (typeof globalThis[name] === "function") return globalThis[name];
   if (!services?.scriptloader) return null;
   try {
-    const uri = pluginScriptURI("src/core-client.js");
+    const uri = pluginScriptURI(script);
     if (!uri) return null;
     services.scriptloader.loadSubScript(uri, globalThis);
-    return typeof globalThis.PaperFlowCoreClient === "function"
-      ? globalThis.PaperFlowCoreClient
-      : null;
+    return typeof globalThis[name] === "function" ? globalThis[name] : null;
   } catch (error) {
-    try { Zotero.debug?.(`PaperFlow Core client load failed: ${error}`); } catch (_debugError) {}
+    globalThis.Zotero?.debug?.(`PaperFlow could not load ${script}: ${error}`);
     return null;
   }
+}
+
+function loadCoreClient() {
+  return loadPluginClass("PaperFlowCoreClient", "src/core-client.js");
 }
 
 function installedVaultRecord() {
@@ -321,20 +321,7 @@ function loadZoteroApi() {
 }
 
 function loadZoteroUi() {
-  if (typeof globalThis.PaperFlowZoteroUi === "function") {
-    return globalThis.PaperFlowZoteroUi;
-  }
-  if (!services?.scriptloader) return null;
-  try {
-    const uri = pluginScriptURI("src/ui.js");
-    if (!uri) return null;
-    services.scriptloader.loadSubScript(uri, globalThis);
-    return typeof globalThis.PaperFlowZoteroUi === "function"
-      ? globalThis.PaperFlowZoteroUi
-      : null;
-  } catch (_error) {
-    return null;
-  }
+  return loadPluginClass("PaperFlowZoteroUi", "src/ui.js");
 }
 
 async function ensurePaperFlowCollection() {
@@ -706,33 +693,11 @@ async function attachSelectedAiMarkdown() {
 }
 
 function loadZoteroReader() {
-  if (typeof globalThis.PaperFlowReaderIntegration === "function") {
-    return globalThis.PaperFlowReaderIntegration;
-  }
-  if (!services?.scriptloader) return null;
-  try {
-    const uri = pluginScriptURI("src/reader.js");
-    if (!uri) return null;
-    services.scriptloader.loadSubScript(uri, globalThis);
-    return typeof globalThis.PaperFlowReaderIntegration === "function"
-      ? globalThis.PaperFlowReaderIntegration
-      : null;
-  } catch (_error) { return null; }
+  return loadPluginClass("PaperFlowReaderIntegration", "src/reader.js");
 }
 
 function loadControlCenter() {
-  if (typeof globalThis.PaperFlowControlCenter === "function") {
-    return globalThis.PaperFlowControlCenter;
-  }
-  if (!services?.scriptloader) return null;
-  try {
-    const uri = pluginScriptURI("src/control-center.js");
-    if (!uri) return null;
-    services.scriptloader.loadSubScript(uri, globalThis);
-    return typeof globalThis.PaperFlowControlCenter === "function"
-      ? globalThis.PaperFlowControlCenter
-      : null;
-  } catch (_error) { return null; }
+  return loadPluginClass("PaperFlowControlCenter", "src/control-center.js");
 }
 
 function openControlCenter() {
@@ -1001,9 +966,9 @@ function startArchivePolling() {
 
 function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
   if (stopReaderDiscussions) return;
-  const uri = pluginScriptURI("src/reader-discussions.js");
-  if (!win?.setTimeout || !uri || !services?.scriptloader) return;
-  services.scriptloader.loadSubScript(uri, globalThis);
+  if (!win?.setTimeout) return;
+  const Discussions = loadPluginClass("PaperFlowReaderDiscussions", "src/reader-discussions.js");
+  if (!Discussions) return;
   const pref = "extensions.paperflow-zotero.readerDiscussionCursor";
   const path = PathUtils.join(Zotero.DataDirectory.dir, "zoterogpt", "chat-history.sqlite");
   readerWindow = win;
@@ -1026,7 +991,7 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
           prefSet(pref, JSON.stringify(state));
         }
         const api = new (loadZoteroApi())(Zotero);
-        consumer = new globalThis.PaperFlowReaderDiscussions({
+        consumer = new Discussions({
           state, checkpoint: value => prefSet(pref, JSON.stringify(value)),
           report: error => { readerDiscussionStatus = String(error.message || error); Zotero.debug?.("PaperFlow Reader: " + readerDiscussionStatus); },
           resolve: (library, key, parentKey) => api.readerPaper(library, key, parentKey),

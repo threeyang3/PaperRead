@@ -82,6 +82,18 @@ def test_archived_import_reuses_existing_analysis_and_personal_notes(archived):
     assert {p: p.read_bytes() for p in paths} == before
 
 
+def test_reimport_verifies_legacy_pdf_without_replacing_user_fields(archived):
+    repository, vault, entry = archived
+    first = add_archived_paper(repository, vault, UID)
+    path = vault_paper_record_path(vault, UID)
+    record = json.loads(path.read_bytes())
+    del record["system_content_hash"]
+    record["user_priority"] = 5
+    atomic_json(path, record)
+    assert add_archived_paper(repository, vault, UID) == {**first, "status": "reused"}
+    assert json.loads(path.read_bytes()) == {**record, "system_content_hash": entry["pdf_sha256"]}
+
+
 @pytest.mark.parametrize(
     "problem", ["link-only", "hash", "magic", "size", "identity", "version", "title", "url"]
 )

@@ -150,6 +150,57 @@ def test_zotero_retry_repairs_legacy_snapshot_without_claiming_another_note(tmp_
     assert json.loads(record.read_text(encoding="utf-8"))["note_path"] == note.relative_to(tmp_path).as_posix()
 
 
+def test_zotero_reconciles_legacy_pdf_only_with_matching_attachment(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    install_workspace_resources(tmp_path, load_workspace_settings(tmp_path)[1])
+    service = PaperFlowCoreService(tmp_path)
+    uid = "arxiv:2503.03726"
+    snapshot = {"paper_uid": uid, "paper_title": "Previously imported paper"}
+    imported = service.import_paper(snapshot)
+    record_path = tmp_path / imported["path"]
+    record = json.loads(record_path.read_bytes())
+    pdf_path = tmp_path / "old-papers/v1.pdf"
+    pdf_path.parent.mkdir()
+    original = b"%PDF-1.7\noriginal attachment\n%%EOF"
+    changed = b"%PDF-1.7\nother attachment\n%%EOF"
+    pdf_path.write_bytes(original)
+    record.update(paper_pdf_path="old-papers/v1.pdf", user_priority=5)
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    def upload(content):
+        return service.stage_pdf_chunk(
+            uid, content, offset="0", total=str(len(content)),
+            expected_sha256=hashlib.sha256(content).hexdigest(), filename="paper.pdf",
+        )
+
+    def cached_hash():
+        return service.import_paper({"paper": snapshot, "check_pdf": True})["pdf_sha256"]
+
+    assert not cached_hash()
+    assert upload(changed)["status"] == "manual-review"
+    assert pdf_path.read_bytes() == original
+    assert not json.loads(record_path.read_bytes()).get("system_content_hash")
+    assert upload(original)["status"] == "reused"
+    digest = hashlib.sha256(original).hexdigest()
+    assert cached_hash() == digest
+    pinned = record_path.read_bytes()
+    assert json.loads(pinned)["user_priority"] == 5
+    pdf_path.write_bytes(changed)
+    with pytest.raises(ValueError, match="recorded SHA-256"):
+        service.paper_pdf(uid)
+    assert not cached_hash()
+    for missing in (False, True):
+        if missing:
+            pdf_path.unlink()
+        conflict = upload(changed)
+        assert conflict["status"] == "manual-review"
+        assert (tmp_path / conflict["path"]).read_bytes() == changed
+        assert pdf_path.exists() != missing
+        assert record_path.read_bytes() == pinned
+    assert upload(original)["status"] == "stored"
+    assert cached_hash() == digest
+
+
 @pytest.mark.parametrize("discovery_enabled", [True, False], ids=["discovery", "inbox-only"])
 def test_core_runs_daily_once_across_same_day_restart(tmp_path, monkeypatch, discovery_enabled):
     scheduled_at = datetime(2026, 10, 12, 8, 30, tzinfo=BEIJING)

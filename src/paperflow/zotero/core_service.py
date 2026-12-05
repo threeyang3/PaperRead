@@ -27,7 +27,12 @@ from paperflow.locking import LockBusyError, pipeline_lock
 from paperflow.paths.templates import safe_component
 from paperflow.utils import atomic_json, iso_utc, sha256_file
 from paperflow.utils import atomic_write
-from paperflow.zotero.store import data_root, paper_record_path, runtime_root, state_root, standalone
+from paperflow.zotero.store import (
+    checked_paper_path, data_root, paper_component, paper_record_path, runtime_root, state_root, standalone,
+)
+from paperflow.zotero.paper_import import (
+    MAX_PDF_BYTES, merge_paper_snapshot, store_verified_pdf,
+)
 from paperflow.zotero.mapping_index import mapping_for_item
 from paperflow.zotero.events import ZoteroEventProcessor
 from paperflow.security.artifacts import PermissionGuard
@@ -41,7 +46,6 @@ PAIRING_TOKEN_FILE = "zotero-core-session.token"
 PAIRINGS_FILE = "zotero-pairings.json"
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_PDF_CHUNK_BYTES = 768 * 1024
-MAX_PDF_BYTES = 100 * 1024 * 1024
 JOB_SCHEMA_VERSION = 1
 JOB_ID_MAX_LENGTH = 160
 JOB_TERMINAL_STATES = frozenset(
@@ -116,59 +120,6 @@ class ServedPdf:
 
 def _json_bytes(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def _paper_path(root: Path, paper_uid: str) -> Path:
-    if not paper_uid or len(paper_uid) > 200 or "\x00" in paper_uid:
-        raise ValueError("invalid paper_uid")
-    return paper_record_path(root, paper_uid)
-
-
-def _paper_component(value: object, label: str = "paper UID") -> str:
-    text = str(value or "").strip()
-    if not text or len(text) > 200 or "\x00" in text:
-        raise ValueError(f"invalid {label}")
-    return safe_component(text.replace(":", "_"))
-
-
-def _canonical_paper_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Normalize public Zotero object data into the standalone paper record.
-
-    The plugin is the only component allowed to inspect Zotero objects.  Core
-    receives a deliberately small, JSON-only snapshot and stores only the
-    canonical PaperMetadata-compatible fields needed by the AI pipeline.
-    """
-    if not isinstance(snapshot, dict):
-        raise ValueError("paper snapshot must be an object")
-    paper_uid = str(snapshot.get("paper_uid") or "").strip()
-    title = str(snapshot.get("paper_title") or "").strip()
-    if not paper_uid or not title:
-        raise ValueError("paper_uid and paper_title are required")
-    authors = snapshot.get("paper_authors") or []
-    if isinstance(authors, str):
-        authors = [authors]
-    if not isinstance(authors, list) or any(len(str(value)) > 500 for value in authors):
-        raise ValueError("paper_authors must be a list of short strings")
-    allowed = (
-        "paper_uid", "paper_source", "paper_arxiv_id", "paper_arxiv_version",
-        "paper_doi", "paper_title", "paper_title_display", "paper_authors",
-        "paper_first_author", "paper_year", "paper_submitted_date",
-        "paper_updated_date", "paper_published_venue", "paper_primary_category",
-        "paper_categories", "paper_abstract", "paper_pdf_url", "paper_abs_url",
-        "paper_project_url", "paper_code_url", "paper_dataset_url",
-    )
-    unknown = sorted(set(snapshot) - set(allowed))
-    if unknown:
-        raise ValueError(f"unsupported paper snapshot fields: {', '.join(unknown)}")
-    value = {key: snapshot[key] for key in allowed if key in snapshot}
-    value["paper_uid"] = paper_uid
-    value["paper_title"] = title
-    value["paper_authors"] = [str(item).strip() for item in authors if str(item).strip()]
-    value.setdefault("paper_source", "zotero")
-    value.setdefault("paper_arxiv_version", 1)
-    value.setdefault("paper_abstract", "")
-    value["artifact_permission"] = "RAW_VERSIONED"
-    return value
 
 
 def _annotation_root(root: Path) -> Path:
@@ -1148,7 +1099,7 @@ class PaperFlowCoreService:
         return StopResult(status="stopped").as_dict()
 
     def paper(self, paper_uid: str) -> dict[str, Any]:
-        path = _paper_path(self.root, paper_uid)
+        path = checked_paper_path(self.root, paper_uid)
         if not path.is_file():
             return {"ok": False, "paper_uid": paper_uid, "status": "not-found"}
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -1176,10 +1127,14 @@ class PaperFlowCoreService:
             header = stream.read(5)
         if header != b"%PDF-":
             raise ValueError("canonical document is not a PDF")
+        actual = sha256_file(target)
+        pinned = record.get("system_content_hash")
+        if pinned and (self.root / ".paperflow/workspace.yaml").is_file() and actual != pinned:
+            raise ValueError("canonical PDF differs from the recorded SHA-256")
         return ServedPdf(
             path=target,
-            filename=f"{_paper_component(paper_uid)}.pdf",
-            sha256=sha256_file(target),
+            filename=f"{paper_component(paper_uid)}.pdf",
+            sha256=actual,
             size=size,
         )
 
@@ -1212,7 +1167,7 @@ class PaperFlowCoreService:
             "item_key": item_key,
             "content": body,
             "content_sha256": digest,
-            "filename": f"{_paper_component(paper_uid)}.analysis.md",
+            "filename": f"{paper_component(paper_uid)}.analysis.md",
             "artifact_permission": "USER_EDITABLE_PROJECTION",
         }
 
@@ -1225,90 +1180,11 @@ class PaperFlowCoreService:
         """
         vault_backed = (self.root / ".paperflow/workspace.yaml").is_file()
         with pipeline_lock(self.root) if vault_backed else self.stage_lock:
-            return self._merge_paper_snapshot(body, project_hub=vault_backed)
-
-    def _merge_paper_snapshot(self, body: dict[str, Any], *, project_hub: bool) -> dict[str, Any]:
-        paper_snapshot = body.get("paper")
-        snapshot: dict[str, Any] = paper_snapshot if isinstance(paper_snapshot, dict) else body
-        value = _canonical_paper_from_snapshot(snapshot)
-        paper_uid = str(value["paper_uid"])
-        target = _paper_path(self.root, paper_uid)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        conflicts: dict[str, dict[str, Any]] = {}
-        existing: dict[str, Any] = {}
-        if target.is_file():
-            try:
-                existing = json.loads(target.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise ValueError(f"existing paper record is invalid: {target}") from exc
-            if not isinstance(existing, dict):
-                raise ValueError("existing paper record must be an object")
-            if existing.get("paper_uid") != paper_uid:
-                raise ValueError("existing paper record belongs to a different paper")
-            conflicts = {
-                key: {"existing": existing[key], "incoming": value[key]}
-                for key in value
-                if key in existing and existing[key] not in ("", [], None)
-                and value[key] not in ("", [], None)
-                and existing[key] != value[key]
-                and key not in {"artifact_permission"}
-            }
-            merged = dict(existing)
-            for key, incoming in value.items():
-                if key not in merged or merged[key] in ("", [], None):
-                    merged[key] = incoming
-            if conflicts:
-                review = runtime_root(self.root) / "manual-review" / f"{_paper_component(paper_uid)}-zotero-import.json"
-                review.parent.mkdir(parents=True, exist_ok=True)
-                atomic_json(review, {"paper_uid": paper_uid, "conflicts": conflicts, "incoming": value})
-            value = merged
-            status = "reused" if not conflicts else "manual-review"
-        else:
-            status = "imported"
-        if project_hub:
-            self._ensure_paper_hub(value, changed=value != existing)
-        if value != existing:
-            PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
-            atomic_json(target, value)
-        digest = ""
-        if body.get("check_pdf") and value.get("paper_pdf_path"):
-            pdf = resolve_under(self.root, *Path(value["paper_pdf_path"]).parts)
-            if pdf.is_file():
-                digest = sha256_file(pdf)
-        return {
-            "ok": True,
-            "pdf_sha256": digest,
-            "source_version": value.get("paper_arxiv_version", 1),
-            "paper_uid": paper_uid,
-            "status": status,
-            "path": target.relative_to(self.root).as_posix(),
-            "conflicts": sorted(conflicts),
-        }
-
-    def _ensure_paper_hub(self, record: dict[str, Any], *, changed: bool) -> None:
-        from paperflow.config import load_config
-        from paperflow.obsidian.artifacts import ensure_user_note
-        from paperflow.obsidian.frontmatter import read_note
-        from paperflow.paths.service import preview_record_paths
-        from paperflow.pipeline.render import render_record
-
-        cfg = load_config(self.root)
-        assert cfg.workspace is not None
-        relative = record.get("note_path") or preview_record_paths(
-            self.root, cfg.workspace, record
-        )["note"]["new_path"]
-        note = resolve_under(self.root, *Path(relative).parts)
-        if note.suffix.lower() != ".md":
-            raise ValueError("configured paper homepage must be Markdown")
-        if note.is_file():
-            if read_note(note)[0].get("paper_uid") != record["paper_uid"]:
-                raise ValueError("destination homepage belongs to a different paper")
-            if record.get("note_path") and not changed:
-                return
-        record["note_path"] = relative
-        record.setdefault("system_import_method", "zotero")
-        ensure_user_note(self.root, cfg.workspace, record, locale=cfg.ui_locale.locale)
-        render_record(cfg, record)
+            paper = body.get("paper")
+            return merge_paper_snapshot(
+                self.root, paper if isinstance(paper, dict) else body,
+                project_hub=vault_backed, check_pdf=bool(body.get("check_pdf")),
+            )
 
     def stage_pdf_chunk(
         self,
@@ -1328,7 +1204,7 @@ class PaperFlowCoreService:
         The final file is hash-checked and atomically promoted to the
         standalone ``documents/zotero`` area.
         """
-        component = _paper_component(paper_uid)
+        component = paper_component(paper_uid)
         try:
             start = int(offset)
             size = int(total)
@@ -1371,62 +1247,11 @@ class PaperFlowCoreService:
             try:
                 vault_backed = (self.root / ".paperflow/workspace.yaml").is_file()
                 with pipeline_lock(self.root) if vault_backed else nullcontext():
-                    return self._store_pdf_upload(
-                        paper_uid, component, part, actual, item_key, project_hub=vault_backed
+                    return store_verified_pdf(
+                        self.root, paper_uid, part, actual, item_key=item_key, project_hub=vault_backed
                     )
             finally:
                 part.unlink(missing_ok=True)
-
-    def _store_pdf_upload(
-        self, paper_uid: str, component: str, part: Path, digest: str, item_key: str,
-        *, project_hub: bool = False,
-    ) -> dict[str, Any]:
-        paper_path = _paper_path(self.root, paper_uid)
-        record: dict[str, Any] = {}
-        if paper_path.is_file():
-            stored = json.loads(paper_path.read_text(encoding="utf-8"))
-            if not isinstance(stored, dict) or stored.get("paper_uid") != paper_uid:
-                raise ValueError("stored paper identity does not match the PDF upload")
-            record = stored
-        target = self.root / "documents/zotero" / f"{component}.pdf"
-        vault_backed = (self.root / ".paperflow/workspace.yaml").is_file()
-        if vault_backed and record:
-            from paperflow.paths.service import preview_record_paths
-            from paperflow.workspace import load_workspace_settings
-
-            relative = str(record.get("paper_pdf_path") or "")
-            if not relative:
-                _, settings = load_workspace_settings(self.root)
-                relative = preview_record_paths(self.root, settings, record)["pdf"]["new_path"]
-            target = resolve_under(self.root, *Path(relative).parts)
-            if target.suffix.casefold() != ".pdf":
-                raise ValueError("configured paper path is not a PDF")
-        result = {"ok": True, "paper_uid": paper_uid, "sha256": digest, "item_key": item_key}
-        if target.is_file():
-            if sha256_file(target) != digest:
-                conflict_dir = part.parent if vault_backed else target.parent
-                conflict = conflict_dir / f"{component}-conflict-{digest[:12]}.pdf"
-                part.replace(conflict)
-                return {**result, "status": "manual-review", "path": conflict.relative_to(self.root).as_posix()}
-            status = "reused"
-        else:
-            PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            part.replace(target)
-            status = "stored"
-        relative_path = target.relative_to(self.root).as_posix()
-        updated = bool(record) and not record.get("paper_pdf_path")
-        if updated:
-            record["paper_pdf_path"] = relative_path
-            if vault_backed:
-                record["system_content_hash"] = digest
-        if record and project_hub:
-            had_note_path = bool(record.get("note_path"))
-            self._ensure_paper_hub(record, changed=updated)
-            updated = updated or not had_note_path
-        if updated:
-            atomic_json(paper_path, record)
-        return {**result, "status": status, "path": relative_path}
 
     def item_status(self, item_key: str) -> dict[str, Any]:
         if not item_key or len(item_key) > 80 or not item_key.replace("-", "").isalnum():
@@ -1672,7 +1497,7 @@ class PaperFlowCoreService:
         return {"ok": True, "count": len(records), "counts": counts, "items": records[: max(1, min(500, int(limit)))]}
 
     def subscription_inbox_item(self, paper_uid: str) -> dict[str, Any]:
-        component = _paper_component(paper_uid)
+        component = paper_component(paper_uid)
         target = self._subscription_inbox_root() / f"{component}.json"
         if not target.is_file():
             return {"ok": False, "paper_uid": paper_uid, "status": "not-found"}
@@ -1719,7 +1544,7 @@ class PaperFlowCoreService:
             return self.subscription_sync({"trigger": "manual-subscription-schedule"})
 
     def community_paper(self, paper_uid: str) -> dict[str, Any]:
-        _paper_component(paper_uid)
+        component = paper_component(paper_uid)
         roots = [
             data_root(self.root) / "community/subscriptions",
             data_root(self.root) / "community/outbox",
@@ -1728,13 +1553,12 @@ class PaperFlowCoreService:
         for root in roots:
             if not root.is_dir():
                 continue
-            paper_component = safe_component(paper_uid.replace(":", "_"))
             # Subscription feeds include a feed-id directory, while the
             # local outbox is intentionally flatter. Read both layouts.
             paths: list[Path] = []
             for pattern in (
-                f"*/papers/{paper_component}/community/*/*/r*.json",
-                f"papers/{paper_component}/community/*/*/r*.json",
+                f"*/papers/{component}/community/*/*/r*.json",
+                f"papers/{component}/community/*/*/r*.json",
             ):
                 paths.extend(root.glob(pattern))
             for path in paths:
@@ -1763,7 +1587,7 @@ class PaperFlowCoreService:
         if unknown:
             raise ValueError(f"unsupported subscription decision fields: {', '.join(unknown)}")
         paper_uid = str(body.get("paper_uid") or "").strip()
-        component = _paper_component(paper_uid)
+        component = paper_component(paper_uid)
         decision = str(body.get("decision") or "").strip().lower()
         if decision not in {"approve", "imported", "dismiss"}:
             raise ValueError("decision must be approve, imported, or dismiss")
@@ -1921,7 +1745,7 @@ class PaperFlowCoreService:
         digest = str(pdf_sha256 or "").strip().lower()
         if not digest:
             return False
-        target = _paper_path(self.root, paper_uid)
+        target = checked_paper_path(self.root, paper_uid)
         try:
             record = json.loads(target.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -2024,7 +1848,7 @@ class PaperFlowCoreService:
         paper_uid = str(body.get("paper_uid") or "").strip()
         if not paper_uid:
             raise ValueError("paper_uid is required")
-        _paper_path(self.root, paper_uid)
+        checked_paper_path(self.root, paper_uid)
         allowed = {
             "paper_uid",
             "provider",
