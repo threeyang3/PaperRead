@@ -20,7 +20,7 @@ jsonschema==4.26.0
 markdown-it-py==4.2.0
 MarkupSafe==3.0.3
 mdurl==0.1.2
-packaging==26.3
+packaging==26.4
 # Local project package in the source environment: paperflow==1.5.1
 pydantic==2.13.5
 pydantic_core==2.46.5
