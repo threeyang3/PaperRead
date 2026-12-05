@@ -17,7 +17,19 @@ PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local
 - **在 Zotero 看**。打开 **PaperFlow** 集合，展开论文看 PDF 和分析 Markdown。插件运行时约每分钟检查这些归档论文，包括刚导入 Vault 的追问。内容变化时新增一版 Markdown，旧附件上的个人编辑保留。关闭 Zotero 期间，Core 仍可更新 Vault，下次打开 Zotero 会补齐。
 - **查看和暂停**。同一面板可查看上次检查、同步数量与错误，或暂停。断网时沿用本机已有档案，下次再试。checkout 有未提交内容时，只读取本机版本。版本或 PDF 哈希冲突会列在状态中供处理。
 
-当前分析使用开启时所选来源的 `notes/paperflow/<provider>.json`，并保留更新的本机分析。仓库中的普通 Markdown 精读和历史讨论以原样快照供阅读。通过 GPT Pro 协议导入的结构化追问还会进入对应分析章节。自动同步只读取档案，不会提交或推送本机讨论到 GitHub。
+当前分析使用开启时所选来源的 `notes/paperflow/<provider>.json`，并保留更新的本机分析。仓库中的普通 Markdown 精读和历史讨论以原样快照供阅读。通过 GPT Pro 协议导入的结构化追问还会进入对应分析章节。该同步负责从仓库读取。要从 Zotero 自动发布追问，可为这个 Vault 开启下面的发布设置。
+
+## 自动发布 Zotero GPT Pro 追问到阅览室
+
+为使用公开仓库的 Vault 开启一次发布后，Zotero 的 GPT Pro 归档新回复时，Core 会将这一轮的问题、回答、模型、日期和 PDF 版本信息排入发布队列。Core 运行时约每 20 秒处理队列。首次遇到论文时会按 UID 建立带来源链接的条目，之后沿用原条目，更新精读、讨论日志和两份索引，一次提交到远端 `main`。公开阅览室刷新即可看到。论文 PDF、高光和独立的个人笔记留在 Vault。
+
+```sh
+paperflow readpaper publication enable --vault "<Vault>" --repository "<ReadPaper checkout>"
+paperflow readpaper publication status --vault "<Vault>"
+paperflow readpaper publication pause --vault "<Vault>"
+```
+
+目标仓库取自所选 checkout 的 `origin`，需要当前 Git 身份具备推送到 `main` 的权限。发布沿用已有 Git 凭据或已登录的 GitHub CLI。断网、推送被拒或远端同时更新时，任务保存在 Vault 中，Core 稍后从最新 `main` 重试。暂停会保留待发任务。开启前的旧问答维持原有可见范围。
 
 ## 按论文查找分析
 

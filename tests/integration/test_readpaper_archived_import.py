@@ -540,3 +540,116 @@ def test_malformed_or_unverified_portable_uid_creates_no_paper(archived, uid):
     with pytest.raises(ValueError):
         add_archived_paper(repository, vault, uid)
     assert not vault_paper_record_path(vault, uid).exists()
+
+
+def test_reader_publication_creates_link_only_archive_retries_and_updates_same_paper(
+    archived, tmp_path, monkeypatch
+):
+    import subprocess
+    from paperflow import readpaper_publication as publication
+    from paperflow.zotero.core_service import PaperFlowCoreService
+    from paperflow.utils import iso_utc
+
+    source, vault, entry = archived
+    add_archived_paper(source, vault, UID)
+    upstream = tmp_path / "upstream.git"
+    checkout = tmp_path / "publishing"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(upstream)], check=True, capture_output=True
+    )
+    subprocess.run(["git", "clone", str(upstream), str(checkout)], check=True, capture_output=True)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
+
+    for name, key in [("catalog.json", "papers"), ("analysis-index.json", "entries")]:
+        atomic_json(checkout / name, {"schema_version": 1, key: []})
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "base")
+    git("push", "origin", "main")
+    (checkout / "personal.txt").write_text("user's staged changes must stay local")
+    git("add", "personal.txt")
+    config = publication.configure_publication(vault, "enable", checkout)
+    core = PaperFlowCoreService(vault)
+
+    def deliver(packet):
+        return core.import_gpt_pro_reply(UID, json.dumps(packet).encode(), ["chatgpt-web"])
+
+    packet = {
+        "paper_uid": UID,
+        "source_version": 2,
+        "pdf_sha256": entry["pdf_sha256"],
+        "producer": "gpt-pro",
+        "protocol": "paperflow.discussion.v1",
+        "section": "experiments",
+        "model": "ChatGPT",
+        "provider": "chatgpt-web",
+        "discussed_at": iso_utc(),
+        "question": "如何评测？",
+        "answer": "分析报告了独立测试的结果。",
+    }
+    deliver(packet)
+    folder = publication._outbox(vault, config)
+    (job,) = list((folder / "pending").glob("*.json"))
+
+    normal_git = publication._git
+
+    def reject_push(repo, *args, **options):
+        if args[0] == "push":
+            raise ValueError("remote rejected this push")
+        return normal_git(repo, *args, **options)
+
+    with monkeypatch.context() as context:
+        context.setattr(publication, "_git", reject_push)
+        publication.publish_pending(vault)
+    saved = json.loads(job.read_bytes())
+    assert "rejected" in saved["error"]
+    # An independent maintainer can advance main between a rejected push and its retry.
+    other = tmp_path / "maintainer"
+    subprocess.run(["git", "clone", str(upstream), str(other)], check=True, capture_output=True)
+    (other / "news.md").write_text("parallel archive update")
+    for args in (
+        ["add", "news.md"],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-m",
+            "parallel update",
+        ],
+        ["push", "origin", "main"],
+    ):
+        subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
+    atomic_json(job, {**saved, "retry_after": 0})
+    publication.publish_pending(vault)
+    assert not job.exists(), publication.configure_publication(vault, "status")
+    git("fetch", "origin")
+    first = git("rev-parse", "origin/main")
+    assert git("show", "origin/main:news.md") == "parallel archive update"
+    assert "[skip ci]" in git("log", "-1", "--format=%s", first)
+    assert (
+        json.loads(git("show", "origin/main:catalog.json"))["papers"][0]["pdf_state"] == "link-only"
+    )
+    assert all(
+        not p.endswith((".pdf", "personal.txt"))
+        for p in git("ls-tree", "-r", "--name-only", first).splitlines()
+    )
+    deliver(packet)
+    publication.publish_pending(vault)
+    git("fetch", "origin")
+    assert git("rev-parse", "origin/main") == first
+    second = {**packet, "question": "训练和测试有什么区别？", "answer": "评估采用固定的测试集。"}
+    deliver(second)
+    publication.publish_pending(vault)
+    git("fetch", "origin")
+    records = json.loads(git("show", "origin/main:analysis-index.json"))["entries"]
+    assert [r["kind"] for r in records] == ["reading-note", "discussion"]
+    for r in records:
+        text = r["sections"][0]["text"]
+        assert text.count(packet["answer"]) == text.count(second["answer"]) == 1
+    assert git("diff", "--cached", "--name-only") == "personal.txt"
+    publication.configure_publication(vault, "pause")
+    deliver({**packet, "question": "暂停后会发布吗？"})
+    assert not list((folder / "pending").glob("*.json"))

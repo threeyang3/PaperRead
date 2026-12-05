@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 from paperflow.discussion import SECTION_LABELS
@@ -49,28 +50,38 @@ def _insert(text: str, turn: dict, passage: str) -> str:
     return "".join(lines[:i]).rstrip() + "\n\n" + passage + "\n\n" + "".join(lines[i:])
 
 
-def export_discussion(repository: Path, vault: Path, turn: dict) -> dict:
+def export_discussion(repository: Path, vault: Path, turn: dict, *, public_record: dict | None = None) -> dict:
     repo = repository.resolve()
     if repo.is_relative_to(vault.resolve()) or vault.resolve().is_relative_to(repo):
         raise ValueError("Select a ReadPaper checkout separate from the Vault")
     uid = turn["paper_uid"]
     lock = Path.home() / ".cache/paperflow/readpaper" / sha256_bytes(str(repo).encode())
-    with FileLock(lock):
+    # The publisher already owns an isolated temporary checkout.
+    with FileLock(lock) if public_record is None else nullcontext():
         index_path = resolve_under(repo, "analysis-index.json")
         catalog_path = resolve_under(repo, "catalog.json")
         guards = {p: ExpectedFile.capture(p) for p in (index_path, catalog_path)}
         catalog = _object(catalog_path)
         entry = _catalog_entries(catalog).get(uid.casefold())
-        if not entry or entry.get("pdf_state") != "archived":
-            raise ValueError("ReadPaper needs the matching archived PDF for writeback")
+        subfolder = ""
+        if public_record is not None:
+            from paperflow.readpaper_public_record import new_public_paper, public_note_folder
+
+            if not entry:
+                entry = new_public_paper(repo, catalog, public_record, turn)
+            subfolder = public_note_folder(repo, entry, turn)
+        else:
+            if not entry or entry.get("pdf_state") != "archived":
+                raise ValueError("ReadPaper needs the matching archived PDF for writeback")
+            folder = _paper_folder(repo, entry)
+            pdf = _entry_file(repo, entry.get("pdf_path"), folder, ".pdf")
+            if (
+                str(entry.get("arxiv_version") or 1).removeprefix("v") != str(turn["source_version"])
+                or entry.get("pdf_sha256") != turn["pdf_sha256"]
+                or sha256_file(pdf) != turn["pdf_sha256"]
+            ):
+                raise ValueError("ReadPaper source version or PDF SHA-256 differs")
         folder = _paper_folder(repo, entry)
-        pdf = _entry_file(repo, entry.get("pdf_path"), folder, ".pdf")
-        if (
-            str(entry.get("arxiv_version") or 1).removeprefix("v") != str(turn["source_version"])
-            or entry.get("pdf_sha256") != turn["pdf_sha256"]
-            or sha256_file(pdf) != turn["pdf_sha256"]
-        ):
-            raise ValueError("ReadPaper source version or PDF SHA-256 differs")
         index = _object(index_path)
         if index.get("schema_version") != 1 or not isinstance(index.get("entries"), list) or any(
             not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("path", "paper_uid", "kind"))
@@ -92,7 +103,7 @@ def export_discussion(repository: Path, vault: Path, turn: dict) -> dict:
         anchor = f"paperflow-{turn['id']}"
         files = {}
         for name, kind in [("explainer.zh-CN.md", "reading-note"), ("dialogue.md", "discussion")]:
-            path = resolve_under(folder, "notes", name)
+            path = resolve_under(folder, "notes", *(subfolder + name).split("/"))
             local_name = path.relative_to(folder).as_posix()
             if local_name == primary or local_name in derived:
                 raise ValueError("ReadPaper reserves this note for immutable imported Feed content")
@@ -110,6 +121,9 @@ def export_discussion(repository: Path, vault: Path, turn: dict) -> dict:
                         body.rstrip()
                         + f"\n\n## {turn['local_date']} · {question}\n\n{nested_discussion_answer(turn)}\n\n[相关精读章节](explainer.zh-CN.md#{anchor}) · {turn['provider']} · {turn['model']}\n\n{marker}\n"
                     )
+            if public_record is not None and marker not in old:
+                source = f"PDF v{turn['source_version']} · SHA-256 `{turn['pdf_sha256']}`"
+                body = body.replace(marker, source + "\n\n" + marker)
             relative = path.relative_to(repo).as_posix()
             if old != body:
                 files[path] = body
@@ -154,11 +168,15 @@ def export_discussion(repository: Path, vault: Path, turn: dict) -> dict:
         for path, body in files.items():
             guards[path].assert_unchanged()
             atomic_write(path, body)
+        if public_record is not None:
+            from paperflow.readpaper_public_record import order_public_notes
+
+            order_public_notes(repo, entry, index)
         for path, value in [(catalog_path, catalog), (index_path, index)]:
             if _object(path) != value:
                 guards[path].assert_unchanged()
                 atomic_json(path, value)
         return {
-            "explainer": str(folder / "notes/explainer.zh-CN.md"),
-            "dialogue": str(folder / "notes/dialogue.md"),
+            "explainer": str(folder / "notes" / subfolder / "explainer.zh-CN.md"),
+            "dialogue": str(folder / "notes" / subfolder / "dialogue.md"),
         }

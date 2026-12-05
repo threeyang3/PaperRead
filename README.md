@@ -6,9 +6,10 @@ reuse analyses already produced in a browser or saved in a ReadPaper archive.
 
 ## 本机阅读与换机
 
-- **PaperFlow 1.7.2 支持选目录安装。** 解压后双击安装器，选好 Obsidian 论文库，安装器会自动准备专用 Python 和 Git，安装 Core 和两个 PaperFlow 插件、初始化仓库并开启 ReadPaper 同步。首次重新打开 Zotero 后，在 **工具 → 插件** 中打开 **PaperFlow for Zotero** 开关，即可自动连接所选库，无需复制令牌。[图形安装与首次打开](docs/getting-started.md)
-- 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。已有库保留原论文、PDF、分析和私人笔记，在新电脑运行安装器并选择已有库即可连接两个客户端。[下载 1.7.2 安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.2/PaperFlow-Offline-Installer-1.7.2.zip) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
+- **PaperFlow 1.7.3 支持选目录安装。** 解压后双击安装器，选好 Obsidian 论文库，安装器会自动准备专用 Python 和 Git，安装 Core 和两个 PaperFlow 插件、初始化仓库并开启 ReadPaper 同步。首次重新打开 Zotero 后，在 **工具 → 插件** 中打开 **PaperFlow for Zotero** 开关，即可自动连接所选库，无需复制令牌。[图形安装与首次打开](docs/getting-started.md)
+- 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。已有库保留原论文、PDF、分析和私人笔记，在新电脑运行安装器并选择已有库即可连接两个客户端。[下载 1.7.3 安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.3/PaperFlow-Offline-Installer-1.7.3.zip) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
 - 在 Obsidian 控制中心的 **分析已有论文** 复制当前论文的提示词，通过 Zotero 的 GPT Pro 在 Edge 分析，再点 **导入已复制的 GPT Pro 回复**。已有结果也可直接选 JSON 文件。展开 **ReadPaper 仓库与其他分析后端** 可开启归档 PDF 和解读自动同步，之后在 Obsidian 的 Paper Hub 和 Zotero 的 PaperFlow 集合查看更新。[ReadPaper 目录与论文](docs/readpaper.md) · [GPT Pro 设置与日常用法](docs/web-analysis-exchange.md)
+- **可为每个论文库开启 GPT Pro 追问自动发布。** 启用后，Zotero 新回复归档到 Papers，Core 会在 ReadPaper 建档或更新精读、讨论日志和索引。推送到 `main` 后，刷新阅览室即可查看。[自动发布设置](docs/readpaper.md#自动发布-zotero-gpt-pro-追问到阅览室)
 - 新的公开论文分析统一写入 **ReadPaper**。在档案根目录按 `paper_uid` 查 `analysis-index.json`，可以找到精读笔记、历史 Feed 分析和网页 AI 结果。日常使用可以关闭 Feed 订阅和发布。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 The application and each Vault are separate:
@@ -32,7 +33,7 @@ ArXiv-data snapshot. [Repository guide](docs/repository-separation.md)
 
 Extract the desktop installer and select your Obsidian vault. It sets up Python,
 Git, Core and both client plugins. The first installation needs internet access.
-[Download PaperFlow 1.7.2](https://github.com/threeyang3/PaperRead/releases/tag/v1.7.2) · [Setup guide](docs/getting-started.md)
+[Download PaperFlow 1.7.3](https://github.com/threeyang3/PaperRead/releases/tag/v1.7.3) · [Setup guide](docs/getting-started.md)
 
 If you installed the Core CLI manually, you can initialize a vault and check a first paper.
 
@@ -86,7 +87,7 @@ Direct PDF editing remains disabled.
 ## Zotero 主阅读前端
 
 PaperFlow 把 Zotero 作为论文管理和 PDF 阅读的主要前端，Obsidian PDF 功能保留为兼容模式。
-1.7.2 支持直接从 arXiv 保存到 Zotero 个人文库，可保留在未分类或放入任意分类。Core 自动建立论文主页，PDF 到齐后补上原文链接。打开当前 PDF，在 Zotero 的 GPT Pro 阅读侧栏提问；新网页回复会自动进入 Papers 的对应章节和讨论日志。需要完整结构化分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…** 准备提示词。[网页分析步骤](docs/web-analysis-exchange.md)
+1.7.3 支持直接从 arXiv 保存到 Zotero 个人文库，可保留在未分类或放入任意分类。Core 自动建立论文主页，PDF 到齐后补上原文链接。打开当前 PDF，在 Zotero 的 GPT Pro 阅读侧栏提问；新网页回复会自动进入 Papers 的对应章节和讨论日志。需要完整结构化分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…** 准备提示词。[网页分析步骤](docs/web-analysis-exchange.md)
 
 命令行也可以检查本机连接。
 
