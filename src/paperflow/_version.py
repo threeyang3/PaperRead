@@ -1,3 +1,3 @@
 """Single source of truth for the PaperFlow application version."""
 
-__version__ = "1.7.1"
+__version__ = "1.7.2"
