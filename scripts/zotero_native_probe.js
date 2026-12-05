@@ -141,6 +141,10 @@ async function run() {
   await Zotero.initializationPromise;
   requireCheck(Zotero.File.pathToFile(Zotero.DataDirectory.dir).equals(Zotero.File.pathToFile(options.data)),
     "unexpected Zotero library data directory");
+  if (Zotero.isMac) {
+    requireCheck(Services.startup.wasSilentlyStarted, "macOS native test requires silent startup");
+    requireCheck(!Services.wm.getMostRecentWindow("Update:Elevation"), "macOS update elevation window appeared");
+  }
   const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
   if (options.phase === "workflow") {
     const localFile = Zotero.File.pathToFile(options.xpi);

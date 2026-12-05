@@ -8,7 +8,7 @@ GPT Pro 指 Zotero 的 Awesome GPT 插件。在日常流程中，GPT Pro 负责�
 
 当 GPT Pro 在本地保存一轮完整网页回复，PaperFlow 会按阅读器附件和 PDF 版本归档。从 Papers 论文主页点 **AI 分析** 可读到对应章节，点 **后续讨论** 可看到带日期和服务来源的问答。Core 暂时离线时会重试，切换论文时仍按原附件归档。自动归档从本地启用时开始；GPT Pro 浮动窗的全局会话和文库侧栏仍可使用手动导入。
 
-macOS 上，阅读窗口隐藏时也能提交问题并自动归档。等待网页回复期间，系统可能把 Zotero 切到前台。本机用 HIL-SERL 实测时发生过一次，持续约 47 秒。[本机验收记录](audits/macos-zotero-connector-entry-2026-12-05.md#日常-zotero-的-hil-serl-阅读侧栏和正式-papers)
+macOS 上，阅读窗口隐藏时也能提交问题并自动归档。自动化复测可用仓库随附的后台启动脚本，在保留阅读窗口的同时推迟本次启动的更新提权弹窗。日常在阅读器里提问无须运行脚本。[后台复测与窗口记录](audits/macos-zotero-connector-entry-2026-12-05.md#后台启动与更新窗口)
 
 ## 首次连接 Edge
 
