@@ -86,7 +86,9 @@ Direct PDF editing remains disabled.
 ## Zotero 主阅读前端
 
 PaperFlow 把 Zotero 作为论文管理和 PDF 阅读的主要前端，Obsidian PDF 功能保留为兼容模式。
-当前主线已经提供只读环境审计、loopback Core，以及“导入并分析选中论文”的完整入口：
+开发版支持直接从 arXiv 保存到 Zotero 个人文库，可保留在未分类或放入任意分类。Core 自动建立论文主页，PDF 到齐后补上原文链接。打开当前 PDF，在 Zotero 的 GPT Pro 阅读侧栏提问；新网页回复会自动进入 Papers 的对应章节和讨论日志。需要完整结构化分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…** 准备提示词。[网页分析步骤](docs/web-analysis-exchange.md)
+
+命令行也可以检查本机连接。
 
 ```text
 paperflow zotero detect --vault <vault>

@@ -92,7 +92,7 @@ def _compact_generated_markdown(body: str) -> str:
     return body.strip() + "\n" if body.strip() else ""
 
 
-def _without_hub_only_sections(body: str) -> str:
+def _without_hub_only_sections(body: str, *, include_quality: bool) -> str:
     """Keep AI snapshots focused on analysis, not the Paper Hub navigation.
 
     Reading recommendation and provenance are indexed in the artifact
@@ -106,6 +106,8 @@ def _without_hub_only_sections(body: str) -> str:
         "版本与 AI 来源",
         "version and AI provenance",
     }
+    if not include_quality:
+        removable.update({"研究质量判断", "research quality assessment"})
     kept: list[str] = []
     for match in H2_SECTION_RE.finditer(body):
         title = match.group("title").strip().casefold()
@@ -224,8 +226,9 @@ def ensure_ai_analysis_note(
     locale: str = "zh-CN",
 ) -> dict[str, Any]:
     path = artifact_path(root, settings, record, "ai_analysis_note")
+    scored = record.get("ai_analysis_status", "complete") == "complete"
     generated = _compact_generated_markdown(
-        _without_hub_only_sections(USER_RE.sub("", body))
+        _without_hub_only_sections(USER_RE.sub("", body), include_quality=scored)
     )
     title = str(record.get("paper_display_title") or record.get("paper_title_display") or record.get("paper_title") or _uid(record))
     values = {
@@ -240,11 +243,6 @@ def ensure_ai_analysis_note(
         # only the explanations and evidence that a reader needs to inspect.
         "ai_summary_short": record.get("ai_summary_short", ""),
         "ai_recommendation": record.get("ai_recommendation", ""),
-        "ai_relevance_score": record.get("ai_relevance_score", 0),
-        "ai_overall_score": record.get("ai_overall_score", 0),
-        "ai_novelty_score": record.get("ai_novelty_score", 0),
-        "ai_completeness_score": record.get("ai_completeness_score", 0),
-        "ai_reproducibility_score": record.get("ai_reproducibility_score", 0),
         "ai_analysis_provider": record.get("ai_analysis_provider", ""),
         "ai_analysis_model": record.get("ai_analysis_model", ""),
         "ai_analysis_profile": record.get("ai_analysis_profile", ""),
@@ -254,12 +252,17 @@ def ensure_ai_analysis_note(
         "updated_at": iso_beijing(),
         "system_generated": True,
     }
+    if scored:
+        for key in ("ai_relevance_score", "ai_overall_score", "ai_novelty_score", "ai_completeness_score", "ai_reproducibility_score"):
+            values[key] = record.get(key, 0)
     # AI artifacts are generated snapshots; never merge user prose into them.
     write_note(path, values, generated)
     return {"path": path.relative_to(root).as_posix(), "status": "written"}
 
 
 def hub_links(root: Path, settings: Any, record: dict[str, Any]) -> dict[str, str]:
+    from paperflow.annotations.service import AnnotationService
+
     def rel(path: Path) -> str:
         return path.relative_to(root).as_posix()
 
@@ -268,7 +271,11 @@ def hub_links(root: Path, settings: Any, record: dict[str, Any]) -> dict[str, st
         "ai_analysis": rel(artifact_path(root, settings, record, "ai_analysis_note")),
         "user_note": rel(artifact_path(root, settings, record, "user_note")),
     }
-    for name, key in (("annotation_note", "annotations"), ("paper_review", "review"), ("community_note", "community"), ("pdf", "pdf")):
+    try:
+        result["annotations"] = rel(AnnotationService(root, settings).store.index_path(_uid(record)))
+    except ValueError:
+        result["annotations"] = ""
+    for name, key in (("paper_review", "review"), ("community_note", "community"), ("pdf", "pdf")):
         try:
             result[key] = rel(artifact_path(root, settings, record, name))
         except Exception:

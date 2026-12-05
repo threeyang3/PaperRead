@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Archive new GPT Pro Reader web replies under the matching PDF in the Papers analysis and discussion log.
+- Sync Zotero Connector saves and later PDF attachments across the personal library, including unfiled papers, to the local vault. Prepare a GPT Pro prompt for the selected paper inside Zotero and save the copied result from the same analysis panel.
+- Create the Obsidian paper homepage as soon as Zotero imports the bibliography into a Vault. Add the local PDF link after upload verification and link the homepage to the paper’s annotation index.
+
 ## 1.7.1 - 2026-12-05
 
 - Count active Zotero Reader annotations alongside Obsidian annotations in the paper index and in `paper inspect`. Rebuilding the index also refreshes papers with only Zotero annotations.

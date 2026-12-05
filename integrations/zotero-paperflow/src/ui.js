@@ -303,7 +303,8 @@ class PaperFlowZoteroUi {
             this.Zotero.debug?.(`PaperFlow Core event failed: ${error}`);
           }
         }
-        await this.refreshItem(key);
+        const item = /^\d+$/.test(key) && this.Zotero.Items?.get?.(Number(key));
+        await this.refreshItem(item?.key || key);
       }
     }, this.debounceMs);
   }
@@ -313,11 +314,21 @@ class PaperFlowZoteroUi {
     this.registerPane();
     const notifier = {
       notify: (event, type, ids) => {
-        if (["add", "modify", "delete"].includes(event) && type === "item") this._schedule(ids);
+        if (type === "collection-item" && event === "add") {
+          this._schedule(ids.map(id => String(id).split("-")[1]).filter(Boolean));
+        } else if (type === "item" && ["add", "modify", "delete"].includes(event)) {
+          const parents = new Set();
+          for (const id of ids) {
+            const item = this.Zotero.Items?.get?.(id);
+            if (item?.isNote?.() || item?.isAnnotation?.()) continue;
+            parents.add(item?.parentID || id);
+          }
+          this._schedule(parents);
+        }
       },
     };
     if (this.Zotero?.Notifier?.registerObserver) {
-      this.observerID = this.Zotero.Notifier.registerObserver(notifier, ["item"]);
+      this.observerID = this.Zotero.Notifier.registerObserver(notifier, ["item", "collection-item"]);
     }
   }
 

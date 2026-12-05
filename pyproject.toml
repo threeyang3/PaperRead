@@ -14,6 +14,7 @@ dependencies = [
   "httpx>=0.28.1",
   "jinja2>=3.1",
   "jsonschema>=4.23",
+  "markdown-it-py>=4",
   "packaging>=24",
   "pydantic>=2.13.4",
   "pymupdf>=1.24",

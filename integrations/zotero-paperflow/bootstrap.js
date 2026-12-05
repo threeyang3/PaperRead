@@ -6,6 +6,9 @@ const observers = [];
 const annotationTimers = new Map();
 const projectionTimers = new Map();
 let cancelArchiveTimer = null;
+let stopReaderDiscussions = null;
+let readerDiscussionStatus = "";
+let readerWindow = null;
 let archiveGeneration = 0;
 const archiveWrites = new Set();
 let menuItem = null;
@@ -504,6 +507,86 @@ async function syncSelectedAnnotations() {
   }
 }
 
+// The notifier and an explicit Reader action can arrive while Connector is
+// still saving attachments. Re-read the parent on each serialized pass.
+const pendingPaperImports = new Map();
+
+async function stageZoteroPaper(api, item, client, preferredID) {
+  const snapshot = await api.paperSnapshot(item);
+  const uid = snapshot.paper_uid;
+  const previous = pendingPaperImports.get(uid);
+  const task = (async () => {
+    if (previous) await previous.catch(() => {});
+    const record = await client.importPaper(snapshot, true);
+    const attachment = await api.pdfAttachment(item, preferredID);
+    if (!attachment) return { snapshot };
+    const { bytes, sha256, id } = attachment;
+    let status = "reused";
+    if (record?.pdf_sha256 !== sha256) {
+      const chunkSize = 768 * 1024;
+      let receipt;
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        receipt = await client.uploadPdfChunk(uid, bytes.subarray(offset, offset + chunkSize), {
+          offset, total: bytes.length, sha256, filename: "paper.pdf", itemKey: String(item.key),
+        });
+      }
+      status = receipt?.status;
+      if (status !== "manual-review" && (!["stored", "reused"].includes(status) || receipt.sha256 !== sha256)) {
+        throw new Error("Core 未确认 PDF 哈希");
+      }
+    }
+    return { snapshot, status, sha256, attachmentID: id, sourceVersion: record?.source_version || snapshot.paper_arxiv_version };
+  })();
+  pendingPaperImports.set(uid, task);
+  try { return await task; }
+  finally { if (pendingPaperImports.get(uid) === task) pendingPaperImports.delete(uid); }
+}
+
+async function syncPersonalLibraryPaper(itemKey, options) {
+  const Api = loadZoteroApi();
+  const api = new Api(Zotero);
+  const item = await api.getItemById(itemKey);
+  if (!item || item.deleted || !item.isRegularItem?.() || item.libraryID !== Zotero.Libraries.userLibraryID) return;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (!coreClient) coreClient = configuredCore();
+      if (!coreClient) throw new Error("Core 未连接");
+      const result = await stageZoteroPaper(api, item, coreClient);
+      const mapping = await coreClient.migrationResults(await api.migrationSnapshot([item], options.collectionName));
+      if (!mapping.mappings?.length) throw new Error("Core 未确认 Zotero 条目映射");
+      return result;
+    } catch (error) {
+      if (attempt >= 2) throw error;
+      await Zotero.Promise.delay(1000 * (attempt + 1));
+    }
+  }
+}
+
+async function prepareGptPro(provider) {
+  const Api = loadZoteroApi();
+  const api = new Api(Zotero);
+  const item = await api.currentReplyPaper();
+  if (!item?.isRegularItem?.()) throw new Error("请打开论文 PDF，或在文库中选中一篇论文。");
+  if (!coreClient) coreClient = configuredCore();
+  if (!coreClient) throw new Error("请连接论文库的 Core。");
+  const win = Zotero.getMainWindow();
+  const tabID = win.Zotero_Tabs.selectedID;
+  const active = Zotero.Reader.getByTabID(tabID);
+  const { snapshot, status, sha256, attachmentID } = await stageZoteroPaper(api, item, coreClient, active?.itemID);
+  if (!sha256) throw new Error("PDF 尚未保存到本机，下载完成后可以重试。");
+  if (status === "manual-review") throw new Error("Zotero PDF 与论文库的版本不同，请先核对。");
+  const packet = await coreClient.prepareGptPro(snapshot.paper_uid, provider, sha256);
+  if (packet.paper_uid !== snapshot.paper_uid || packet.pdf_sha256 !== sha256
+      || packet.provider !== provider || !packet.prompt) throw new Error("Core 返回的提示词与当前论文不符。");
+  if (win.Zotero_Tabs.selectedID !== tabID || (await api.currentReplyPaper())?.id !== item.id) {
+    throw new Error("当前论文已切换，请在目标论文上重新准备。");
+  }
+  if (active?.itemID !== attachmentID) await Zotero.Reader.open(attachmentID);
+  Zotero.Utilities.Internal.copyTextToClipboard(packet.prompt);
+  prefSet("extensions.paperflow-zotero.gptProvider", provider);
+  return "已复制提示词。请在本篇 PDF 的 GPT Pro 侧栏上传附件，粘贴并发送。";
+}
+
 async function analyzeSelectedItems() {
   if (!coreClient) coreClient = configuredCore();
   const Api = loadZoteroApi();
@@ -522,34 +605,9 @@ async function analyzeSelectedItems() {
   let pdfConflicts = 0;
   for (const item of selected) {
     try {
-      const snapshot = await api.paperSnapshot(item);
-      const attachment = await api.pdfAttachment(item);
-      if (!attachment) {
-        skipped += 1;
-        Zotero.debug?.(`PaperFlow analysis skipped ${item.key || "?"}: no PDF attachment`);
-        continue;
-      }
-      await coreClient.importPaper(snapshot);
-      const chunkSize = 768 * 1024;
-      let stagedPdf;
-      for (let offset = 0; offset < attachment.bytes.byteLength; offset += chunkSize) {
-        const chunk = attachment.bytes.subarray(offset, Math.min(offset + chunkSize, attachment.bytes.byteLength));
-        stagedPdf = await coreClient.uploadPdfChunk(snapshot.paper_uid, chunk, {
-          offset,
-          total: attachment.bytes.byteLength,
-          sha256: attachment.sha256,
-          filename: attachment.filename,
-          itemKey: String(item.key || ""),
-        });
-      }
-      if (stagedPdf?.status === "manual-review") {
-        pdfConflicts += 1;
-        Zotero.debug?.(`PaperFlow analysis skipped ${item.key || "?"}: PDF differs from the Core version`);
-        continue;
-      }
-      if (!["stored", "reused"].includes(stagedPdf?.status) || stagedPdf.sha256 !== attachment.sha256) {
-        throw new Error("Core 未确认 PDF 哈希");
-      }
+      const { snapshot, status, sha256 } = await stageZoteroPaper(api, item, coreClient);
+      if (!sha256) { skipped += 1; continue; }
+      if (status === "manual-review") { pdfConflicts += 1; continue; }
       const target = prefGet("extensions.paperflow-zotero.analysisTarget", "zotero");
       const job = await coreClient.enqueueAnalysis({
         paper_uid: snapshot.paper_uid,
@@ -557,7 +615,7 @@ async function analyzeSelectedItems() {
         trigger: "zotero-manual",
         analysis_profile: prefGet("extensions.paperflow-zotero.analysisProfile", "full_analysis"),
         target,
-        source_content_hash: stagedPdf.sha256,
+        source_content_hash: sha256,
       });
       if (!job?.job_id) throw new Error("Core 未返回分析任务 ID");
       if (["zotero", "both"].includes(target)) {
@@ -689,8 +747,11 @@ function openControlCenter() {
         configureCore,
         importPaper: importPaperFromCore,
         analyze: analyzeSelectedItems,
+        prepareGptPro,
+        gptProvider: () => prefGet("extensions.paperflow-zotero.gptProvider", "chatgpt-web"),
         attachAiMarkdown: attachSelectedAiMarkdown,
         saveCopiedReply: saveCopiedGptProReply,
+        readerDiscussionStatus: () => readerDiscussionStatus,
         syncSubscriptions,
         subscriptionInbox: () => subscriptionInboxAction({ importPaper: false }),
         communityPreview: () => previewCommunitySelected({ publish: false }),
@@ -938,6 +999,80 @@ function startArchivePolling() {
   timer = timers.setTimeout(poll, 5_000);
 }
 
+function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
+  if (stopReaderDiscussions) return;
+  const uri = pluginScriptURI("src/reader-discussions.js");
+  if (!win?.setTimeout || !uri || !services?.scriptloader) return;
+  services.scriptloader.loadSubScript(uri, globalThis);
+  const pref = "extensions.paperflow-zotero.readerDiscussionCursor";
+  const path = PathUtils.join(Zotero.DataDirectory.dir, "zoterogpt", "chat-history.sqlite");
+  readerWindow = win;
+  const started = Date.now();
+  let timer, consumer, binding, currentClient, fingerprint, closed = false;
+  const poll = async () => {
+    let db;
+    try {
+      const client = coreClient || (coreClient = configuredCore());
+      if (!client || !(client.localSession || client.token || client.pairingSecret)) return;
+      const destination = installedVaultRecord()?.vault || client.pairingId || client.baseUrl;
+      if (!consumer || binding !== destination || currentClient !== client) {
+        if (consumer) consumer.active = false;
+        binding = destination;
+        fingerprint = null;
+        currentClient = client;
+        let state = JSON.parse(prefGet(pref, "null") || "null");
+        if (state?.binding !== binding) {
+          state = { binding, since: started, conversations: {} };
+          prefSet(pref, JSON.stringify(state));
+        }
+        const api = new (loadZoteroApi())(Zotero);
+        consumer = new globalThis.PaperFlowReaderDiscussions({
+          state, checkpoint: value => prefSet(pref, JSON.stringify(value)),
+          report: error => { readerDiscussionStatus = String(error.message || error); Zotero.debug?.("PaperFlow Reader: " + readerDiscussionStatus); },
+          resolve: (library, key, parentKey) => api.readerPaper(library, key, parentKey),
+          stage: async ({ attachment, parent }) => {
+            const file = await attachment.getFilePathAsync();
+            if (!file) throw Error("PDF 尚未下载");
+            const before = await IOUtils.stat(file);
+            const result = await stageZoteroPaper(api, parent, client, attachment.id);
+            const after = await IOUtils.stat(file);
+            if (before.lastModified !== after.lastModified || before.size !== after.size) throw Error("PDF 正在变化");
+            return { ...result, modified: after.lastModified };
+          },
+          save: async packet => {
+            const receipt = await client.importCopiedReply(packet.paper_uid, JSON.stringify(packet), packet.provider);
+            readerDiscussionStatus = "已自动归档 · " + packet.paper_uid;
+            return receipt;
+          },
+        });
+      }
+      if (!(await IOUtils.exists(path))) return;
+      const stamp = async file => {
+        const stat = await IOUtils.stat(file);
+        return String(stat.lastModified) + "/" + stat.size;
+      };
+      const wal = path + "-wal";
+      const revision = await stamp(path) + ":" + ((await IOUtils.exists(wal)) ? await stamp(wal) : "");
+      if (revision === fingerprint) return;
+      const { Sqlite } = win.ChromeUtils.importESModule("resource://gre/modules/Sqlite.sys.mjs");
+      db = await Sqlite.openConnection({ path, readOnly: true });
+      if (!closed && await consumer.scan(db)) fingerprint = revision;
+    } catch (error) {
+      readerDiscussionStatus = String(error.message || error);
+      Zotero.debug?.("PaperFlow Reader: " + readerDiscussionStatus);
+    } finally {
+      try { if (db) await db.close(); }
+      finally { if (!closed) timer = win.setTimeout(poll, 4000); }
+    }
+  };
+  timer = win.setTimeout(poll, 0);
+  stopReaderDiscussions = () => {
+    closed = true;
+    if (consumer) consumer.active = false;
+    win.clearTimeout(timer);
+  };
+}
+
 async function importPaperFromCore() {
   if (!coreClient) coreClient = configuredCore();
   const Api = loadZoteroApi();
@@ -1069,9 +1204,9 @@ function addMenuItem() {
   analyzeMenuItem = win.document.createXULElement
     ? win.document.createXULElement("menuitem")
     : win.document.createElement("menuitem");
-  analyzeMenuItem.id = "paperflow-zotero-analyze-selection";
-  analyzeMenuItem.setAttribute("label", "PaperFlow：导入并分析选中论文");
-  analyzeMenuItem.addEventListener("command", analyzeSelectedItems);
+  analyzeMenuItem.id = "paperflow-zotero-gpt-pro";
+  analyzeMenuItem.setAttribute("label", "PaperFlow：使用 GPT Pro 分析…");
+  analyzeMenuItem.addEventListener("command", () => { openControlCenter(); controlCenter?.showAnalysis(); });
   menu.appendChild(analyzeMenuItem);
   markdownMenuItem = win.document.createXULElement
     ? win.document.createXULElement("menuitem")
@@ -1164,6 +1299,7 @@ function startup(data = {}) {
     get: prefGet,
     set: prefSet,
     connect: connectCore,
+    readerDiscussionStatus: () => readerDiscussionStatus,
     installedVault: () => Boolean(configuredCore()?.localSession),
     status: authenticatedCoreStatus,
     async jobs() {
@@ -1208,6 +1344,7 @@ function startup(data = {}) {
   coreClient = configuredCore();
   if (coreClient?.localSession) startInstalledCore().catch(error => Zotero.debug?.(String(error)));
   startArchivePolling();
+  startReaderDiscussions();
   const Reader = loadZoteroReader();
   if (Reader) {
     readerIntegration = new Reader(Zotero, {
@@ -1232,7 +1369,7 @@ function startup(data = {}) {
       },
       debounceMs: Number(prefGet("extensions.paperflow-zotero.eventDebounceMs", "10000")),
       analysisProfile: prefGet("extensions.paperflow-zotero.analysisProfile", "full_analysis"),
-      eventPublisher: (itemKey, options) => publishZoteroEvent(itemKey, options),
+      eventPublisher: syncPersonalLibraryPaper,
       isArchiveWrite: (id) => {
         if (!archiveWrites.size) return false;
         const Api = loadZoteroApi();
@@ -1263,6 +1400,9 @@ function startup(data = {}) {
 }
 
 function shutdown() {
+  stopReaderDiscussions?.();
+  stopReaderDiscussions = null;
+  readerWindow = null;
   archiveGeneration++;
   cancelArchiveTimer?.();
   cancelArchiveTimer = null;
@@ -1313,11 +1453,19 @@ function addToolsMenu(win) {
 }
 
 function onMainWindowLoad({ window }) {
+  if (coreClient) startReaderDiscussions(window);
   addToolsMenu(window);
   addMenuItem();
 }
 
 function onMainWindowUnload({ window }) {
+  if (readerWindow === window) {
+    stopReaderDiscussions?.();
+    stopReaderDiscussions = null;
+    readerWindow = null;
+    const replacement = Zotero.getMainWindows?.().find(win => win !== window && !win.closed);
+    if (replacement) startReaderDiscussions(replacement);
+  }
   toolsMenus.get(window)?.remove();
   toolsMenus.delete(window);
 }

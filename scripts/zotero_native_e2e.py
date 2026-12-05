@@ -186,13 +186,20 @@ def run_zotero(executable: Path, profile: Path, options: dict, timeout: int) -> 
     with ZipFile(profile / "extensions" / f"{PROBE_ID}.xpi", "w", ZIP_DEFLATED) as archive:
         archive.writestr("manifest.json", json.dumps(manifest))
         archive.writestr("bootstrap.js", f"const options = {json.dumps(options)};\n{source}")
+    command = [str(executable), "-headless", "-no-remote", "-new-instance", "-profile", str(profile)]
+    env = {**os.environ, "MOZ_NO_REMOTE": "1"}
+    if sys.platform == "darwin":
+        # Defer update elevation UI while retaining the hidden main window
+        # needed by Zotero's Reader and plugin lifecycle.
+        env["MOZ_APP_SILENT_START"] = "1"
+        command.extend(["-chrome", "chrome://zotero/content/zoteroPane.xhtml"])
     with (profile / f"{options['phase']}.log").open("wb") as log:
         process = subprocess.Popen(
-            [str(executable), "-headless", "-no-remote", "-new-instance", "-profile", str(profile)],
+            command,
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            env={**os.environ, "MOZ_NO_REMOTE": "1"},
+            env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         try:

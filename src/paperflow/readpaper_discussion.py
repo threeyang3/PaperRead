@@ -6,7 +6,7 @@ from pathlib import Path
 
 from paperflow.discussion import SECTION_LABELS
 from paperflow.locking import FileLock
-from paperflow.reading import discussion_answer, discussion_body
+from paperflow.reading import discussion_body, nested_discussion_answer
 from paperflow.readpaper import _catalog_entries, _entry_file, _object, _paper_folder
 from paperflow.security.paths import resolve_under
 from paperflow.sync_safety import ExpectedFile
@@ -108,7 +108,7 @@ def export_discussion(repository: Path, vault: Path, turn: dict) -> dict:
                     question = " ".join(turn["question"].split())
                     body = (
                         body.rstrip()
-                        + f"\n\n## {turn['local_date']} · {question}\n\n{discussion_answer(turn)}\n\n[相关精读章节](explainer.zh-CN.md#{anchor}) · {turn['provider']} · {turn['model']}\n\n{marker}\n"
+                        + f"\n\n## {turn['local_date']} · {question}\n\n{nested_discussion_answer(turn)}\n\n[相关精读章节](explainer.zh-CN.md#{anchor}) · {turn['provider']} · {turn['model']}\n\n{marker}\n"
                     )
             relative = path.relative_to(repo).as_posix()
             if old != body:

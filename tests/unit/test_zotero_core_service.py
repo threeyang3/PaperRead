@@ -409,6 +409,11 @@ def test_zotero_public_snapshot_import_and_pdf_staging(tmp_path: Path) -> None:
         expected_sha256=digest, filename="pi05.pdf", item_key="ABCD1234",
     )
     assert first["status"] == "staging"
+    # A caller that lost its last HTTP response can restart the upload.
+    service.stage_pdf_chunk(
+        "arxiv:2504.16054", pdf[:10], offset="0", total=str(len(pdf)),
+        expected_sha256=digest, filename="pi05.pdf", item_key="ABCD1234",
+    )
     final = service.stage_pdf_chunk(
         "arxiv:2504.16054", pdf[10:], offset="10", total=str(len(pdf)),
         expected_sha256=digest, filename="pi05.pdf", item_key="ABCD1234",

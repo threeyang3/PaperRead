@@ -301,7 +301,46 @@ async function testSavedReplyRecovery() {
   assert.equal(reads, 1);
   assert.deepEqual(requests.at(-1), { uid: current, content: "first reply", accepted: "deepseek-web" });
 }
-Promise.all([testAnalysisQueuesOnlyVerifiedAttachments(), testSavedReplyRecovery()]).catch((error) => {
+async function testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis() {
+  const ui = { Zotero: { Libraries: { userLibraryID: 1 } } };
+  vm.createContext(ui);
+  vm.runInContext(source, ui);
+  const item = { id: 17, key: "PARENT", libraryID: 1, isRegularItem: () => true };
+  const paper = { paper_uid: "arxiv:2606.11184" };
+  let attachment, storedHash = "";
+  const calls = [];
+  ui.loadZoteroApi = () => class {
+    getItemById() { return item; }
+    inCollection() { throw Error("Import must not depend on collection membership"); }
+    paperSnapshot() { return paper; }
+    pdfAttachment() { return attachment; }
+    migrationSnapshot() { return { items: [item] }; }
+  };
+  ui.configuredCore = () => ({
+    importPaper() { calls.push("metadata"); return { pdf_sha256: storedHash }; },
+    uploadPdfChunk(uid, bytes, options) {
+      assert.equal(uid, paper.paper_uid);
+      assert.equal(bytes.length, options.total);
+      storedHash = options.sha256;
+      calls.push("pdf");
+      return { status: "stored", sha256: storedHash };
+    },
+    migrationResults() { calls.push("mapping"); return { mappings: ["parent"] }; },
+  });
+  const sync = () => ui.syncPersonalLibraryPaper("17", { collectionName: "PaperFlow" });
+  item.libraryID = 2;
+  await sync();
+  assert.deepEqual(calls, []);
+  item.libraryID = 1;
+  await sync();
+  assert.deepEqual(calls, ["metadata", "mapping"]);
+  attachment = { id: 18, bytes: new Uint8Array(10), sha256: "a".repeat(64) };
+  await Promise.all([sync(), sync()]);
+  assert.equal(calls.filter(step => step === "pdf").length, 1);
+  assert.equal(calls.filter(step => step === "mapping").length, 3);
+}
+
+Promise.all([testAnalysisQueuesOnlyVerifiedAttachments(), testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis(), testSavedReplyRecovery()]).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

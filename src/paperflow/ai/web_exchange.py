@@ -13,6 +13,7 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from paperflow.clock import parse_aware_datetime
 from paperflow.text_quality import validate_text_quality
+from paperflow.pdf_resolver import ResolvedPdf
 from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json, atomic_write, sha256_bytes
 from paperflow.zotero.store import runtime_root
@@ -68,13 +69,11 @@ def handoff_mismatch(root: Path, packet: dict) -> dict | None:
     }
 
 
-def prepare_web_exchange(
-    root: Path, paper_uid: str, provider: str, *, allow_pdf_upload: bool, gpt_pro: bool = False
-) -> dict[str, Any]:
+def _web_prompt(
+    root: Path, paper_uid: str, provider: str, *, gpt_pro: bool
+) -> tuple[dict[str, Any], ResolvedPdf, str]:
     if provider not in WEB_PROVIDERS:
         raise ValueError(f"Unsupported web analysis provider: {provider}")
-    if not allow_pdf_upload:
-        raise PermissionError("PDF upload requires explicit --allow-pdf-upload consent")
     metadata, pdf = selected_paper(root, paper_uid)
     identity = {
         "protocol": PROTOCOL,
@@ -101,6 +100,24 @@ def prepare_web_exchange(
             + json.dumps(_schema(), ensure_ascii=False, indent=2),
         ]
     )
+    return identity, pdf, prompt
+
+
+def prepare_zotero_prompt(root: Path, paper_uid: str, provider: str, pdf_sha256: str) -> dict:
+    """Prepare the protocol for the PDF already open in Zotero."""
+    identity, pdf, prompt = _web_prompt(root, paper_uid, provider, gpt_pro=True)
+    if pdf.sha256 != pdf_sha256:
+        raise ValueError("Zotero PDF 与 Vault 当前版本不一致。")
+    atomic_json(_handoff_path(root), {"paper_uid": paper_uid, "provider": provider})
+    return {**identity, "prompt": prompt}
+
+
+def prepare_web_exchange(
+    root: Path, paper_uid: str, provider: str, *, allow_pdf_upload: bool, gpt_pro: bool = False
+) -> dict[str, Any]:
+    if not allow_pdf_upload:
+        raise PermissionError("PDF upload requires explicit --allow-pdf-upload consent")
+    identity, pdf, prompt = _web_prompt(root, paper_uid, provider, gpt_pro=gpt_pro)
     directory = runtime_root(root) / "staging" / "web-exchange" / uuid4().hex
     if not directory.resolve().is_relative_to(root.resolve()):
         raise ValueError("Web analysis staging is outside the Vault")

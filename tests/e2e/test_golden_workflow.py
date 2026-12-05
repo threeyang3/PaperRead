@@ -19,6 +19,7 @@ from paperflow.config import load_config
 from paperflow.data.user_store import load_user_record, merge_and_save_user_record
 from paperflow.models import PaperMetadata
 from paperflow.obsidian.frontmatter import read_note, write_note
+from paperflow.paths.service import preview_record_paths, vault_paper_record_path
 from paperflow.pipeline.inbox import process_inbox
 from paperflow.scheduler.core import BEIJING
 from paperflow.workspace import (
@@ -69,6 +70,15 @@ def test_zotero_new_doi_reaches_vault_reading_workflow(tmp_path: Path) -> None:
             "paper_title": "Zotero integration test paper", "paper_year": 2026,
         }})
         assert imported["path"] == ".paperflow/data/papers/doi_10.1000_full-workflow.json"
+        hub = tmp_path / service.paper(uid)["paper"]["note_path"]
+        metadata, body = read_note(hub)
+        assert metadata["paper_uid"] == uid and metadata["system_import_method"] == "zotero"
+        assert "Zotero integration test paper" in body and "[[]]" not in body
+        assert not metadata.get("paper_pdf_path")
+        assert not service.list_jobs()["jobs"]
+        metadata["user_rating"] = 5
+        metadata["tags"].append("reading-group")
+        write_note(hub, metadata, body.replace("<!-- USER_NOTES_START -->", "<!-- USER_NOTES_START -->\nMy notes"))
         uploaded = service.stage_pdf_chunk(
             uid, pdf, offset="0", total=str(len(pdf)), expected_sha256=digest,
             filename="source.pdf", item_key="PAPER123",
@@ -76,6 +86,14 @@ def test_zotero_new_doi_reaches_vault_reading_workflow(tmp_path: Path) -> None:
         pdf_path = Path(uploaded["path"])
         assert pdf_path.is_relative_to("80 Attachments/Papers") and pdf_path.name == "v1.pdf"
         assert (tmp_path / pdf_path).read_bytes() == pdf
+        metadata, body = read_note(hub)
+        assert metadata["paper_pdf_path"] == pdf_path.as_posix() and pdf_path.as_posix() in body
+        assert metadata["user_rating"] == 5 and "reading-group" in metadata["tags"] and "My notes" in body
+        before = hub.read_bytes()
+        assert service.import_paper({"paper_uid": uid, "paper_title": "Zotero integration test paper",
+                                     "paper_source": "doi"})["status"] == "reused"
+        assert hub.read_bytes() == before
+        assert not service.list_jobs()["jobs"]
 
         queued = service.enqueue_job("analysis", {
             "paper_uid": uid, "analysis_profile": "reanalysis", "model": "override-model",
@@ -100,6 +118,7 @@ def test_zotero_new_doi_reaches_vault_reading_workflow(tmp_path: Path) -> None:
         assert mirrored["status"] == "mirrored"
         index = list(tmp_path.rglob("doi_10.1000_full-workflow/index.md"))
         assert len(index) == 1 and "Private Zotero note" in index[0].read_text(encoding="utf-8")
+        assert index[0].relative_to(tmp_path).with_suffix("").as_posix() in read_note(hub)[1]
         inspected = _json(CliRunner().invoke(app, ["paper", "inspect", uid, "--vault", str(tmp_path)]))
         assert inspected["annotations"]["count"] == read_note(index[0])[0]["annotation_count"] == 1
         review = _json(CliRunner().invoke(app, ["review", "create", uid, "--apply", "--vault", str(tmp_path)]))
@@ -107,6 +126,28 @@ def test_zotero_new_doi_reaches_vault_reading_workflow(tmp_path: Path) -> None:
         assert verify_workspace_v3(tmp_path)["ok"]
     finally:
         service.stop()
+
+
+def test_zotero_retry_repairs_legacy_snapshot_without_claiming_another_note(tmp_path: Path) -> None:
+    init_workspace(tmp_path)
+    settings = load_workspace_settings(tmp_path)[1]
+    install_workspace_resources(tmp_path, settings)
+    snapshot = {"paper_uid": "zotero:ITEM1234", "paper_title": "A local paper"}
+    service = PaperFlowCoreService(tmp_path, port=0)
+    record = vault_paper_record_path(tmp_path, snapshot["paper_uid"])
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps(snapshot), encoding="utf-8")
+    note = tmp_path / preview_record_paths(tmp_path, settings, snapshot)["note"]["new_path"]
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("# My unrelated note\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="different paper"):
+        service.import_paper(snapshot)
+    assert note.read_text(encoding="utf-8") == "# My unrelated note\n"
+    assert json.loads(record.read_text(encoding="utf-8")) == snapshot
+    note.rename(note.with_name("My unrelated note.md"))
+    service.import_paper(snapshot)
+    assert read_note(note)[0]["paper_uid"] == snapshot["paper_uid"]
+    assert json.loads(record.read_text(encoding="utf-8"))["note_path"] == note.relative_to(tmp_path).as_posix()
 
 
 @pytest.mark.parametrize("discovery_enabled", [True, False], ids=["discovery", "inbox-only"])

@@ -7,7 +7,9 @@
 
 - AI 分析：[[{{ links.ai_analysis | replace('.md', '') }}]]
 - 我的笔记：[[{{ links.user_note | replace('.md', '') }}]]
-- PDF：[[{{ paper.pdf_path | replace('.pdf', '') }}]]
+{% if paper.pdf_path %}- PDF：[[{{ paper.pdf_path }}]]
+{% endif %}{% if links.annotations %}- 标注：[[{{ links.annotations | replace('.md', '') }}|标注]]
+{% endif %}
 
 ## 阅读建议
 
