@@ -73,6 +73,12 @@ async function main() {
   assert.equal(columns[0].dataProvider({ key: "A" }), "已完成");
   assert.equal(published.length, 1);
   assert.equal(published[0].key, "A");
+  fakeZotero.Items = { get: id => Number(id) === 42 ? { parentID: 41 } : { key: "PARENT" } };
+  observer.notify("add", "collection-item", ["3-41"]);
+  observer.notify("add", "item", [42]);
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.deepEqual(published.map(event => event.key), ["A", "41"]);
+  assert.equal(columns[0].dataProvider({ key: "PARENT" }), "已完成");
   ui.statusProvider = async () => ({
     linked: true, mapping: { status: "complete", ai: "旧状态", analysis_model: "old-model" },
     analysis_status: "complete", analysis_provider: "chatgpt-web", analysis_model: "gpt-6-2-thinking"

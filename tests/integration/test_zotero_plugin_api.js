@@ -24,7 +24,53 @@ const sandbox = {
 vm.runInNewContext(source, sandbox, { filename: "zotero-api.js" });
 const Api = sandbox.PaperFlowZoteroApi;
 
+async function testReaderDiscussionDelivery() {
+  const { PaperFlowReaderDiscussions, sidebarPacket, readerSection } = require("../../integrations/zotero-paperflow/src/reader-discussions.js");
+  const source = { sha256: "a".repeat(64), snapshot: { paper_uid: "doi:fixture", paper_arxiv_version: 1 } };
+  const parent = { key: "PARENT01", isRegularItem: () => true, getCollections: () => [] };
+  const pdf = { key: "ABCD1234", parentItem: parent, isPDFAttachment: () => true };
+  const api = new Api({ Libraries: { userLibraryID: 1 },
+    Items: { getByLibraryAndKeyAsync: async (library, key) => library === 1 && key === pdf.key ? pdf : null } });
+  assert.equal((await api.readerPaper(1, pdf.key, parent.key)).parent, parent);
+  assert.equal(await api.readerPaper(2, pdf.key, parent.key), null);
+  assert.equal(await api.readerPaper(1, pdf.key, "OTHER001"), null);
+  const question = "论文里的仿真实验是怎么设计的？";
+  const row = { time: 101, asked: 100, position: 1, branch_id: "", variant_index: -1,
+    question, answer: "First answer", api: "Zotero GPT Connector", model: "ChatGPT", url: "https://chatgpt.com/c/fixture" };
+  const scope = { scope_key: "library:1:attachment:ABCD1234", conversation_id: "conversation", metadata_json: '{"parentItemKey":"PARENT01"}', newest: 101, count: 1 };
+  const result = value => ({ getResultByName: key => value[key] });
+  const rows = [row], stored = [], errors = [];
+  const db = { execute: async (_sql, args) => args.scope ? rows.filter(r => r.time >= args.since).map(result) : [result(scope)] };
+  const opts = { state: { since: 99, conversations: {} }, checkpoint: () => {}, report: e => errors.push(e.message),
+    resolve: (library, key, parentKey) => api.readerPaper(library, key, parentKey),
+    stage: async resolved => { assert.equal(resolved.attachment, pdf); return source; }, save: async packet => { stored.push(packet); return packet; } };
+  const service = new PaperFlowReaderDiscussions(opts);
+  const offline = service.save;
+  service.save = async () => { throw Error("offline"); };
+  await service.scan(db);
+  assert.deepEqual(errors, ["offline"]);
+  service.save = offline;
+  await service.scan(db);
+  await service.scan(db);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].question, question);
+  assert.equal(stored[0].section, "experiments");
+  assert.equal(stored[0].answer, row.answer);
+  assert.equal(stored[0].paper_uid, "doi:fixture");
+  assert.equal(sidebarPacket(row, { ...source, sourceVersion: 2 }).source_version, 2);
+  rows.push({ ...row, position: 3, api: "https://api.openai.com/v1/chat/completions", model: "Gemini", url: "https://gemini.google.com/app/fixture", question: "请继续", answer: "Second answer" });
+  scope.count++;
+  await new PaperFlowReaderDiscussions(opts).scan(db);
+  assert.deepEqual(stored.map(p => [p.provider, p.section]), [["chatgpt-web", "experiments"], ["gemini-web", "experiments"]]);
+  assert.equal(sidebarPacket({ ...row, url: "https://chatgpt.com.example.com/" }, source), null);
+  assert.equal(sidebarPacket({ ...row, answer: JSON.stringify({ ...stored[0], pdf_sha256: "b".repeat(64) }) }, source), null);
+  assert.deepEqual(sidebarPacket({ ...row, answer: JSON.stringify(stored[0]) }, source), stored[0]);
+  assert.equal(sidebarPacket({ ...row, api: "https://api.openai.com/v1/chat/completions", model: "local-model" }, source), null);
+  assert.equal(readerSection("论文有哪些局限性？"), "limitations");
+}
+
 async function main() {
+  await testReaderDiscussionDelivery();
   assert.equal(manifest.applications.zotero.id, "paperflow-zotero@threeyang");
   assert.equal(manifest.applications.zotero.strict_min_version, "9.0");
   assert.equal(manifest.applications.zotero.strict_max_version, "10.99.99");
@@ -79,7 +125,8 @@ async function main() {
   };
   const pdfAttachment = {
     key: "PDF00001",
-    getField: (field) => field === "contentType" ? "application/pdf" : field === "title" ? "paper.pdf" : "",
+    attachmentContentType: "application/pdf",
+    getField: field => field === "title" ? "Preprint PDF" : "",
   };
   const eventApi = new Api({
     Libraries: { userLibraryID: 1 },

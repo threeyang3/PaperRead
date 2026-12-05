@@ -7,4 +7,6 @@
 
 - AI analysis: [[{{ links.ai_analysis | replace('.md', '') }}]]
 - My notes: [[{{ links.user_note | replace('.md', '') }}]]
-- PDF: [[{{ paper.pdf_path | replace('.pdf', '') }}]]
+{% if paper.pdf_path %}- PDF: [[{{ paper.pdf_path }}]]
+{% endif %}{% if links.annotations %}- Annotations: [[{{ links.annotations | replace('.md', '') }}|Annotations]]
+{% endif %}

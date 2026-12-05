@@ -94,7 +94,12 @@ async function importIntoCore(window, bridge, command) {
   await window.ZoteroPane.selectItem(item.id, { noWindowRestore: true, inLibraryRoot: true });
   requireCheck(window.ZoteroPane.getSelectedItems().some(selected => selected.id === item.id), "fixture was not selected");
 
-  await command("analyze-selection", "已排队 1 篇");
+  bridge.openControlCenter();
+  const button = await until(() => [...window.document.querySelectorAll(
+    "#paperflow-control-center [data-tab-panel=advanced] button"
+  )].find(node => node.textContent === "用 Core 后端分析选中论文"), "Core analysis command");
+  window.document.querySelector("#paperflow-control-center [data-tab=advanced]").click();
+  button.click();
   await until(async () => {
     const { jobs } = await bridge.jobs();
     const job = jobs.find(value => value.paper_uid === options.zoteroUid && value.kind === "analysis");

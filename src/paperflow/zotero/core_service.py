@@ -15,6 +15,7 @@ import queue
 import secrets
 import socket
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +23,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from paperflow._version import __version__
-from paperflow.locking import LockBusyError
+from paperflow.locking import LockBusyError, pipeline_lock
 from paperflow.paths.templates import safe_component
 from paperflow.utils import atomic_json, iso_utc, sha256_file
 from paperflow.utils import atomic_write
@@ -443,6 +444,18 @@ class _Handler(BaseHTTPRequestHandler):
                 ))
                 return
             body = self._body()
+            if path.startswith("/zotero/web-prepare/"):
+                from paperflow.ai.web_exchange import prepare_zotero_prompt
+
+                uid = unquote(path.removeprefix("/zotero/web-prepare/"))
+                if standalone(self.core.root):
+                    raise ValueError("请连接论文库的 Core。")
+                with pipeline_lock(self.core.root):
+                    prompt = prepare_zotero_prompt(
+                        self.core.root, uid, body.get("provider", ""), body.get("pdf_sha256", "")
+                    )
+                self._send(200, prompt)
+                return
             if path == "/zotero/events":
                 self._send(202, self.core.accept_event(body))
                 return
@@ -484,6 +497,12 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/community/publish":
                 self._send(200, self.core.community_publish(body))
                 return
+        except LockBusyError as exc:
+            self._send(409, {"ok": False, "status": "workspace-busy", "error": str(exc)})
+            return
+        except RuntimeError as exc:
+            self._send(409, {"ok": False, "error": str(exc)})
+            return
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             self._send(400, {"ok": False, "error": str(exc)})
             return
@@ -1204,6 +1223,11 @@ class PaperFlowCoreService:
         overwritten with empty Zotero fields, and conflicting non-empty values
         are preserved in a review snapshot instead of silently replaced.
         """
+        vault_backed = (self.root / ".paperflow/workspace.yaml").is_file()
+        with pipeline_lock(self.root) if vault_backed else self.stage_lock:
+            return self._merge_paper_snapshot(body, project_hub=vault_backed)
+
+    def _merge_paper_snapshot(self, body: dict[str, Any], *, project_hub: bool) -> dict[str, Any]:
         paper_snapshot = body.get("paper")
         snapshot: dict[str, Any] = paper_snapshot if isinstance(paper_snapshot, dict) else body
         value = _canonical_paper_from_snapshot(snapshot)
@@ -1211,6 +1235,7 @@ class PaperFlowCoreService:
         target = _paper_path(self.root, paper_uid)
         target.parent.mkdir(parents=True, exist_ok=True)
         conflicts: dict[str, dict[str, Any]] = {}
+        existing: dict[str, Any] = {}
         if target.is_file():
             try:
                 existing = json.loads(target.read_text(encoding="utf-8"))
@@ -1218,6 +1243,8 @@ class PaperFlowCoreService:
                 raise ValueError(f"existing paper record is invalid: {target}") from exc
             if not isinstance(existing, dict):
                 raise ValueError("existing paper record must be an object")
+            if existing.get("paper_uid") != paper_uid:
+                raise ValueError("existing paper record belongs to a different paper")
             conflicts = {
                 key: {"existing": existing[key], "incoming": value[key]}
                 for key in value
@@ -1235,21 +1262,53 @@ class PaperFlowCoreService:
                 review.parent.mkdir(parents=True, exist_ok=True)
                 atomic_json(review, {"paper_uid": paper_uid, "conflicts": conflicts, "incoming": value})
             value = merged
-            if merged != existing:
-                PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
-                atomic_json(target, merged)
             status = "reused" if not conflicts else "manual-review"
         else:
+            status = "imported"
+        if project_hub:
+            self._ensure_paper_hub(value, changed=value != existing)
+        if value != existing:
             PermissionGuard(self.root).authorize(target, "RAW_VERSIONED")
             atomic_json(target, value)
-            status = "imported"
+        digest = ""
+        if body.get("check_pdf") and value.get("paper_pdf_path"):
+            pdf = resolve_under(self.root, *Path(value["paper_pdf_path"]).parts)
+            if pdf.is_file():
+                digest = sha256_file(pdf)
         return {
             "ok": True,
+            "pdf_sha256": digest,
+            "source_version": value.get("paper_arxiv_version", 1),
             "paper_uid": paper_uid,
             "status": status,
             "path": target.relative_to(self.root).as_posix(),
             "conflicts": sorted(conflicts),
         }
+
+    def _ensure_paper_hub(self, record: dict[str, Any], *, changed: bool) -> None:
+        from paperflow.config import load_config
+        from paperflow.obsidian.artifacts import ensure_user_note
+        from paperflow.obsidian.frontmatter import read_note
+        from paperflow.paths.service import preview_record_paths
+        from paperflow.pipeline.render import render_record
+
+        cfg = load_config(self.root)
+        assert cfg.workspace is not None
+        relative = record.get("note_path") or preview_record_paths(
+            self.root, cfg.workspace, record
+        )["note"]["new_path"]
+        note = resolve_under(self.root, *Path(relative).parts)
+        if note.suffix.lower() != ".md":
+            raise ValueError("configured paper homepage must be Markdown")
+        if note.is_file():
+            if read_note(note)[0].get("paper_uid") != record["paper_uid"]:
+                raise ValueError("destination homepage belongs to a different paper")
+            if record.get("note_path") and not changed:
+                return
+        record["note_path"] = relative
+        record.setdefault("system_import_method", "zotero")
+        ensure_user_note(self.root, cfg.workspace, record, locale=cfg.ui_locale.locale)
+        render_record(cfg, record)
 
     def stage_pdf_chunk(
         self,
@@ -1286,11 +1345,11 @@ class PaperFlowCoreService:
         if not safe_name.lower().endswith(".pdf"):
             safe_name += ".pdf"
         staging = runtime_root(self.root) / "staging" / "zotero" / component
-        part = staging / f"{safe_name}.part"
+        part = staging / f"{safe_name}.{digest}.part"
         with self.stage_lock:
             staging.mkdir(parents=True, exist_ok=True)
             current = part.stat().st_size if part.is_file() else 0
-            if current != start:
+            if start and current != start:
                 raise ValueError(f"unexpected PDF upload offset: expected {current}, got {start}")
             mode = "wb" if start == 0 else "ab"
             with part.open(mode) as stream:
@@ -1310,12 +1369,17 @@ class PaperFlowCoreService:
                 part.unlink(missing_ok=True)
                 raise ValueError("staged PDF SHA-256 mismatch")
             try:
-                return self._store_pdf_upload(paper_uid, component, part, actual, item_key)
+                vault_backed = (self.root / ".paperflow/workspace.yaml").is_file()
+                with pipeline_lock(self.root) if vault_backed else nullcontext():
+                    return self._store_pdf_upload(
+                        paper_uid, component, part, actual, item_key, project_hub=vault_backed
+                    )
             finally:
                 part.unlink(missing_ok=True)
 
     def _store_pdf_upload(
         self, paper_uid: str, component: str, part: Path, digest: str, item_key: str,
+        *, project_hub: bool = False,
     ) -> dict[str, Any]:
         paper_path = _paper_path(self.root, paper_uid)
         record: dict[str, Any] = {}
@@ -1351,10 +1415,16 @@ class PaperFlowCoreService:
             part.replace(target)
             status = "stored"
         relative_path = target.relative_to(self.root).as_posix()
-        if record and not record.get("paper_pdf_path"):
+        updated = bool(record) and not record.get("paper_pdf_path")
+        if updated:
             record["paper_pdf_path"] = relative_path
             if vault_backed:
                 record["system_content_hash"] = digest
+        if record and project_hub:
+            had_note_path = bool(record.get("note_path"))
+            self._ensure_paper_hub(record, changed=updated)
+            updated = updated or not had_note_path
+        if updated:
             atomic_json(paper_path, record)
         return {**result, "status": status, "path": relative_path}
 

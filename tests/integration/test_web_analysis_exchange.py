@@ -9,12 +9,14 @@ import pytest
 from typer.testing import CliRunner
 
 from paperflow.ai.mock_adapter import MockAdapter
+from paperflow.ai.web_exchange import prepare_zotero_prompt
 from paperflow.application import PaperApplicationService
 from paperflow.cli import app
 from paperflow.data.records import AnalysisIdentity
 from paperflow.data.user_store import merge_and_save_user_record
 from paperflow.models import PaperMetadata
 from paperflow.obsidian.frontmatter import read_note, write_note
+from paperflow.reading import nested_discussion_answer
 from paperflow.utils import atomic_json, sha256_bytes
 from paperflow.workspace import init_workspace, install_workspace_resources, load_workspace_settings
 from paperflow.zotero.core_service import PaperFlowCoreService
@@ -74,6 +76,14 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
     )
     assert prepared.exit_code != 0
     assert not list((producer / ".paperflow/runtime/staging").rglob("prompt.txt"))
+
+    native = prepare_zotero_prompt(producer, uid, "chatgpt-web", sha256_bytes(pdf))
+    assert native["producer"] == "gpt-pro" and native["pdf_sha256"] in native["prompt"]
+    assert not list((producer / ".paperflow/runtime/staging").rglob("paper.pdf"))
+    with pytest.raises(ValueError, match="PDF"):
+        prepare_zotero_prompt(producer, uid, "deepseek-web", "0" * 64)
+    handoff = json.loads((producer / ".paperflow/runtime/gpt-pro-handoff.json").read_bytes())
+    assert handoff == {"paper_uid": uid, "provider": "chatgpt-web"}
 
     analysis = MockAdapter().analyze(metadata, tmp_path / "unused").model_dump(mode="json")
     checkout = tmp_path / "checkout"
@@ -223,6 +233,76 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
     with pytest.raises(ValueError, match="Local Workspace analysis schema"):
         service.import_web_result(uid, path)
     assert all(p.read_bytes() == data for p, data in untouched.items())
+
+
+def test_first_discussions_render_before_full_analysis(tmp_path: Path) -> None:
+    metadata = PaperMetadata(
+        paper_uid="arxiv:2606.00123",
+        paper_arxiv_id="2606.00123",
+        paper_title="Follow-up before full analysis",
+        paper_year=2026,
+        paper_abs_url="https://arxiv.org/abs/2606.00123v1",
+        paper_pdf_url="https://arxiv.org/pdf/2606.00123v1",
+    )
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((50, 50), "Experimental setup")
+        pdf = doc.tobytes()
+    core = _vault(tmp_path, metadata, pdf)
+    analyses = tmp_path / "20 AI Analyses"
+    assert not list(analyses.rglob("*.md"))
+    for provider in ("chatgpt-web", "gemini-web"):
+        packet = {
+            "protocol": "paperflow.discussion.v1",
+            "paper_uid": metadata.paper_uid,
+            "pdf_sha256": sha256_bytes(pdf),
+            "source_version": 1,
+            "provider": provider,
+            "producer": "gpt-pro",
+            "model": "Fixture model",
+            "discussed_at": "2026-12-05T12:00:00+08:00",
+            "section": "experiments",
+            "question": "How was the experiment designed?\n",
+            "answer": f"## Experimental setup\n\nFixture answer for {provider}.",
+        }
+        reply = json.dumps(packet).encode()
+        result = core.import_gpt_pro_reply(metadata.paper_uid, reply, [])
+        assert not result["discussion_reused"]
+        log = tmp_path / result["dialogue_path"]
+        expected = log.read_text()
+        assert f"#{packet['answer']}" in expected
+        if provider == "chatgpt-web":
+            legacy = expected.replace(f"#{packet['answer']}", packet["answer"])
+            log.write_text(legacy.replace("designed?**", "designed?\n**"))
+        assert core.import_gpt_pro_reply(metadata.paper_uid, reply, [])["discussion_reused"]
+        assert log.read_text() == expected
+        archived = [json.loads(p.read_bytes()) for p in (log.parent / "turns").glob("*.json")]
+        assert any(
+            t["answer"] == packet["answer"] and t["question"] == packet["question"]
+            for t in archived
+        )
+    (analysis,) = analyses.rglob("*.md")
+    properties, body = read_note(analysis)
+    experiments = body.split("## 实验设计\n", 1)[1].split("\n## ", 1)[0]
+    dialogue = (tmp_path / result["dialogue_path"]).read_text()
+    for provider in ("chatgpt-web", "gemini-web"):
+        answer = f"### Experimental setup\n\nFixture answer for {provider}."
+        assert experiments.count(answer) == dialogue.count(answer) == 1
+    assert "研究质量判断" not in body
+    assert "ai_overall_score" not in properties
+
+
+def test_discussion_subheadings_preserve_source_and_fenced_code() -> None:
+    source = (
+        "Platform\n========\n\n## Robot setup\n\n###### Detail\n"
+        "\n```markdown\n# Literal example\n```\n\n> ## Quoted heading\n"
+    )
+    projected = (
+        "### Platform\n\n#### Robot setup\n\n###### Detail\n"
+        "\n```markdown\n# Literal example\n```\n\n> ## Quoted heading\n"
+    )
+    turn = {"answer": source}
+    assert nested_discussion_answer(turn) == projected
+    assert turn["answer"] == source
 
 
 def test_pre_exchange_ai_identity_and_immutable_path_are_stable() -> None:

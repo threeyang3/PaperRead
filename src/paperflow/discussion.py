@@ -16,7 +16,7 @@ from paperflow.locking import pipeline_lock
 from paperflow.paths.service import vault_paper_record_path
 from paperflow.pdf_resolver import resolve_pdf_version
 from paperflow.pipeline.render import render_uid
-from paperflow.reading import discussion_body, reading_folder
+from paperflow.reading import discussion_answer, discussion_body, reading_folder
 from paperflow.security.paths import resolve_under
 from paperflow.text_quality import validate_text_quality
 from paperflow.utils import BEIJING_TZ, atomic_json, atomic_write, sha256_bytes
@@ -119,13 +119,18 @@ def _import_locked(cfg: Config, packet: dict, repository: Path | None, *, retry:
             atomic_json(pending, packet)
     if not reused:
         atomic_json(path, turn)
+    header = f"## {turn['local_date']} · {SECTION_LABELS[turn['section']]}\n\n"
+    entry = f"{header}{discussion_body(turn)}\n\n{marker}"
     if marker not in existing:
-        section = SECTION_LABELS[turn["section"]]
-        atomic_write(
-            log,
-            existing.rstrip()
-            + f"\n\n## {turn['local_date']} · {section}\n\n{discussion_body(turn)}\n\n{marker}\n",
-        )
+        atomic_write(log, existing.rstrip() + f"\n\n{entry}\n")
+    elif entry not in existing:
+        # Upgrade only an exact previous rendering of this identified turn.
+        footer = f"\n\n— {turn['local_date']} · {turn['provider']} · {turn['model']}\n\n{marker}"
+        for question in (turn["question"].strip(), turn["question"]):
+            previous = f"{header}**{question}**\n\n{discussion_answer(turn)}{footer}"
+            if previous in existing:
+                atomic_write(log, existing.replace(previous, entry, 1))
+                break
     if not historical:
         render_uid(cfg, uid)
     result = {

@@ -2,6 +2,14 @@
 
 GPT Pro 指 Zotero 的 Awesome GPT 插件。在日常流程中，GPT Pro 负责调用本机 Edge 中的 ChatGPT、DeepSeek 或 Gemini；PaperFlow 根据本地 PDF 准备提示词，再校验并导入结构化回复。
 
+## 日常在阅读侧栏追问（开发版）
+
+在个人文库打开论文 PDF，点阅读器右侧的 **GPT**。连接目标网页后，在 GPT Pro 中给当前论文提问；新会话可选 **PDF 全文** 作为上下文，或先用 GPT Pro 上传当前 PDF。普通中文问题即可。
+
+当 GPT Pro 在本地保存一轮完整网页回复，PaperFlow 会按阅读器附件和 PDF 版本归档。从 Papers 论文主页点 **AI 分析** 可读到对应章节，点 **后续讨论** 可看到带日期和服务来源的问答。Core 暂时离线时会重试，切换论文时仍按原附件归档。自动归档从本地启用时开始；GPT Pro 浮动窗的全局会话和文库侧栏仍可使用手动导入。
+
+macOS 上，阅读窗口隐藏时也能提交问题并自动归档。等待网页回复期间，系统可能把 Zotero 切到前台。本机用 HIL-SERL 实测时发生过一次，持续约 47 秒。[本机验收记录](audits/macos-zotero-connector-entry-2026-12-05.md#日常-zotero-的-hil-serl-阅读侧栏和正式-papers)
+
 ## 首次连接 Edge
 
 1. 在 Zotero 设置的 **GPT Pro → Connector** 启用 Connector，选择 **浏览器扩展**，点击 **打开扩展文件夹**。
@@ -10,9 +18,12 @@ GPT Pro 指 Zotero 的 Awesome GPT 插件。在日常流程中，GPT Pro 负责�
 
 ## 日常分析
 
-1. 在 Obsidian 打开目标论文、它的 AI 分析页或 PDF，在 PaperFlow 控制中心的 **分析已有论文** 选择网页服务，点 **复制当前论文的 GPT Pro 提示词**。
-2. 在 Zotero 打开同一 PDF，在右侧 **GPT** 侧栏点 **上传附件**。确认网页出现 PDF 文件卡片后，在侧栏粘贴提示词并发送。提示词已包含论文标识、版本、PDF 哈希和回复格式。分析完成后复制 JSON 代码块或完整回复。提示词已将交付来源固定为 GPT Pro。如果插件只返回普通笔记，请在同一会话要求它按提示词返回 JSON。
-3. 已配对 Vault Core 时，可留在 Zotero，打开 **PaperFlow 控制中心 → 分析 → 保存已复制的 GPT Pro 回复到 Vault**。插件核对当前 Reader 的论文或文库中唯一选中的条目。也可以在 Obsidian 点击 **导入已复制的 GPT Pro 回复**，或使用同名命令。如果网页已经生成完整代码块，但 Zotero 仍显示等待，可以直接点网页的 **复制代码**，再执行同一导入命令。已有 JSON 文件可点 **导入 JSON 文件**。PaperFlow 从结果识别论文和来源，本地核验后更新笔记。已开启 ReadPaper 自动同步的归档论文，Zotero 会后台补上新版 Markdown。其他论文可从对应条目的 PaperFlow 菜单附加当前 AI Markdown。[启用自动同步](readpaper.md#自动同步到-obsidian-和-zotero)
+1. **从 Zotero 开始（开发版）**。在 arXiv 点 Zotero Connector，将论文保存到个人文库，放在未分类或任意分类都可以。已有论文也可以直接在阅读侧栏发起追问。书目到达后 Papers 即生成主页，PDF 下载到本机并通过校验后，主页会出现原文链接。
+2. 右键该论文，选择 **PaperFlow：使用 GPT Pro 分析…**。选择 GPT Pro 已连接的 ChatGPT、DeepSeek 或 Gemini，再点 **准备 GPT Pro 分析**。PaperFlow 打开对应的 Zotero PDF 并复制提示词。若 PDF 仍在下载，完成后重试即可。在 Reader 中也可以从 **工具 → PaperFlow → 打开控制中心 → 分析** 进入。
+3. 在该 PDF 的右侧 **GPT** 侧栏点 **上传附件**。确认网页出现 PDF 文件卡片后，在侧栏粘贴提示词并发送。提示词已包含论文标识、版本、PDF 哈希和回复格式。阅读侧栏收到完整结构化回复后，开发版会核验并自动更新分析页。如果模型只返回普通笔记，这一轮会作为追问保存；需要完整结构化分析时，可以在同一会话要求模型按提示词返回 JSON。
+4. 使用已发布的 1.7.1 或需要手动导入时，复制 JSON 代码块或完整回复，在 Zotero 打开 **PaperFlow 控制中心 → 分析 → 保存已复制的 GPT Pro 回复到 Vault**。也可以在 Obsidian 使用 **导入已复制的 GPT Pro 回复**。已有 JSON 文件可点 **导入 JSON 文件**。已开启 ReadPaper 自动同步的归档论文，Zotero 会后台补上新版 Markdown。其他论文可从对应条目的 PaperFlow 菜单附加当前 AI Markdown。[启用自动同步](readpaper.md#自动同步到-obsidian-和-zotero)
+
+已从 Obsidian 开始阅读、或使用已发布的 1.7.1 时，也可在 Obsidian 控制中心的 **分析已有论文** 中选择网页服务并点击 **复制当前论文的 GPT Pro 提示词**，再从上面的第 3 步继续。
 
 Vault 暂时忙碌时，Zotero 会在约三秒内自动重试三次。仍忙碌或 Core 离线时，可在当前面板点击 **重试这份回复**。面板保留当次复制的内容，换过剪贴板也能继续。取消或退出 Zotero 会丢弃这份临时副本。
 
@@ -61,7 +72,9 @@ paperflow paper import-web-result "<result.json>" --vault "<Vault>"
 
 在 GPT Pro 中发送当前论文的提示词。第一个回复仍可用 **导入已复制的 GPT Pro 回复** 保存。新版提示词请模型按论文证据使用方法示意图（Mermaid）、对照表、公式和原文图表编号。网页生成的位图需要单独保存，复制回复能传递 Mermaid 源码。已从 ReadPaper 加入的论文，其历史精读、配图和讨论可从 Paper Hub 的 **精读与讨论** 打开。AI 分析页会嵌入已有中文精读，并在 **论文视觉导读** 中展示成功从原文提取、带页码和图注的图片。
 
-在同一 GPT Pro 会话里直接追问。复制回复中的归档 JSON，点同一个导入按钮。追问按问题、贡献、方法、实验、结果或局限补到对应章节，日期按北京时间显示。Paper Hub 的 **后续讨论** 可打开当前 PDF 版本的本地日志。Zotero 重新获取当前 AI Markdown 时也能读到补充内容。旧对话可粘贴新版交接提示词并请模型将上一轮问答按追问协议整理，再导入归档块。
+在当前 PDF 的 GPT Pro 阅读侧栏直接追问。开发版会把新回复补到问题、贡献、方法、实验、结果或局限章节。回答中的小标题会嵌在相应章节内，原答单独保留。论文主页的 **后续讨论** 可打开当前 PDF 版本的日志，日期按北京时间显示。Zotero 重新获取当前 AI Markdown 时也能读到补充内容。手动补录旧对话时，可在原会话发送交接提示词，请模型按追问协议整理上一轮问答，再导入归档块。
+
+开发版也支持从追问开始。首次保存追问后，从论文主页点 **AI 分析** 即可看到对应章节，从 **后续讨论** 可读到同一条原答。完整分析和质量评分可在日后补上。
 
 日常导入写入 Vault。需要把这一轮也保存在本机 ReadPaper 时，在控制中心展开 **ReadPaper 仓库与其他分析后端**，填写一次本机仓库目录，点击 **将已复制的追问写入本机 ReadPaper**。文件方式如下。
 

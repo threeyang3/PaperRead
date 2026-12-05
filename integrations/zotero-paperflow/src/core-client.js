@@ -252,6 +252,10 @@ class PaperFlowCoreClient {
     };
   }
 
+  prepareGptPro(uid, provider, sha256) {
+    return this._request("POST", `/zotero/web-prepare/${encodeURIComponent(uid)}`, { provider, pdf_sha256: sha256 });
+  }
+
   async importCopiedReply(paperUid, content, acceptedProvider) {
     const query = acceptedProvider ? `?accept_provider=${encodeURIComponent(acceptedProvider)}` : "";
     const route = `/zotero/web-result/${encodeURIComponent(paperUid)}${query}`;
@@ -283,8 +287,8 @@ class PaperFlowCoreClient {
     return this._request("GET", `/zotero/annotations/${encodeURIComponent(String(paperUid || ""))}`);
   }
 
-  importPaper(paper) {
-    return this._request("POST", "/zotero/papers/import", { paper });
+  importPaper(paper, checkPdf = false) {
+    return this._request("POST", "/zotero/papers/import", { paper, check_pdf: checkPdf });
   }
 
   async uploadPdfChunk(paperUid, bytes, { offset = 0, total, sha256, filename = "paper.pdf", itemKey = "" } = {}) {

@@ -82,6 +82,8 @@ class PaperFlowControlCenter {
     }
   }
 
+  showAnalysis() { this._activateTab("analysis"); }
+
   open() {
     const win = this._window();
     if (!win || !win.document) return false;
@@ -197,11 +199,12 @@ class PaperFlowControlCenter {
           await this.reader.open(item);
           await this.reader.refresh(String(item.key || item.id));
         }),
-        this._button(doc, "导入并分析", () => this.actions.analyze?.()),
+        this._button(doc, "使用 GPT Pro 分析…", () => this.showAnalysis()),
       ]),
     );
     const replyStatus = this._html(doc, "p");
     replyStatus.setAttribute("role", "status");
+    replyStatus.textContent = this.actions.readerDiscussionStatus?.() || "";
     let resume = null;
     const saveReply = this._button(doc, "保存已复制的 GPT Pro 回复到 Vault", () => save(this.actions.saveCopiedReply));
     const retryReply = this._button(doc, "", () => { if (resume) return save(resume); });
@@ -233,9 +236,25 @@ class PaperFlowControlCenter {
         saveReply.disabled = false;
       }
     }
+    const provider = this._html(doc, "select");
+    provider.setAttribute("aria-label", "GPT Pro 已连接的网页服务");
+    for (const [value, label] of [["chatgpt-web", "ChatGPT"], ["deepseek-web", "DeepSeek"], ["gemini-web", "Gemini"]]) {
+      const option = this._html(doc, "option");
+      option.value = value;
+      option.textContent = label;
+      provider.appendChild(option);
+    }
+    provider.value = this.actions.gptProvider?.() || "chatgpt-web";
+    const prepare = this._button(doc, "准备 GPT Pro 分析", async () => {
+      if (prepare.disabled) return;
+      prepare.disabled = true;
+      try { replyStatus.textContent = await this.actions.prepareGptPro(provider.value); }
+      catch (error) { replyStatus.textContent = String(error.message || error); }
+      finally { prepare.disabled = false; }
+    });
     panels.get("analysis").append(
-      this._card(doc, "AI 分析", "可发起分析，也可将 ReadPaper 中已有的分析附加到选中的 Zotero 条目。", [
-        this._button(doc, "分析当前条目", () => this.actions.analyze?.()),
+      this._card(doc, "GPT Pro 网页分析", "打开个人文库中的论文 PDF，在 GPT Pro 阅读侧栏提问。网页回复完成后会自动写入论文库。需要完整分析时可在此准备提示词。", [
+        provider, prepare,
         saveReply,
         this._button(doc, "附加 AI Markdown", () => this.actions.attachAiMarkdown?.()),
         this._button(doc, "刷新分析状态", () => this.refresh()),
@@ -258,6 +277,7 @@ class PaperFlowControlCenter {
     panels.get("advanced").append(
       this._card(doc, "诊断与设置", "低频操作和连接问题集中在这里。", [
         this._button(doc, "刷新状态", () => this.refresh()),
+        this._button(doc, "用 Core 后端分析选中论文", () => this.actions.analyze?.()),
         this._button(doc, "连接 Core", () => this.actions.configureCore?.()),
         this._button(doc, "打开 PaperFlow 设置", () => this.Zotero.Utilities.Internal.openPreferences("paperflow-zotero-preferences")),
       ]),
@@ -265,7 +285,7 @@ class PaperFlowControlCenter {
     this.jobStatus = this._html(doc, "p");
     this.jobStatus.style.whiteSpace = "pre-line";
     this.jobStatus.textContent = "正在读取作业状态…";
-    panels.get("advanced").append(this._card(doc, "作业状态与恢复", "分析失败时，选择对应论文后使用分析页的“分析当前条目”重试；已有 PDF 可复用。AI 附件缺失时使用“附加 AI Markdown”。"));
+    panels.get("advanced").append(this._card(doc, "作业状态与恢复", "分析失败时，选择对应论文后使用更多页的“用 Core 后端分析选中论文”重试；已有 PDF 可复用。AI 附件缺失时使用“附加 AI Markdown”。"));
     panels.get("advanced").append(this.jobStatus);
     content.append(...panels.values());
     root.append(tabs, content);

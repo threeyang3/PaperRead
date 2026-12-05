@@ -206,12 +206,15 @@ class PaperFlowZoteroApi {
     } catch (_error) { return []; }
   }
 
+  _attachmentInfo(attachment) {
+    const contentType = String(attachment.attachmentContentType || this._field(attachment, "contentType")).toLowerCase();
+    const filename = attachment.attachmentFilename || this._field(attachment, "filename") || this._field(attachment, "title");
+    return { contentType, filename, isPdf: contentType === "application/pdf" || /\.pdf$/i.test(filename) };
+  }
+
   async _isPdfAttachment(rawKey) {
     const attachment = await this.getItemById(rawKey);
-    if (!attachment) return false;
-    const contentType = this._field(attachment, "contentType") || String(attachment.attachmentContentType || "");
-    const filename = this._field(attachment, "title") || this._field(attachment, "filename") || "";
-    return contentType.toLowerCase() === "application/pdf" || filename.toLowerCase().endsWith(".pdf");
+    return Boolean(attachment && this._attachmentInfo(attachment).isPdf);
   }
 
   async hasPdfAttachment(item) {
@@ -262,25 +265,37 @@ class PaperFlowZoteroApi {
       paper_authors: authors,
       paper_first_author: authors[0] || "",
       paper_year: yearMatch ? Number(yearMatch[0]) : null,
-      paper_submitted_date: date,
+      paper_submitted_date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null,
       paper_abstract: abstract,
       paper_abs_url: url,
       paper_pdf_url: url && /arxiv\.org\/abs\//i.test(url) ? url.replace(/\/abs\//i, "/pdf/") + ".pdf" : "",
     };
   }
 
-  async pdfAttachment(item) {
+  async readerPaper(library, key, parentKey) {
+    if (library !== this.Zotero.Libraries.userLibraryID) return null;
+    const attachment = await this.Zotero.Items.getByLibraryAndKeyAsync(library, key);
+    const parent = attachment?.parentItem;
+    if (!attachment?.isPDFAttachment?.() || attachment.deleted || !parent?.isRegularItem?.()
+        || parent.deleted || (parentKey && parentKey !== parent.key)) return null;
+    return { attachment, parent };
+  }
+
+  async pdfAttachment(item, preferredID) {
     const parent = item && typeof item === "object" ? item : await this.getItemByKey(item);
     if (!parent) return null;
-    for (const rawKey of this._attachmentKeys(parent)) {
+    const keys = this._attachmentKeys(parent);
+    for (const rawKey of keys) {
+      if (preferredID && rawKey !== String(preferredID)) continue;
       const attachment = await this.getItemById(rawKey);
       if (!attachment) continue;
-      const contentType = this._field(attachment, "contentType") || String(attachment.attachmentContentType || "");
-      const filename = this._field(attachment, "title") || this._field(attachment, "filename") || "paper.pdf";
-      if (contentType && contentType.toLowerCase() !== "application/pdf" && !filename.toLowerCase().endsWith(".pdf")) continue;
+      const { filename, isPdf } = this._attachmentInfo(attachment);
+      if (!isPdf) continue;
       let filePath = "";
       try {
-        if (typeof this.Zotero.Attachments?.getFilePath === "function") {
+        if (typeof attachment.getFilePathAsync === "function") {
+          filePath = await attachment.getFilePathAsync();
+        } else if (typeof this.Zotero.Attachments?.getFilePath === "function") {
           filePath = String(await this.Zotero.Attachments.getFilePath(attachment.id) || "");
         } else if (typeof attachment.getFilePath === "function") {
           filePath = String(await attachment.getFilePath() || "");
@@ -293,7 +308,7 @@ class PaperFlowZoteroApi {
         throw new Error("Zotero attachment is not a PDF");
       }
       const sha256 = await this._sha256(bytes);
-      return { key: String(attachment.key || rawKey), filename, bytes, sha256 };
+      return { id: attachment.id, key: String(attachment.key || rawKey), filename, bytes, sha256 };
     }
     return null;
   }
@@ -323,7 +338,9 @@ class PaperFlowZoteroApi {
       if (!attachment) continue;
       let filePath = "";
       try {
-        if (typeof this.Zotero.Attachments?.getFilePath === "function") {
+        if (typeof attachment.getFilePathAsync === "function") {
+          filePath = await attachment.getFilePathAsync();
+        } else if (typeof this.Zotero.Attachments?.getFilePath === "function") {
           filePath = String(await this.Zotero.Attachments.getFilePath(attachment.id) || "");
         } else if (typeof attachment.getFilePath === "function") {
           filePath = String(await attachment.getFilePath() || "");
@@ -339,11 +356,12 @@ class PaperFlowZoteroApi {
         }
       } catch (_error) {}
       const linkMode = attachment.attachmentLinkMode ?? this._field(attachment, "attachmentLinkMode");
+      const { contentType, filename } = this._attachmentInfo(attachment);
       result.push({
         key: String(attachment.key || rawKey),
         item_key: String(attachment.key || rawKey),
-        content_type: this._field(attachment, "contentType"),
-        filename: this._field(attachment, "title") || this._field(attachment, "filename"),
+        content_type: contentType,
+        filename,
         mode: String(linkMode) === "1" ? "linked" : "stored",
         sha256: await this._sha256File(filePath),
         size,
@@ -516,7 +534,7 @@ class PaperFlowZoteroApi {
         item_key: String(item.key || ""),
         library_id: libraryID,
         collection_keys: collections.map((value) => String(value)),
-        in_collection: this._inCollection(item, collectionName),
+        in_collection: this.inCollection(item, collectionName),
         attachments: await this.attachmentSnapshot(item),
       });
     }
@@ -619,7 +637,7 @@ class PaperFlowZoteroApi {
     return output;
   }
 
-  _inCollection(item, collectionName) {
+  inCollection(item, collectionName) {
     if (!collectionName || !item || typeof item.getCollections !== "function") return false;
     const collections = this.Zotero.Collections;
     if (!collections || typeof collections.get !== "function") return false;
@@ -645,7 +663,7 @@ class PaperFlowZoteroApi {
       && (firstPdf.mtime === null || secondPdf.mtime === null || firstPdf.mtime === secondPdf.mtime)
     );
     const isRegular = typeof item.isRegularItem === "function" ? item.isRegularItem() : !item.isAttachment?.();
-    const inCollection = this._inCollection(item, options.collectionName || "PaperFlow");
+    const inCollection = this.inCollection(item, options.collectionName || "PaperFlow");
     const uid = isRegular && inCollection ? await this.ensurePaperUid(item) : this.paperUid(item);
     return {
       item_key: String(item.key || itemKey),
@@ -816,7 +834,7 @@ class PaperFlowZoteroApi {
       const items = win?.ZoteroPane?.getSelectedItems?.() || [];
       if (items.length === 1) item = items[0];
     }
-    return item?.parentItemID ? this.getItemById(item.parentItemID) : item;
+    return item?.parentItem || (item?.parentID || item?.parentItemID ? this.getItemById(item.parentID || item.parentItemID) : item);
   }
 
   selectedItems(win = this.Zotero.getMainWindow && this.Zotero.getMainWindow()) {

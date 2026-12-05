@@ -9,6 +9,8 @@ from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
+from markdown_it import MarkdownIt
+
 from paperflow.clock import parse_aware_datetime
 from paperflow.utils import atomic_json, atomic_write, sha256_bytes
 from paperflow.security.paths import resolve_under
@@ -101,8 +103,32 @@ def discussion_answer(turn: dict) -> str:
     return turn["answer"]
 
 
+def nested_discussion_answer(turn: dict) -> str:
+    """Fit a reply beneath its chapter without changing the archived source."""
+    answer = discussion_answer(turn)
+    headings = [
+        token for token in MarkdownIt().parse(answer)
+        if token.type == "heading_open" and token.level == 0
+    ]
+    shift = 3 - min((int(token.tag[1:]) for token in headings), default=3)
+    if shift <= 0:
+        return answer
+    lines = answer.splitlines(keepends=True)
+    for token in reversed(headings):
+        start, end = token.map
+        prefix = "#" * min(6, int(token.tag[1:]) + shift)
+        if token.markup.startswith("#"):
+            lines[start] = re.sub(r"^( {0,3})#+", r"\g<1>" + prefix, lines[start], count=1)
+        else:
+            # Setext headings use the last line as the underline.
+            title = " ".join(line.strip() for line in lines[start:end - 1])
+            newline = lines[end - 1][len(lines[end - 1].rstrip("\r\n")):]
+            lines[start:end] = [f"{prefix} {title}{newline}"]
+    return "".join(lines)
+
+
 def discussion_body(turn: dict) -> str:
-    return f"**{turn['question']}**\n\n{discussion_answer(turn)}\n\n— {turn['local_date']} · {turn['provider']} · {turn['model']}"
+    return f"**{turn['question'].strip()}**\n\n{nested_discussion_answer(turn)}\n\n— {turn['local_date']} · {turn['provider']} · {turn['model']}"
 
 
 def reading_links(

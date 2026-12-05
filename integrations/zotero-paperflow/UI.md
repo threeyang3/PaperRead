@@ -6,17 +6,13 @@
 - 「工具 → PaperFlow」提供设置、连接、状态、Core 论文/PDF 导入及控制中心入口；按窗口添加并在插件关闭时移除。
 - Item Tree 状态列：AI、阅读、复盘、复现、同步。
 - Item Pane 的 PaperFlow 区域，显示同一组高频状态。
-- `Notifier` 的 item add/modify/delete 防抖队列，默认等待 10 秒合并事件；可通过 Zotero 偏好 `extensions.paperflow-zotero.eventDebounceMs` 调整，且事件只把 PDF 附件视为可分析输入。
+- `Notifier` 的条目、附件和分类成员事件 防抖队列，默认等待 10 秒合并事件；可通过 Zotero 偏好 `extensions.paperflow-zotero.eventDebounceMs` 调整，且事件只把 PDF 附件视为可分析输入。
 - 条目上下文菜单中的“将选中论文加入 Collection”。
 - 条目上下文菜单中的“同步身份与附件校验”：通过公开对象 API 生成 mapping 快照，Core 只写本地 mapping，不写 Zotero 数据库。
 - 条目上下文菜单中的“同步选中论文标注”：从选中的论文、PDF 或标注发现
   Reader 标注并补发到 Core，只刷新 SYSTEM_MANAGED 镜像。
-- 条目上下文菜单中的“连接 Core”和“导入并分析选中论文”。该命令先通过 Zotero
-  公开对象 API 读取元数据和 PDF 附件，分块发送到已认证的本机 Core staging，
-  Core 校验 PDF 头和 SHA-256 后才写入 standalone canonical data，再排队分析。
-  Core 地址、设备配对信息和当前会话令牌只保存于 Zotero 本机偏好设置；初次令牌
-  来自被忽略的 `.paperflow/runtime` 配对命令。成功配对后，Core 重启会自动续期
-  session，不需要用户反复复制 token。
+- 条目右键的 **使用 GPT Pro 分析…** 打开分析页。选择 GPT Pro 所连接的服务并准备提示词后，在 Zotero PDF 的 GPT 侧栏发送。对于个人文库中论文条目下的 PDF，阅读侧栏产生的网页回复会自动归档。打开分析页可查看最近一次自动归档状态，也可手动导入已复制的结构化回复。
+- **更多 → 用 Core 后端分析选中论文** 是单独的手动作业入口，可用于已配置的本机分析流程。
 - “同步订阅预览”和“预览选中标注的社区发布”菜单。前者只创建本机 Core 队列项；
   后者从选中的 Zotero 标注生成经过隐私/锚点校验的计划。另有独立的“确认发布选中
   标注”菜单，二次确认后只写入本机 outbox，不会自动 push GitHub，也不会写入 Zotero
