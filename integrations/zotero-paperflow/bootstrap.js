@@ -34,6 +34,9 @@ let services = null;
 let pluginRootURI = "";
 let zoteroApiLoaded = false;
 const toolsMenus = new Map();
+const macReaderWindows = new Map();
+let macReaderRouter = null;
+const macReaderPref = "extensions.paperflow-zotero.macReader.";
 
 try {
   services = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs").Services;
@@ -184,6 +187,78 @@ async function startInstalledCore() {
   });
   const { exitCode } = await child.wait();
   if (exitCode) throw new Error("无法启动所选论文库的 Core，请在插件设置中检查连接。");
+}
+
+async function macReaderEdge(action, ...args) {
+  const binding = installedVaultRecord();
+  if (!binding?.python) throw Error("需要 PaperFlow 日常安装的 Python 环境");
+  // Zotero.HTTP.request inspects URI.username, which jar:file: resources do
+  // not implement. Use Zotero's packaged-resource reader for our XPI.
+  const source = Zotero.File.getResource(pluginScriptURI("src/mac_reader_client.py"));
+  const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
+  const proc = await Subprocess.call({ command: binding.python,
+    arguments: ["-I", "-c", source, action, ...args], stderr: "stdout" });
+  let output = "", chunk;
+  while ((chunk = await proc.stdout.readString())) output += chunk;
+  const { exitCode } = await proc.wait();
+  let result;
+  try { result = JSON.parse(output); } catch (_) { throw Error("无法运行 PaperFlow 的 macOS 对话助手"); }
+  if (exitCode || result.error) throw Error(result.error || "Edge 对话切换失败");
+  return result;
+}
+
+function connectMacReader(win) {
+  if (!Zotero.isMac || !win?.addEventListener || macReaderWindows.has(win)) return;
+  if (!macReaderRouter) {
+    const Router = loadPluginClass("PaperFlowMacReaderRouter", "src/mac-reader-router.js");
+    const Threads = loadPluginClass("PaperFlowReaderThreads", "src/reader-threads.js");
+    const Api = loadZoteroApi();
+    if (!Router || !Threads || !Api) return;
+    const api = new Api(Zotero);
+    macReaderRouter = new Router({
+      enabled: () => prefGet(macReaderPref + "enabled", false),
+      browserMode: () => prefGet("extensions.zotero.zoterogpt.ZoteroGPTConnector.enable", false) === true &&
+        prefGet("extensions.zotero.zoterogpt.ZoteroGPTConnector.mode", "") === "browser-extension",
+      reader: tab => Zotero.Reader.getByTabID(tab),
+      async paper(id) {
+        const attachment = await api.getItemById(id);
+        const parent = attachment?.parentItem;
+        if (!attachment?.isPDFAttachment?.() || attachment.deleted || parent?.deleted || !parent?.isRegularItem?.()) return null;
+        const uid = await api.ensurePaperUid(parent);
+        if (!uid) throw Error("无法确定当前 PDF 的论文标识");
+        return { uid, scope: `library:${attachment.libraryID}:attachment:${attachment.key}` };
+      },
+      threads: new Threads(async (library, key, parentKey) => {
+        const paper = await api.readerPaper(library, key, parentKey);
+        return paper ? api.paperUid(paper.parent) : "";
+      }),
+      async history(fn) {
+        const { Sqlite } = ChromeUtils.importESModule("resource://gre/modules/Sqlite.sys.mjs");
+        const path = PathUtils.join(Zotero.DataDirectory.dir, "zoterogpt", "chat-history.sqlite");
+        if (!await IOUtils.exists(path)) return fn({ execute: async () => [] });
+        const db = await Sqlite.openConnection({ path, readOnly: true });
+        try { return await fn(db); } finally { await db.close(); }
+      },
+      bindings: () => JSON.parse(prefGet(macReaderPref + "bindings", "{}")),
+      setBindings: value => prefSet(macReaderPref + "bindings", JSON.stringify(value)),
+      pending: () => JSON.parse(prefGet(macReaderPref + "pending", "null")),
+      setPending: value => prefSet(macReaderPref + "pending", JSON.stringify(value)),
+      edge: macReaderEdge,
+      delay: window => new Promise(resolve => window.setTimeout(resolve, 650)),
+      settlePage: window => new Promise(resolve => window.setTimeout(resolve, 4000)),
+      notice(panel, message) {
+        let node = panel.querySelector(".paperflow-thread-status");
+        if (!node) {
+          node = panel.ownerDocument.createElementNS("http://www.w3.org/1999/xhtml", "small");
+          node.className = "paperflow-thread-status";
+          node.setAttribute("role", "status");
+          panel.querySelector("#input-area-container")?.before(node);
+        }
+        node.textContent = message;
+      },
+    });
+  }
+  macReaderWindows.set(win, macReaderRouter.attach(win));
 }
 
 function installedVaultBinding() {
@@ -991,7 +1066,14 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
           prefSet(pref, JSON.stringify(state));
         }
         const api = new (loadZoteroApi())(Zotero);
+        const Threads = loadPluginClass("PaperFlowReaderThreads", "src/reader-threads.js");
+        if (!Threads) throw Error("无法加载 PaperFlow 论文会话检查");
         consumer = new Discussions({
+          threads: new Threads(async (library, key, parentKey) => {
+            const paper = await api.readerPaper(library, key, parentKey);
+            return paper ? api.paperUid(paper.parent) : "";
+          }),
+          pendingRoute: () => macReaderRouter?.dispatching || macReaderRouter?.pending(),
           state, checkpoint: value => prefSet(pref, JSON.stringify(value)),
           report: error => { readerDiscussionStatus = String(error.message || error); Zotero.debug?.("PaperFlow Reader: " + readerDiscussionStatus); },
           resolve: (library, key, parentKey) => api.readerPaper(library, key, parentKey),
@@ -1304,7 +1386,10 @@ function startup(data = {}) {
       scripts: ["src/preferences.js"],
     })).catch((error) => Zotero.logError?.(error));
   }
-  for (const win of Zotero.getMainWindows?.() || [Zotero.getMainWindow?.()]) addToolsMenu(win);
+  for (const win of Zotero.getMainWindows?.() || [Zotero.getMainWindow?.()]) {
+    addToolsMenu(win);
+    connectMacReader(win);
+  }
   addMenuItem();
   coreClient = configuredCore();
   if (coreClient?.localSession) startInstalledCore().catch(error => Zotero.debug?.(String(error)));
@@ -1365,6 +1450,10 @@ function startup(data = {}) {
 }
 
 function shutdown() {
+  if (macReaderRouter) macReaderRouter.closed = true;
+  for (const detach of macReaderWindows.values()) detach();
+  macReaderWindows.clear();
+  macReaderRouter = null;
   stopReaderDiscussions?.();
   stopReaderDiscussions = null;
   readerWindow = null;
@@ -1404,6 +1493,14 @@ function addToolsMenu(win) {
     ["设置…", () => Zotero.Utilities.Internal.openPreferences("paperflow-zotero-preferences")],
     ["连接 Core…", configureCore],
     ["查看状态", coreStatus],
+    ...(Zotero.isMac ? [[prefGet(macReaderPref + "enabled", false) ? "关闭 ChatGPT 论文模式" : "启用 ChatGPT 论文模式", async event => {
+      try {
+        const enable = !prefGet(macReaderPref + "enabled", false);
+        if (enable) await macReaderEdge("check");
+        prefSet(macReaderPref + "enabled", enable);
+        event.target.setAttribute("label", enable ? "关闭 ChatGPT 论文模式" : "启用 ChatGPT 论文模式");
+      } catch (error) { notify(error.message); }
+    }]] : []),
     ["从 Core 导入论文及 PDF…", importPaperFromCore],
     ["打开控制中心", openControlCenter],
   ]) {
@@ -1418,12 +1515,15 @@ function addToolsMenu(win) {
 }
 
 function onMainWindowLoad({ window }) {
+  connectMacReader(window);
   if (coreClient) startReaderDiscussions(window);
   addToolsMenu(window);
   addMenuItem();
 }
 
 function onMainWindowUnload({ window }) {
+  macReaderWindows.get(window)?.();
+  macReaderWindows.delete(window);
   if (readerWindow === window) {
     stopReaderDiscussions?.();
     stopReaderDiscussions = null;

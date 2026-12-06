@@ -144,6 +144,7 @@ def main() -> None:
         "PaperFlow-Offline-Installer-*.zip",
         "PaperFlow-Template-Vault-*.zip",
         "PaperFlow-Obsidian-*.zip",
+        "PaperFlow-Edge-Reader-*.zip",
         "schemas-*.zip",
         "templates-*.zip",
         "PaperFlow-Zotero-*.xpi",
@@ -229,7 +230,9 @@ def main() -> None:
         "or sh install.sh pip in an activated virtual environment. Python and "
         "third-party dependencies must already be available or installable.\n\n"
         "The clients/ folder contains the matching Obsidian plugin ZIP and "
-        "Zotero XPI. For an existing Vault, follow docs/installation/move-workspace.md.\n\n"
+        "Zotero XPI and Edge reader extension ZIP. On macOS, load the unpacked extension once from "
+        "~/Library/Application Support/PaperFlow/EdgeReader/extension and enable ChatGPT paper mode in Zotero. "
+        "For an existing Vault, follow docs/installation/move-workspace.md.\n\n"
         "After installation, run the installed `paperflow` console script "
         "directly. This bundle intentionally contains no same-name command "
         "wrapper.\n",
@@ -297,7 +300,10 @@ def main() -> None:
     shutil.rmtree(zotero_stage)
     clients = offline_stage / "clients"
     clients.mkdir()
-    for plugin in (obsidian_plugin, zotero_plugin):
+    edge_reader = DIST / f"PaperFlow-Edge-Reader-{VERSION}.zip"
+    zip_tree(edge_reader, ROOT / "integrations/edge-reader/extension")
+    audit_archive(edge_reader)
+    for plugin in (obsidian_plugin, zotero_plugin, edge_reader):
         shutil.copy2(plugin, clients / plugin.name)
     shutil.copy2(ROOT / "examples/minimal-config/workspace.yaml", offline_stage / "workspace-template.yaml")
     resources = offline_stage / "Install PaperFlow.app/Contents/Resources"
@@ -305,6 +311,7 @@ def main() -> None:
     for entry in ("VERSION", "install-core.py", "workspace-template.yaml", wheel.name):
         shutil.copy2(offline_stage / entry, resources / entry)
     shutil.copytree(clients, resources / "clients")
+    shutil.copytree(offline_stage / "integrations/edge-reader", resources / "integrations/edge-reader")
     offline = DIST / f"PaperFlow-Offline-Installer-{VERSION}.zip"
     zip_tree(offline, offline_stage, offline_stage.name)
     audit_archive(offline)
