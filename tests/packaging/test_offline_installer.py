@@ -51,6 +51,11 @@ def test_offline_bundle_does_not_claim_true_portability() -> None:
             "install-core.py",
             "VERSION",
             "workspace-template.yaml",
+            "integrations/edge-reader/install.py",
+            "integrations/edge-reader/native_host.py",
+            "integrations/edge-reader/extension/manifest.json",
+            "integrations/edge-reader/extension/background.js",
+            f"clients/PaperFlow-Edge-Reader-{VERSION}.zip",
             f"paperflow-{VERSION}-py3-none-any.whl",
             f"clients/PaperFlow-Zotero-{VERSION}.xpi",
             f"clients/PaperFlow-Obsidian-{VERSION}.zip",
@@ -61,7 +66,11 @@ def test_offline_bundle_does_not_claim_true_portability() -> None:
         shell = archive.read(prefix + "install.sh")
         assert shell == (ROOT / "scripts/install.sh").read_text(encoding="utf-8").encode()
         assert b"\r" not in shell
-        for client in (f"PaperFlow-Obsidian-{VERSION}.zip", f"PaperFlow-Zotero-{VERSION}.xpi"):
+        for client in (
+            f"PaperFlow-Obsidian-{VERSION}.zip",
+            f"PaperFlow-Zotero-{VERSION}.xpi",
+            f"PaperFlow-Edge-Reader-{VERSION}.zip",
+        ):
             assert archive.read(prefix + "clients/" + client) == (DIST / client).read_bytes()
         assert prefix + "docs/installation/move-workspace.md" in names
         assert prefix + "paperflow.cmd" not in names

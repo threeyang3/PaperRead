@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "PaperFlow 阅读助手",
+  "version": "0.1.0",
+  "description": "在后台打开当前论文的 ChatGPT 对话，并向 Zotero 确认页面位置。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw4xvteGrX9tHRTNeDEeffx0h9F594W+/LU/ZRGU+i7YcryO11idlMYJgOzJXGx7gOgXRJI9kXSzv46GpnOMEwIHN2oD19tpeffm5kNLw/3t65a/TQmPDv32HU5FeF8/jQopRKUSj3G+Xl2qU1hDMwyCGyfwaSNXhny8NfFf4zEcJGuEA8xkiHDJFe0LN4gTfzj+Dw1cT0Q3imb1ejyc/v/sCA5P3V8e91e3jc/P4v58zXBbeoAEkECmuEjSrHBqLYu/k95I/K+OoJ2HvbeKRyDn3vz77lVNPlOeTJq52mpDjQeC0wdAVokkOnPHUhpIkhIGvBr3R7jFsnLMdoPtcGwIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "incognito": "not_allowed"
+}

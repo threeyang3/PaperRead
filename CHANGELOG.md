@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.6 - 2026-12-07
+
+- On macOS, the Zotero GPT Pro PDF sidebar can start a dedicated ChatGPT conversation per paper and return to it when the reader switches back. PaperFlow checks the PDF, service and target conversation before sending. Completed replies are archived under the matching paper.
+- The Mac installer prepares the Edge reader extension and registers its native messaging host. Load the installed extension once in Edge and enable ChatGPT paper mode in Zotero. GPT Pro and its connector continue to handle questions and replies.
+- The Mac compatibility helper now uses the extension connection. Background tab routing no longer needs Apple Events automation permission. The release includes a separate Edge extension ZIP.
+
 ## 1.7.5 - 2026-12-06
 
 - Enabling or resuming ReadPaper publication compares archived GPT Pro replies in the selected vault with the target repository’s latest `main`. Core fills gaps in the reading notes, discussion log and analysis index, including replies saved while publication was paused.

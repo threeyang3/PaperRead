@@ -55,7 +55,10 @@ const readerHistoryScopes = `
 const readerHistoryTurns = `
   SELECT a.created_at AS time, a.position, a.branch_id, a.variant_index,
     q.created_at AS asked, COALESCE(NULLIF(json_extract(q.data_json,'$.userInput'),''),q.content) AS question,
-    a.content AS answer, json_extract(a.data_json,'$.model') AS model, json_extract(a.data_json,'$.url') AS url,
+    a.content AS answer, CASE WHEN instr(json_extract(a.data_json,'$.url'),'#paperflow-') > 0 THEN EXISTS (
+      SELECT 1 FROM messages old WHERE old.surface=q.surface AND old.scope_key=q.scope_key
+        AND old.role='assistant' AND old.created_at<q.created_at AND old.content=a.content AND old.content!=''
+    ) ELSE 0 END AS repeated, json_extract(a.data_json,'$.model') AS model, json_extract(a.data_json,'$.url') AS url,
     json_extract(a.data_json,'$.api') AS api, json_extract(a.data_json,'$.failed') AS failed
   FROM messages a JOIN messages q USING(surface,scope_key,conversation_id,branch_id,variant_index)
   WHERE a.surface='sidepanel' AND a.scope_key=:scope AND a.conversation_id=:conversation
@@ -70,6 +73,7 @@ class PaperFlowReaderDiscussions {
 
   async scan(db) {
     let complete = true;
+    this.threadIndex = null;
     const rows = await db.execute(readerHistoryScopes, { since: this.state.since });
     for (const row of rows) {
       if (!this.active) return;
@@ -119,7 +123,7 @@ class PaperFlowReaderDiscussions {
       const position = at("position");
       const turnKey = JSON.stringify([at("branch_id"), at("variant_index"), position]);
       const pending = pendingTurns[turnKey];
-      if (!at("api") || at("failed") || !at("answer")?.trim() ||
+      if (!at("api") || at("failed") || at("repeated") || !at("answer")?.trim() ||
           (at("api") === "Zotero GPT Connector" && (!at("url") || !at("model")))) {
         const placeholder = { time, section: pending?.section ?? cursor.section ?? "problem" };
         remaining[turnKey] = placeholder;
@@ -130,7 +134,7 @@ class PaperFlowReaderDiscussions {
       if (!source) source = await this.stage(paper);
       if (!source?.sha256 || source.status === "manual-review") throw Error("waiting for matching PDF");
       if (!this.active) return;
-      const section = await this.deliverTurn(at, source, pending?.section ?? cursor.section);
+      const section = await this.deliverTurn(at, source, pending?.section ?? cursor.section, db);
       if (!this.active) return;
       // A recovered reply can share the later turn's millisecond timestamp.
       const updatesTopic = time > cursor.time || (time === cursor.time &&
@@ -149,7 +153,7 @@ class PaperFlowReaderDiscussions {
     this.saveCursor(key, cursor, remaining);
   }
 
-  async deliverTurn(at, source, previousSection) {
+  async deliverTurn(at, source, previousSection, db) {
     if (source.modified > at("asked")) {
       this.report(Error("PDF 在提问后已更换，原回复保留在 GPT Pro 中"));
       return;
@@ -159,6 +163,22 @@ class PaperFlowReaderDiscussions {
       question: at("question"), answer: at("answer"),
     }, source, previousSection);
     if (!packet) return;
+    const waiting = this.pendingRoute?.();
+    if (waiting && waiting.uid === packet.paper_uid && waiting.question === at("question").trim() &&
+        at("asked") >= waiting.since) {
+      if (packet.provider !== "chatgpt-web") {
+        this.report(Error("本轮选择了 ChatGPT，其他服务的回复保留在 GPT Pro 中。"));
+        return;
+      }
+      throw Error("正在核对本轮 ChatGPT 对话归属");
+    }
+    if (packet.provider === "chatgpt-web" && this.threads) {
+      this.threadIndex ??= await this.threads.read(db);
+      if (this.threads.conflicts(this.threadIndex, packet.paper_uid, at("url"))) {
+        this.report(Error("同一个 ChatGPT 对话关联了不同论文。这条回复保留在 GPT Pro 中，已暂停自动归档。"));
+        return;
+      }
+    }
     const receipt = await this.save(packet);
     if (receipt?.paper_uid !== source.snapshot.paper_uid) throw Error("missing PaperFlow receipt");
     return packet.section;

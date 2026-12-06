@@ -196,6 +196,9 @@ def setup(vault: Path, bundle: Path, app_data: Path) -> dict:
                        check=True, timeout=45)
         check_core(vault)
         restart_core = not (read_session(vault) or {}).get("instance_id")
+        if sys.platform == "darwin":
+            subprocess.run([sys.executable, "-I", str(bundle / "integrations/edge-reader/install.py"),
+                            "--python", sys.executable], check=True, timeout=30)
         install_zotero(vault, bundle, profile)
         atomic_json(vault / ".paperflow/runtime/desktop-install.json", {"version": 1, "restart_core": restart_core})
     return {"vault": str(vault), "repository": str(checkout), "core": "upgrade-on-restart" if restart_core else "connected",

@@ -43,6 +43,7 @@ def test_fixed_release_artifacts_and_checksums() -> None:
         f"PaperFlow-Offline-Installer-{VERSION}.zip",
         f"PaperFlow-Template-Vault-{VERSION}.zip",
         f"PaperFlow-Obsidian-{VERSION}.zip",
+        f"PaperFlow-Edge-Reader-{VERSION}.zip",
         f"PaperFlow-Zotero-{VERSION}.xpi",
         f"schemas-{VERSION}.zip",
         f"templates-{VERSION}.zip",

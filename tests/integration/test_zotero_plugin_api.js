@@ -100,8 +100,291 @@ async function testReaderDiscussionDelivery() {
   assert.equal(readerSection("论文有哪些局限性？"), "limitations");
 }
 
+async function testReaderThreadIsolation() {
+  const { PaperFlowReaderThreads: Threads, chatGPTThread } = require("../../integrations/zotero-paperflow/src/reader-threads.js");
+  const { PaperFlowReaderDiscussions } = require("../../integrations/zotero-paperflow/src/reader-discussions.js");
+  const hil = "arxiv:2410.21845", tac = "arxiv:2606.11184";
+  const home = "https://chatgpt.com/";
+  const a = home + "c/00000000-0000-0000-0000-000000000001";
+  const b = home + "c/00000000-0000-0000-0000-000000000002";
+  const threads = new Threads(async (library, key) =>
+    library === 1 ? ({ HIL00001: hil, HIL00002: hil, TAC00001: tac }[key] || "") : "");
+  function record(key, url, verified) {
+    const data = { scope_key: "library:1:attachment:" + key, url, verified, metadata_json: "{}" };
+    return { getResultByName: field => data[field] };
+  }
+  const rows = [record("HIL00001", a, 1), record("HIL00002", a + "?ref=test", 2), record("TAC00001", home, 3)];
+  const db = { execute: async (sql, bindings) => {
+    assert.match(sql, /LIKE :threadPattern/);
+    assert.equal(bindings.threadPattern, "https://chatgpt.com/c/%");
+    return rows;
+  } };
+  let index = await threads.read(db);
+  assert.equal(Threads.destination(index, hil).url, a);
+  assert.deepEqual(Threads.destination(index, tac), { mode: "new", url: home });
+  rows.push(record("TAC00001", b, 4));
+  index = await threads.read(db);
+  assert.deepEqual([hil, tac, hil, tac].map(p => Threads.destination(index, p).url), [a, b, a, b]);
+  assert.equal(chatGPTThread(home + "share/00000000-0000-0000-0000-000000000001"), "");
+  assert.equal(chatGPTThread("https://chatgpt.com.example.com/" + a.slice(home.length)), "");
+  // A real send to the wrong thread must never be automatically published.
+  rows.push(record("TAC00001", a, 5));
+  index = await threads.read(db);
+  assert.equal(Threads.destination(index, hil).mode, "new");
+  assert.equal(Threads.destination(index, tac).url, b);
+  const report = [], saved = [];
+  const consumer = new PaperFlowReaderDiscussions({ threads, report: e => report.push(e.message),
+    save: async packet => { saved.push(packet); return packet; } });
+  const turn = { asked: 5, time: 6, question: "实验如何设计？", answer: "实验回复", model: "ChatGPT",
+    api: "Zotero GPT Connector", url: a };
+  const source = { sha256: "a".repeat(64), snapshot: { paper_uid: tac, paper_arxiv_version: 1 } };
+  await consumer.deliverTurn(key => turn[key], source, null, db);
+  assert.equal(report.length, 1);
+  assert.equal(saved.length, 0);
+  turn.url = b;
+  await consumer.deliverTurn(key => turn[key], source, null, db);
+  assert.equal(saved[0].paper_uid, tac);
+  assert.equal(saved[0].section, "experiments");
+  consumer.pendingRoute = () => ({uid: tac, question: turn.question, since: turn.asked});
+  turn.model = "Gemini";
+  turn.url = "https://gemini.google.com/app/example";
+  await consumer.deliverTurn(key => turn[key], source, null, db);
+  assert.equal(saved.length, 1);
+  assert.match(report.at(-1), /其他服务/);
+}
+
+async function testMacReaderSwitching() {
+  const { PaperFlowReaderThreads: Threads } = require("../../integrations/zotero-paperflow/src/reader-threads.js");
+  const { PaperFlowMacReaderRouter: Router } = require("../../integrations/zotero-paperflow/src/mac-reader-router.js");
+  const home = "https://chatgpt.com/", hilURL = home + "c/00000000-0000-0000-0000-000000000001";
+  const tacURL = home + "c/00000000-0000-0000-0000-000000000002";
+  const hil = "arxiv:2410.21845", tac = "arxiv:2606.11184";
+  const win = { crypto: webcrypto, Meet: { Connector: { AI: "ChatGPT", time: Date.now()/1000, url: hilURL } } };
+  let url = hilURL, pending, bindings = {}, receipt = null;
+  const navigation = [], submitted = [];
+  const router = new Router({
+    browserMode: () => true,
+    paper: async uid => ({ uid, scope: "scope-" + uid }),
+    threads: new Threads(async () => hil),
+    history: async fn => fn({ execute: async (_sql, args) => {
+      if (args?.scope) return receipt && args.scope === receipt.scope && args.question === receipt.question ?
+        [{ getResultByName: key => receipt[key] }] : [];
+      const record = { scope_key: "library:1:attachment:HIL00001", url: hilURL, verified: 1 };
+      return [{ getResultByName: key => record[key] }];
+    } }),
+    pending: () => pending, setPending: p => { pending = p; },
+    bindings: () => bindings, setBindings: b => { bindings = b; },
+    edge: async (action, source, target) => {
+      if (action === "inspect") return { url, href: win.Meet.Connector.url };
+      if (action === "prepare") {
+        assert.equal(source.split("#")[0], url);
+        assert.match(target, /#paperflow-[0-9a-f-]{36}$/);
+        url = target.split("#")[0];
+        navigation.push(url);
+      }
+      win.Meet.Connector.url = target;
+      return { tab: "12" };
+    },
+    delay: async () => { throw Error("unexpected timeout"); },
+  });
+  for (const [uid, question] of [[hil, "H1"], [tac, "T1"], [hil, "H2"], [tac, "T2"]]) {
+    await router.prepare(win, uid, question, () => true, () => {
+      const taskURL = url;
+      if (url === home) url = tacURL;
+      submitted.push([uid, url]);
+      receipt = { scope: "scope-" + uid, question, answered: true, url: taskURL, model: "ChatGPT" };
+    });
+  }
+  assert.deepEqual(navigation, [hilURL, home, hilURL, tacURL]);
+  assert.deepEqual(submitted, [[hil, hilURL], [tac, tacURL], [hil, hilURL], [tac, tacURL]]);
+  assert.deepEqual(bindings, { [hil]: hilURL, [tac]: tacURL });
+  assert.equal(pending, null);
+  // GPT Pro reports isConnector() === false until the first tab connects.
+  // Start with another service connected. Send only after a fresh
+  // acknowledgment from the ChatGPT page bearing this request's marker.
+  const native = router.edge, pause = router.delay;
+  let steps = [], tagged;
+  win.Meet.OpenAI = { isConnector: () => false };
+  win.Meet.Connector = { AI: "Gemini" };
+  router.edge = async (action, ...args) => {
+    if (action !== "ensure") return native(action, ...args);
+    steps.push("ensure");
+    [tagged] = args; url = tagged.split("#")[0];
+    return { tab: "12" };
+  };
+  router.delay = async () => {
+    if (!tagged) return;
+    steps.push("ack");
+    win.Meet.Connector = { AI: "ChatGPT", time: Date.now()/1000, url: tagged };
+  };
+  await router.prepare(win, hil, "cold-start", () => true, () => {
+    steps.push("send");
+    receipt = { scope: "scope-" + hil, question: "cold-start", answered: true, url: hilURL, model: "ChatGPT" };
+  });
+  assert.deepEqual(steps, ["ensure", "ack", "send"]);
+  assert.equal(pending, null);
+  const noSend = () => assert.fail("should keep draft");
+  const realNow = Date.now;
+  let clock = realNow();
+  try {
+    Date.now = () => clock;
+    win.Meet.Connector = { AI: "Gemini", time: clock / 1000, url: "https://gemini.google.com/app/example" };
+    router.delay = async () => { clock += 46000; };
+    await assert.rejects(router.prepare(win, tac, "gemini-remains-connected", () => true, noSend), /尚未连接/);
+    assert.equal(pending, null);
+  } finally {
+    Date.now = realNow;
+  }
+  win.Meet.Connector = { AI: "Disconnected" };
+  let stillReading = true;
+  router.delay = async () => { stillReading = false; };
+  await router.prepare(win, tac, "changed-draft", () => stillReading, noSend);
+  assert.equal(pending, null);
+  win.Meet.Connector = { AI: "Disconnected" };
+  router.delay = async () => { win.Meet.Connector = { AI: "Gemini" }; };
+  await assert.rejects(router.prepare(win, tac, "other-provider", () => true, noSend), /其他服务/);
+  assert.equal(pending, null);
+  win.Meet.Connector = { AI: "ChatGPT", time: Date.now()/1000, url }; router.delay = pause; router.edge = native;
+  const send = () => assert.fail("must preserve draft");
+  await router.prepare(win, hil, "switch-away", () => false, send);
+  const normal = router.edge;
+  router.edge = async (action, ...args) => action === "inspect"
+    ? {url, href: url + "#other-request"} : normal(action, ...args);
+  await assert.rejects(router.prepare(win, hil, "stale-tab", () => true, send), /对话发生变化/);
+  assert.equal(pending, null);
+  router.edge = async () => { throw Error("permission denied"); };
+  await assert.rejects(router.prepare(win, hil, "no-permission", () => true, send), /permission denied/);
+  assert.equal(pending, null);
+  router.edge = normal;
+  await assert.rejects(router.prepare(win, hil, "wrong-reply", () => true, () => {
+    receipt = { scope: "scope-" + hil, question: "wrong-reply", answered: true, url: tacURL, model: "ChatGPT" };
+  }), /不一致/);
+  assert.equal(pending.question, "wrong-reply");
+  assert.equal(bindings[hil], hilURL);
+
+  pending = null;
+  receipt = null;
+  await assert.rejects(router.prepare(win, hil, "disabled-composer", () => true,
+    () => { throw Error("no usable button"); }), /no usable button/);
+  assert.equal(pending, null);
+  clock = realNow();
+  try {
+    Date.now = () => clock;
+    router.delay = async () => { clock += 16000; };
+    await assert.rejects(router.prepare(win, hil, "ignored-click", () => true, () => {}), /尚未确认发送/);
+    assert.equal(pending, null);
+  } finally { Date.now = realNow; router.delay = pause; }
+
+  win.Meet.Connector.tasks = [{status: "completed"}];
+  await assert.rejects(router.prepare(win, hil, "stale-history", () => true, () => {
+    receipt = {scope: "scope-" + hil, question: "stale-history", answered: true, repeated: true};
+  }), /已有的答复/);
+  assert.equal(pending, null);
+  win.Meet.Connector.tasks = [{status: "running"}];
+  await assert.rejects(router.prepare(win, hil, "still-running", () => true, noSend), /仍在处理/);
+  win.Meet.Connector.tasks = [];
+
+  let transient = true, pauseCount = 0;
+  router.edge = async (action, ...args) => {
+    if (action === "inspect" && transient) {
+      transient = false;
+      throw Error("论文标签页的位置已改变");
+    }
+    return native(action, ...args);
+  };
+  router.delay = async () => { pauseCount++; };
+  assert.equal((await router.inspectReplyPage(win, {tab: "12", target: home})).url, url);
+  assert.equal(pauseCount, 1);
+  transient = true;
+  await assert.rejects(router.inspectReplyPage(win, {tab: "12", target: hilURL}), /位置已改变/);
+  router.edge = native; router.delay = pause;
+
+  // Exercise the normal Reader entry point, including retargeting across the
+  // host's shadow boundary, repeat keydown and removal on window shutdown.
+  const listeners = new Map(), delivered = [];
+  const panel = { id: "gpt-side-panel", querySelector: () => root };
+  const root = { querySelector: () => input, querySelectorAll: () => [button] };
+  const input = { value: "只发送一次", isConnected: true, closest: () => panel };
+  const button = { title: "发送", getAttribute: () => "", matches: selector => selector.startsWith(".send-button"),
+    checkVisibility: () => true, click() {
+      listeners.get("click")({type: "click", composedPath: () => [button, root, panel, win]});
+      delivered.push("native click");
+    } };
+  Object.assign(win, { Zotero_Tabs: { selectedID: "reader" },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: type => listeners.delete(type),
+    KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+  });
+  let gated = 0;
+  Object.assign(router, { enabled: () => true, reader: () => ({ itemID: 12 }), notice() {},
+    prepare: async (_win, id, q, current, send) => {
+      assert.equal(id, 12); assert.equal(q, input.value); assert.ok(current());
+      await Promise.resolve(); send();
+    } });
+  const detach = router.attach(win);
+  const enter = { type: "keydown", key: "Enter", composedPath: () => [input, root, panel, win],
+    preventDefault: () => gated++, stopImmediatePropagation() {} };
+  listeners.get("keydown")({ ...enter, shiftKey: true });
+  listeners.get("keydown")(enter);
+  listeners.get("keydown")({ ...enter, repeat: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(gated, 2);
+  assert.deepEqual(delivered, ["native click"]);
+  detach();
+  assert.equal(listeners.size, 0);
+}
+
+async function testEdgeBackgroundRouting() {
+  const { route } = require("../../integrations/edge-reader/extension/background.js");
+  const home = "https://chatgpt.com/";
+  const mark = "#paperflow-00000000-0000-4000-8000-000000000001";
+  const hil = home + "c/00000000-0000-4000-8000-000000000002", tac = home + "c/00000000-0000-4000-8000-000000000003";
+  let id = 10;
+  const tabs = [], storage = {}, calls = [];
+  const browser = {
+    windows: { getAll: async () => [{id: 1, incognito: false}], get: async () => ({focused: true}) },
+    tabs: {
+      query: async () => tabs, get: async key => tabs.find(t => t.id === key),
+      create: async opts => {
+        assert.equal(opts.active, false);
+        const tab = {...opts, id: ++id};
+        tabs.push(tab); calls.push("create"); return tab;
+      },
+      update: async (key, opts) => {
+        assert.deepEqual(Object.keys(opts), ["url"]);
+        Object.assign(tabs.find(t => t.id === key), opts); calls.push("update");
+      },
+      reload: async () => calls.push("reload"),
+    },
+    storage: { session: {get: async () => storage, set: async data => Object.assign(storage, data)} },
+  };
+  const first = await route(browser, ["ensure", hil + mark]);
+  assert.deepEqual(await route(browser, ["ensure", hil + mark]), first);
+  const second = await route(browser, ["prepare", hil + mark, home + mark]);
+  assert.deepEqual(first, second);
+  // ChatGPT assigns the new conversation URL after GPT Pro's first reply.
+  tabs[0].url = tac;
+  assert.equal((await route(browser, ["inspect", first.tab])).url, tac);
+  await route(browser, ["prepare", tac, hil + mark]);
+  await route(browser, ["prepare", hil + mark, tac + mark]);
+  assert.deepEqual(calls, ["create", "update", "update", "update"]);
+  tabs[0].active = true;
+  await route(browser, ["prepare", tac + mark, hil + mark]);
+  assert.equal(tabs[0].url, tac + mark);
+  assert.equal(calls.at(-1), "create");
+  await assert.rejects(route(browser, ["ensure", "https://gemini.google.com/" + mark]));
+  // An old Mac helper used prepare to strip a marker during tab restoration.
+  // The operation must never reload or select an existing user page.
+  const beforeCleanup = calls.slice();
+  await assert.rejects(route(browser, ["prepare", hil + mark, hil]));
+  assert.deepEqual(calls, beforeCleanup);
+}
+
 async function main() {
+  await testEdgeBackgroundRouting();
   await testReaderDiscussionDelivery();
+  await testReaderThreadIsolation();
+  await testMacReaderSwitching();
   assert.equal(manifest.applications.zotero.id, "paperflow-zotero@threeyang");
   assert.equal(manifest.applications.zotero.strict_min_version, "9.0");
   assert.equal(manifest.applications.zotero.strict_max_version, "10.99.99");
