@@ -119,7 +119,9 @@ def merge_paper_snapshot(
             )
             review.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(review, {"paper_uid": paper_uid, "conflicts": conflicts, "incoming": value})
-        value = merged
+        # A different revision is only a candidate. Its metadata (even fields
+        # that used to be blank) must not leak into the current paper.
+        value = existing if "paper_arxiv_version" in conflicts else merged
         status = "reused" if not conflicts else "manual-review"
     else:
         status = "imported"

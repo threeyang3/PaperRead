@@ -92,7 +92,9 @@ Direct PDF editing remains disabled.
 PaperFlow 把 Zotero 作为论文管理和 PDF 阅读的主要前端，Obsidian PDF 功能保留为兼容模式。
 1.7.6 支持直接从 arXiv 保存到 Zotero 个人文库，可保留在未分类或放入任意分类。Core 自动建立论文主页，PDF 到齐后补上原文链接。打开当前 PDF，在 Zotero 的 GPT Pro 阅读侧栏提问；新网页回复会自动进入 Papers 的对应章节和讨论日志。需要完整结构化分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…** 准备提示词。[网页分析步骤](docs/web-analysis-exchange.md)
 
-**本地开发版**在右键和条目区提供 **准备 GPT Pro 精读**。插件打开并核对当前 PDF、复制提示词。确认目标网站后，在右侧 GPT 上传 PDF、粘贴并发送。控制中心分别显示本版追问、整篇精读和 ReadPaper 发布状态。默认中文主页可直接打开精读和原文，正文把方法图和结果图放在相应章节。[开发版操作与状态说明](docs/web-analysis-exchange.md#本地开发版的快速精读)
+**本地开发版**可以在 Zotero 选择 **GPT Pro 精读…**，确认后通过 macOS 的 ChatGPT 论文模式精读当前 PDF。也可在 **控制中心 → 队列** 开启首次打开或新收藏时自动精读，默认关闭。GPT Pro 提供全文文本，需查看原始图表时可手动附上 PDF。精读后可在 Zotero 或 Obsidian 查看正文、核对疑点。原版 GPT Pro 可继续独立更新。[开发版操作与状态说明](docs/web-analysis-exchange.md#本地开发版的快速精读)
+
+在 **控制中心 → 分析** 查看精读进度、跳到 PDF 对照图表，或复制针对图表和公式的补充问题。若同一条目标明更高的 arXiv 版本，打开新版 PDF，选择 **核对新版** 并确认，可保留旧版并对照方法、结果与结论的原文摘录。版本切换本身不会发送论文。
 
 命令行也可以检查本机连接。
 

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from paperflow.ai.evidence_review import load_review
+from paperflow.revisions import load_comparison
 from paperflow.obsidian.artifacts import hub_links
 from paperflow.reading import reading_links
 from paperflow.security.paths import resolve_under
@@ -102,6 +104,8 @@ def reading_view(
     visuals = figures["method"] + figures["results"]
     return {
         "state": state,
+        "review": load_review(root, record) if state == "complete" else None,
+        "version_comparison": load_comparison(root, record),
         "has_replies": bool(discussions),
         "summary": str(record.get("ai_summary_short") or "").strip()
         if status == "complete" or not status

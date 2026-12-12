@@ -428,6 +428,9 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/zotero/papers/import":
                 self._send(200, self.core.import_paper(body))
                 return
+            if path == "/zotero/versions/confirm":
+                self._send(200, self.core.confirm_version(body))
+                return
             if path == "/zotero/annotations":
                 self._send(202, self.core.mirror_annotation(body))
                 return
@@ -1214,6 +1217,12 @@ class PaperFlowCoreService:
                 self.root, paper if isinstance(paper, dict) else body,
                 project_hub=vault_backed, check_pdf=bool(body.get("check_pdf")),
             )
+
+    def confirm_version(self, body: dict[str, Any]) -> dict[str, Any]:
+        from paperflow.zotero.versions import confirm_version
+
+        with self.stage_lock, pipeline_lock(self.root):
+            return confirm_version(self.root, body)
 
     def stage_pdf_chunk(
         self,

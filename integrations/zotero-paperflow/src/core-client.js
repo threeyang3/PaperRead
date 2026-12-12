@@ -275,6 +275,11 @@ class PaperFlowCoreClient {
     return this._request("POST", `/zotero/web-prepare/${encodeURIComponent(uid)}`, { provider, pdf_sha256: sha256 });
   }
 
+  confirmVersion(identity) {
+    if (identity?.confirmed !== true) throw Error("请先确认切换论文版本。");
+    return this._request("POST", "/zotero/versions/confirm", identity);
+  }
+
   async importCopiedReply(paperUid, content, acceptedProvider) {
     const query = acceptedProvider ? `?accept_provider=${encodeURIComponent(acceptedProvider)}` : "";
     const route = `/zotero/web-result/${encodeURIComponent(paperUid)}${query}`;

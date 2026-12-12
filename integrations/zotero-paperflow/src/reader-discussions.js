@@ -54,8 +54,8 @@ function sidebarPacket(turn, source, previous, hold = () => {}) {
   // A prompted structured reply already carries its own identity and section.
   // Only accept it if the independent Reader evidence agrees.
   const structured = structuredReaderReply(turn.answer);
-  const initial = turn.question.includes("Fixed envelope fields:") &&
-    turn.question.includes("paperflow.web-analysis.v1");
+  const initial = turn.question.includes("Fixed envelope fields:") ||
+    turn.question.includes("# ReadPaper web exchange instructions v");
   if (structured === heldReaderReply || (initial && structured?.protocol !== "paperflow.web-analysis.v1")) {
     hold("未识别到唯一完整的 PaperFlow 回复。请在 GPT Pro 核对并导入完整 JSON。");
     return null;
@@ -213,14 +213,17 @@ class PaperFlowReaderDiscussions {
     if (held) return heldReaderReply;
     if (!packet) return;
     const waiting = this.pendingRoute?.(packet.paper_uid);
-    if (waiting && waiting.uid === packet.paper_uid && waiting.question === at("question").trim() &&
-        at("asked") >= waiting.since) {
+    if (waiting && waiting.uid === packet.paper_uid && at("asked") >= waiting.since &&
+        (waiting.questionHash
+          ? waiting.questionHash === await globalThis.PaperFlowMacReaderRouter.questionHash(at("question"))
+          : waiting.question === at("question").trim())) {
       if (packet.provider !== "chatgpt-web") {
         report(Error("本轮选择了 ChatGPT，其他服务的回复保留在 GPT Pro 中。"));
         return;
       }
       throw Error("正在核对本轮 ChatGPT 对话归属");
     }
+    if (!this.active) return;
     if (packet.provider === "chatgpt-web" && this.threads) {
       this.threadIndex ??= await this.threads.read(db);
       if (this.threads.conflicts(this.threadIndex, packet.paper_uid, at("url"))) {
@@ -230,7 +233,7 @@ class PaperFlowReaderDiscussions {
     }
     let receipt;
     try {
-      receipt = await this.save(packet);
+      receipt = await this.save(packet, at("asked"));
     } catch (error) {
       if (error.httpStatus !== 400) throw error;
       report(error);

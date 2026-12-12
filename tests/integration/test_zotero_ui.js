@@ -125,7 +125,7 @@ async function main() {
     return buttons;
   }
   const itemButtons = paneButtons({ id: 5, isRegularItem: () => true });
-  assert.deepEqual(itemButtons.map(button => button.textContent), ["准备 GPT Pro 精读", "打开控制中心"]);
+  assert.deepEqual(itemButtons.map(button => button.textContent), ["GPT Pro 精读…", "打开控制中心"]);
   itemButtons[0].click();
   itemButtons[1].click();
   assert.equal(controlCenterOpened, 2);

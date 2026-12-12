@@ -14,7 +14,8 @@ from paperflow.data.records import AnalysisIdentity
 from paperflow.data.user_store import merge_and_save_user_record, merge_user_data
 from paperflow.paths.templates import safe_component
 from paperflow.paths.service import extracted_text_path, preview_record_paths, vault_paper_record_path
-from paperflow.pdf_resolver import resolve_indexed_versions, validate_pdf_file
+from paperflow.pdf_resolver import ResolvedPdf, resolve_current_pdf, resolve_indexed_versions, validate_pdf_file
+from paperflow.revisions import RevisionCheckpoint
 from paperflow.security.paths import resolve_under
 from paperflow.database import Database
 from paperflow.models import PaperMetadata
@@ -179,6 +180,7 @@ def import_paper(
     reuse_local_assets: bool = False,
     user_intent: ImportUserIntent | None = None,
     captured_web_analysis: CapturedWebAnalysis | None = None,
+    verified_revision: ResolvedPdf | None = None,
 ) -> dict[str, Any]:
     ensure_layout(cfg)
     db = Database(cfg.root / ".paperflow/state/paperflow.db")
@@ -186,6 +188,7 @@ def import_paper(
     job_id = str(uuid.uuid4())
     paper_uid = ""
     failure_checkpoint: tuple[Path, dict[str, Any]] | None = None
+    revision_checkpoint: RevisionCheckpoint | None = None
     preserve_existing_record = False
     try:
         db.set_import_job(job_id, paper_uid, "metadata_ready", "metadata")
@@ -257,14 +260,41 @@ def import_paper(
             logger.info("Existing paper skipped", extra={"run_id": job_id, "paper_uid": paper_uid, "stage": "deduplicate"})
             return {"status": "skipped", "paper_uid": metadata.paper_uid, "note_path": note_path.relative_to(cfg.root).as_posix()}
         indexed = resolve_indexed_versions(cfg.root, paper_uid) if cfg.workspace else {}
+        if verified_revision is not None:
+            from paperflow.pipeline.deduplicate import DedupResult
+
+            previous = resolve_current_pdf(cfg.root, paper_uid, existing_record)
+            if (
+                not cfg.workspace
+                or not reuse_local_assets
+                or run_ai
+                or verified_revision.paper_uid != paper_uid
+                or previous.version != current_version
+                or previous.sha256 != existing_record.get("system_content_hash")
+                or verified_revision.version <= previous.version
+                or verified_revision.version != metadata.paper_arxiv_version
+                or verified_revision.path != pdf_path.resolve()
+            ):
+                raise ValueError("已验证的 PDF 与待升级的论文版本不匹配。")
+            indexed[previous.version] = previous
+            indexed[verified_revision.version] = verified_revision
+            decision = DedupResult("update", previous.version)
         selected = indexed.get(metadata.paper_arxiv_version)
         if selected is not None:
             pdf_path = selected.path
         if decision.action == "update" and json_path.exists():
             snapshots = cfg.root / ".paperflow/data/papers/versions"
-            snapshots.mkdir(parents=True, exist_ok=True)
             snapshot = snapshots / f"{safe_slug(metadata.paper_uid)}-v{decision.existing_version}.json"
-            shutil.copy2(json_path, snapshot)
+            if verified_revision is not None:
+                if snapshot.resolve() != snapshot:
+                    raise ValueError("原有版本快照路径不允许重定向。")
+                if not snapshot.exists():
+                    atomic_write(snapshot, json_path.read_bytes(), overwrite=False)
+                elif snapshot.read_bytes() != json_path.read_bytes():
+                    raise ValueError("原有版本快照与当前记录不一致，已停止升级。")
+            else:
+                snapshots.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(json_path, snapshot)
             db.record_version(metadata.paper_uid, decision.existing_version, snapshot.relative_to(cfg.root).as_posix())
         content_hash = ""
         extraction = {"headings": [], "page_count": 0}
@@ -281,14 +311,14 @@ def import_paper(
                     f"Local PDF is missing: {pdf_path}"
                 )
             content_hash = sha256_file(pdf_path)
-            expected_hash = (
+            expected_hash = verified_revision.sha256 if verified_revision is not None else (
                 captured_web_analysis.pdf.sha256
                 if captured_web_analysis is not None
                 else existing_record.get("system_content_hash")
             )
             if expected_hash and content_hash != expected_hash:
                 raise ValueError("Local PDF SHA-256 differs from the selected paper")
-            if text_path.exists():
+            if text_path.exists() and verified_revision is None:
                 extraction = existing_record.get("extraction") or {
                     "headings": [],
                     "page_count": 0,
@@ -534,6 +564,10 @@ def import_paper(
             record["ai_analysis_publisher"] = captured_web_analysis.publisher
         if captured_web_analysis is not None and captured_web_analysis.result_sha256:
             record["web_result_sha256"] = captured_web_analysis.result_sha256
+            if captured_web_analysis.publisher == "gpt-pro":
+                from paperflow.ai.evidence_review import save_review
+
+                save_review(cfg.root, record, pdf_path)
         if pdf_path.exists() and (not reuse_local_assets or extraction.get("visual_extraction_status") not in {"complete", "no-captioned-figures"}):
             try:
                 refresh_record_visuals(cfg.root, record, local_only=reuse_local_assets)
@@ -562,6 +596,8 @@ def import_paper(
         # merge the durable user sidecar into the caller-owned record here.
         # render_paper also merges it for the Markdown projection, but its
         # local mapping must not be relied on to update this JSON projection.
+        if verified_revision is not None:
+            record.update({k: v for k, v in existing_record.items() if k.startswith("user_")})
         record.update(merge_user_data(cfg.root, record, existing_frontmatter))
         record["note_path"] = note_path.relative_to(cfg.root).as_posix()
         record["json_path"] = json_path.relative_to(cfg.root).as_posix()
@@ -572,20 +608,30 @@ def import_paper(
                 record,
                 locale=cfg.ui_locale.locale,
             )
+        if verified_revision is not None:
+            revision_checkpoint = RevisionCheckpoint(cfg.root, note_path, record)
         render_paper(cfg.root, record, note_path, import_method, cfg.ui_locale.locale)
+        if revision_checkpoint:
+            revision_checkpoint.written(revision_checkpoint.note, revision_checkpoint.user)
         db.set_import_job(job_id, paper_uid, "rendered", "render")
-        atomic_json(json_path, record)
+        if not revision_checkpoint:
+            atomic_json(json_path, record)
         if cfg.workspace:
             record["layer_paths"] = persist_layer_records(
                 cfg.root,
                 record,
                 preserve_existing_raw=preserve_existing_record,
             )
-            atomic_json(json_path, record)
+            if revision_checkpoint:
+                revision_checkpoint.written(revision_checkpoint.derived, revision_checkpoint.user)
+                if not pdf_path.is_file() or sha256_file(pdf_path) != content_hash:
+                    raise ValueError("待升级的 PDF 已改变，已停止升级。")
+            else:
+                atomic_json(json_path, record)
             if pdf_path.exists():
                 from paperflow.annotations.pdf_versions import build_pdf_index
 
-                versions = {
+                versions = {} if verified_revision is not None else {
                     int(item.stem[1:]): item
                     for item in pdf_path.parent.glob("v*.pdf")
                     if item.is_file() and item.stem[1:].isdecimal()
@@ -604,6 +650,20 @@ def import_paper(
                     ],
                     current_version=metadata.paper_arxiv_version,
                 )
+                if revision_checkpoint:
+                    revision_checkpoint.written(revision_checkpoint.index)
+                    published = json.loads(revision_checkpoint.index.read_bytes())
+                    if {item["version"]: item["sha256"] for item in published["versions"]} != {
+                        version: item.sha256 for version, item in indexed.items()
+                    }:
+                        raise ValueError("版本 PDF 在建立索引期间已改变，已停止升级。")
+            if revision_checkpoint:
+                # Switch the record only after the new projections and index
+                # are durable. Before this point a failed upgrade is retryable.
+                if json.loads(json_path.read_bytes()) != existing_record:
+                    raise ValueError("当前论文记录已被外部修改，已停止升级。")
+                atomic_json(json_path, record)
+                revision_checkpoint = None
         db.upsert_paper(record)
         if not cfg.section("retention").get("keep_extracted_text", True):
             text_path.unlink(missing_ok=True)
@@ -619,6 +679,8 @@ def import_paper(
             payload["analysis_reused"] = analysis_reused
         return payload
     except Exception as exc:
+        if revision_checkpoint:
+            revision_checkpoint.restore()
         if failure_checkpoint is not None and not preserve_existing_record:
             checkpoint_path, checkpoint = failure_checkpoint
             checkpoint["ai_analysis_status"] = "failed"

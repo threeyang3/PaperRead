@@ -397,6 +397,85 @@ async function testMacReaderSwitching() {
   assert.equal(listeners.size, 0);
 }
 
+async function testPrivateReadingRecovery() {
+  const { PaperFlowMacReaderRouter: Router } = require("../../integrations/zotero-paperflow/src/mac-reader-router.js");
+  const { PaperFlowReaderDiscussions: Discussions } = require("../../integrations/zotero-paperflow/src/reader-discussions.js");
+  const uid = "arxiv:2606.11184", scope = "library:1:attachment:TAC00001";
+  const prompt = "# ReadPaper web exchange instructions v7\n\nFixed envelope fields:\n私人摘要 " + "x".repeat(4096);
+  const home = "https://chatgpt.com/", url = home + "c/00000000-0000-0000-0000-000000000002";
+  const win = { crypto: webcrypto, Meet: { Connector: { AI: "ChatGPT", time: Date.now() / 1000, url: home } } };
+  const prefs = [], saved = [];
+  let bindings = {}, current = home, question = prompt, copies = 1;
+  const options = {
+    browserMode: () => true,
+    paper: async () => ({ uid, scope }),
+    threads: { read: async () => new Map(), conflicts: () => false },
+    history: async fn => fn({ execute: async (sql, args) => {
+      assert.equal(args.scope, scope);
+      if (args.question === null) {
+        assert.match(sql, /AS question/);
+        assert.match(sql, /:question IS NULL/);
+        assert.equal(args.since, prefs.at(-1).since);
+      } else assert.equal(args.question, prompt);
+      const receipt = { question, url, model: "ChatGPT", answered: true };
+      return Array(copies).fill({ getResultByName: key => receipt[key] });
+    } }),
+    pending: () => prefs.at(-1),
+    setPending: value => prefs.push(JSON.parse(JSON.stringify(value))),
+    bindings: () => bindings, setBindings: value => { bindings = value; },
+    edge: async (action, _source, target) => {
+      if (action === "inspect") return { url: current, href: win.Meet.Connector.url };
+      win.Meet.Connector.url = target;
+      return { tab: "12" };
+    },
+    delay: async () => assert.fail("unexpected timeout"),
+  };
+  const router = new Router(options);
+  await assert.rejects(router.prepare(win, uid, prompt, () => true, () => {
+    current = url;
+    win.Meet.Connector = { AI: "Gemini" };
+  }, undefined, async () => {}), /不一致/);
+  assert.equal(prefs.length, 2, "both initial acknowledgement and observed URL must omit the prompt");
+  for (const value of prefs) {
+    assert.equal(value.question, undefined);
+    assert.equal(value.questionHash, createHash("sha256").update(prompt).digest("hex"));
+    assert.ok(!JSON.stringify(value).includes("私人摘要"));
+  }
+  const resumed = new Router(options), request = resumed.pendingFor(uid);
+  const source = { sha256: "a".repeat(64), snapshot: { paper_uid: uid, paper_arxiv_version: 1 } };
+  const answer = { paper_uid: uid, provider: "chatgpt-web", producer: "gpt-pro",
+    protocol: "paperflow.web-analysis.v1", source_version: 1, pdf_sha256: source.sha256 };
+  const turn = { asked: request.since, question: prompt, answer: JSON.stringify(answer),
+    api: "Zotero GPT Connector", url, model: "ChatGPT" };
+  const consumer = new Discussions({ pendingRoute: key => resumed.pendingFor(key),
+    save: async packet => { saved.push(packet); return packet; } });
+  await assert.rejects(consumer.deliverTurn(key => turn[key], source), /对话归属/);
+  assert.deepEqual(saved, []);
+  win.Meet.Connector = { AI: "ChatGPT", url, time: Date.now() / 1000 };
+  question = prompt + "changed";
+  await assert.rejects(resumed.finish(win, request), /问题与本轮不符/);
+  question = prompt;
+  copies = 2;
+  await assert.rejects(resumed.finish(win, request), /重复提问/);
+  assert.deepEqual(bindings, {});
+  assert.equal(resumed.pendingFor(uid), request);
+  copies = 1;
+  await resumed.finish(win, request);
+  assert.deepEqual(bindings, { [uid]: url });
+  assert.equal(resumed.pendingFor(uid), null);
+  await consumer.deliverTurn(key => turn[key], source);
+  assert.deepEqual(saved, [answer]);
+
+  // A resolved route may no longer be live when prepare resumes.
+  const marked = url + "#paperflow-00000000-0000-4000-8000-000000000001";
+  resumed.route = async () => ({ paper: { uid, scope }, tab: "12", target: url, marked });
+  for (const change of [{ url }, { AI: "Gemini" }, { tasks: [{ status: "running" }] }]) {
+    win.Meet.Connector = { AI: "ChatGPT", time: Date.now() / 1000, url: marked, ...change };
+    await assert.rejects(resumed.prepare(win, uid, prompt, () => true,
+      () => assert.fail("must not submit to a changed connector"), undefined, async () => {}), /对话发生变化/);
+  }
+}
+
 async function testEdgeBackgroundRouting() {
   const { route } = require("../../integrations/edge-reader/extension/background.js");
   const home = "https://chatgpt.com/";
@@ -448,6 +527,7 @@ async function main() {
   await testReaderDiscussionDelivery();
   await testReaderThreadIsolation();
   await testMacReaderSwitching();
+  await testPrivateReadingRecovery();
   assert.equal(manifest.applications.zotero.id, "paperflow-zotero@threeyang");
   assert.equal(manifest.applications.zotero.strict_min_version, "9.0");
   assert.equal(manifest.applications.zotero.strict_max_version, "10.99.99");

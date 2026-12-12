@@ -272,6 +272,11 @@ class PaperApplicationService:
             "model": record["ai_analysis_model"],
             "note_path": record["note_path"],
             "analysis_reused": bool(result.artifacts.get("analysis_reused")),
+            "provider": record["ai_analysis_provider"],
+            "producer": record["ai_analysis_publisher"],
+            "source_version": record["paper_arxiv_version"],
+            "pdf_sha256": record["system_content_hash"],
+            "web_result_sha256": record["web_result_sha256"],
         }
 
     def import_web_result(

@@ -33,7 +33,8 @@ def iso_utc() -> str:
     return now_utc().isoformat(timespec="seconds")
 
 
-def atomic_write(path: Path, content: str | bytes) -> None:
+def atomic_write(path: Path, content: str | bytes, *, overwrite: bool = True) -> None:
+    """Publish a complete file, optionally refusing even a concurrent creation."""
     path.parent.mkdir(parents=True, exist_ok=True)
     binary = isinstance(content, bytes)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -42,7 +43,10 @@ def atomic_write(path: Path, content: str | bytes) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        if overwrite:
+            os.replace(tmp_name, path)
+        else:
+            os.link(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)

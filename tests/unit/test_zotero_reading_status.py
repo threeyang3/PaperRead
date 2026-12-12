@@ -118,6 +118,7 @@ def test_reading_status_combines_analysis_discussions_and_publication_without_wr
         "publication_pending": 2,
         "publication_failed": True,
         "publication_last_success": False,
+        "review": None,
     }
     before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
     monkeypatch.setattr(

@@ -119,6 +119,11 @@ class PaperFlowZoteroApi {
     return this._arxivReference(item)?.[1] || "";
   }
 
+  explicitPaperVersion(item) {
+    const reference = this._arxivReference(item);
+    return reference && this.paperUid(item) === "arxiv:" + reference[1] ? Number(reference[2]) || null : null;
+  }
+
   _arxivReference(item) {
     const extra = this._field(item, "extra").replace(BOUND_UID, "");
     const location = this._field(item, "archiveLocation");

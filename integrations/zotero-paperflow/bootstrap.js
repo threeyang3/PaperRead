@@ -37,6 +37,7 @@ let zoteroApiLoaded = false;
 const toolsMenus = new Map();
 const macReaderWindows = new Map();
 let macReaderRouter = null;
+let readingWorkflow = null;
 const macReaderPref = "extensions.paperflow-zotero.macReader.";
 
 try {
@@ -313,11 +314,11 @@ async function coreStatus() {
 }
 
 async function authenticatedCoreStatus() {
-  coreClient = configuredCore();
-  if (!coreClient) throw new Error("尚未配对，请在设置 → PaperFlow 中连接 Core");
-  const health = await coreClient.health();
+  const client = configuredCore();
+  if (!client) throw new Error("尚未配对，请在设置 → PaperFlow 中连接 Core");
+  const health = await client.health();
   if (!health?.ok) throw new Error("Core 不可用");
-  const jobs = await coreClient.jobs(20);
+  const jobs = await client.jobs(20);
   const records = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
   const Client = loadCoreClient();
   const detail = Client.summarizeJobs(records).message;
@@ -335,6 +336,7 @@ async function connectCore(baseUrl, token) {
   prefSet("extensions.paperflow-zotero.pairingId", pairing.pairing_id);
   prefSet("extensions.paperflow-zotero.pairingSecret", pairing.pairing_secret);
   coreClient = configuredCore();
+  restartReading();
   return { connected: true, message: "配对已保存；以后 Core 重启会自动续期会话。" };
 }
 
@@ -718,6 +720,191 @@ function checkGptProvider(provider) {
   }
 }
 
+function verifiedGptPrompt(packet, uid, provider, sha256, sourceVersion) {
+  if (packet?.paper_uid !== uid || packet.pdf_sha256 !== sha256
+      || packet.provider !== provider || packet.source_version !== sourceVersion
+      || packet.protocol !== "paperflow.web-analysis.v1" || packet.producer !== "gpt-pro"
+      || typeof packet.prompt !== "string" || !packet.prompt.trim()) {
+    throw new Error("Core 返回的提示词与当前论文不符。");
+  }
+  return packet.prompt;
+}
+
+function isArchiveWrite(id) {
+  if (!archiveWrites.size) return false;
+  const Api = loadZoteroApi();
+  const item = Zotero.Items?.get?.(id);
+  const parent = item?.parentItem || item;
+  return Boolean(Api && parent && archiveWrites.has(new Api(Zotero).paperUid(parent)));
+}
+
+function readingFor(win = Zotero.getMainWindow?.()) {
+  const client = coreClient || (coreClient = configuredCore());
+  if (readingWorkflow?.win === win && readingWorkflow.client === client && readingWorkflow.router === macReaderRouter)
+    return readingWorkflow;
+  readingWorkflow?.close();
+  readingWorkflow = null;
+  if (!win?.setTimeout || !client || !(client.localSession || client.pairingId || client.token)) return null;
+  const Api = loadZoteroApi();
+  const Workflow = loadPluginClass("PaperFlowReadingWorkflow", "src/reading-workflow.js");
+  const Queue = loadPluginClass("PaperFlowReadingQueue", "src/reading-queue.js");
+  const Adapter = loadPluginClass("PaperFlowGptReader", "src/gpt-reader.js");
+  if (!Workflow || !Queue || !Adapter || !Api) return null;
+  const api = new Api(Zotero);
+  const installation = installedVaultRecord();
+  const vault = installation?.vault;
+  const binding = vault || client.pairingId || client.baseUrl;
+  const key = "extensions.paperflow-zotero.reading." + encodeURIComponent(binding);
+  const prefs = services?.prefs || win.Services?.prefs ||
+    globalThis.Components?.classes["@mozilla.org/preferences-service;1"]?.getService(Components.interfaces.nsIPrefService);
+  const state = () => {
+    const record = JSON.parse(prefGet(key, "null") || "null");
+    return record?.binding === binding ? record : { binding };
+  };
+  const valid = () => !win.closed && coreClient === client && readingWorkflow?.win === win;
+  const report = error => Zotero.debug?.("PaperFlow 精读 · " + (error.code || error.message || "未完成"));
+  readingWorkflow = new Workflow({
+    win, client, api, Queue, Adapter, router: macReaderRouter, valid, report,
+    libraryID: Zotero.Libraries?.userLibraryID,
+    ready: () => Boolean(installation?.python && prefs?.savePrefFile),
+    read: field => state()[field] || "",
+    write(field, value) {
+      if (!valid() || installedVaultRecord()?.vault !== vault) throw Error("论文库已切换，请重新打开控制中心。");
+      prefSet(key, JSON.stringify({ ...state(), [field]: value }));
+      // Flush the pre-click marker before handing the action to another plugin.
+      prefs?.savePrefFile?.(null);
+    },
+    archiveWrite: isArchiveWrite,
+    refresh: () => controlCenter?.refreshQueue?.(),
+    getWindow: () => Zotero.getMainWindow(),
+    reader: tab => Zotero.Reader?.getByTabID?.(tab),
+    openPdf: (id, location) => Zotero.Reader.open(id, location),
+    stage: (item, id) => stageZoteroPaper(api, item, client, id, { linkReader: true }),
+    async prepare({ uid, provider, sha256, sourceVersion }) {
+      checkGptProvider(provider);
+      const packet = await client.prepareGptPro(uid, provider, sha256);
+      return verifiedGptPrompt(packet, uid, provider, sha256, sourceVersion);
+    },
+    async project(job) {
+      if (!valid()) return;
+      try { await syncAiMarkdownProjection(job.itemKey); }
+      catch (error) {
+        if (valid()) readerStatuses.set(job.uid, "精读已保存，Zotero 同步失败。请重试「附加 AI Markdown」。");
+        report(error);
+      }
+    },
+  });
+  return readingWorkflow;
+}
+
+function restartReading(win) {
+  try { readingFor(win); }
+  catch (error) { Zotero.debug?.("PaperFlow 精读队列未启动 · " + error.message); }
+}
+
+function currentReading() {
+  const workflow = readingFor();
+  if (!workflow) throw Error("请先将 PaperFlow Core 连接到论文库。");
+  return workflow;
+}
+
+// Version discovery is local. An explicit confirmation binds the selected
+// attachment, the old and new PDF digests, and the currently paired Vault.
+function newPaperVersion(item, state) {
+  const Api = loadZoteroApi();
+  if (!Api || !state?.linked || !state?.reading_status?.pdf_ready ||
+      !state.paper_uid?.startsWith("arxiv:") || item?.libraryID !== Zotero.Libraries.userLibraryID) return null;
+  const api = new Api(Zotero);
+  const version = api.explicitPaperVersion(item);
+  const previous = state.paper?.paper_arxiv_version;
+  return api.paperUid(item) === state.paper_uid && Number.isSafeInteger(previous) &&
+    Number.isSafeInteger(version) && version > previous ? { previous, version } : null;
+}
+
+async function prepareVersionChange(target) {
+  const flow = currentReading();
+  const { item, attachment } = await flow.selection(target);
+  const check = async () => {
+    if (flow !== currentReading()) throw Error("已切换论文库，请重新核对版本。");
+    const current = await flow.selection(target);
+    const file = await flow.singlePdf(current.item, current.attachment);
+    if (attachment && attachment.id !== file.id) throw Error("请重新核对 PDF。");
+    const state = await flow.workspace(target);
+    const versions = newPaperVersion(current.item, state);
+    if (!versions) throw Error("未检测到同一论文更高的明确 arXiv 版本。");
+    if (flow.snapshot().jobs.some(job => job.uid === target.uid &&
+        !["done", "cancelled", "failed"].includes(job.status)))
+      throw Error("此论文仍有精读任务。请先处理队列中的任务，再更新版本。");
+    const pdf = await flow.api.pdfAttachment(item, file.id);
+    if (!pdf || pdf.key !== file.key || pdf.id !== file.id ||
+        !/^[a-f0-9]{64}$/.test(state.paper.system_content_hash) || state.paper.system_content_hash === pdf.sha256)
+      throw Error("请打开新版的本地 PDF，文件须与旧版不同。");
+    return {
+      item_key: item.key, library_id: item.libraryID, paper_uid: target.uid,
+      previous_version: versions.previous, previous_sha256: state.paper.system_content_hash,
+      source_version: versions.version, pdf_sha256: pdf.sha256,
+      attachmentID: file.id, attachmentKey: file.key,
+    };
+  };
+  const original = await check();
+  const verify = async () => {
+    if (JSON.stringify(await check()) !== JSON.stringify(original)) throw Error("文件或版本有变化，请重新核对。");
+    await flow.selection(target);
+  };
+  return {
+    previous: original.previous_version, version: original.source_version,
+    hash: original.pdf_sha256.slice(0, 12),
+    async apply() {
+      await verify();
+      const staged = await flow.stage(item, original.attachmentID);
+      if (staged.status !== "manual-review" || staged.snapshot.paper_uid !== target.uid ||
+          staged.attachmentID !== original.attachmentID || staged.sha256 !== original.pdf_sha256 ||
+          staged.snapshot.paper_arxiv_version !== original.source_version)
+        throw Error("未能核对新版暂存文件，已停止切换。");
+      await verify();
+      const { attachmentID, attachmentKey, ...request } = original;
+      const result = await flow.client.confirmVersion({ ...request, confirmed: true });
+      if (!result?.ok || result.status !== "upgraded" || result.paper_uid !== target.uid ||
+          result.source_version !== request.source_version || result.pdf_sha256 !== request.pdf_sha256)
+        throw Error("未收到匹配的版本回执，请刷新后核对。");
+      return "已切换到 v" + request.source_version + "，保留了旧版。可先查看版本变化，再决定是否精读。";
+    },
+  };
+}
+
+async function copySupplement(target) {
+  const flow = currentReading();
+  await flow.selection(target);
+  const state = await flow.workspace(target);
+  const entry = state.reading_status?.review?.supplements?.[target.index];
+  if (!entry?.question || entry.question !== target.question || state.paper.web_result_sha256 !== target.result)
+    throw Error("精读结果已变化，请刷新后选择补充问题。");
+  await flow.selection(target);
+  await copyGptPrompt(entry.question);
+  return "已复制补充问题。请在原会话中核对图片或附上原文再提问。";
+}
+
+async function openReadingNote(target) {
+  const flow = currentReading();
+  await flow.selection(target);
+  const state = await flow.workspace(target);
+  const vault = installedVaultRecord()?.vault;
+  const note = (target.previous ? state.reading_status?.version_comparison?.previous_note_path :
+    state.paper?.note_path) || "";
+  const parts = note.split("/");
+  if (!vault || !/\.md$/i.test(note) || parts.some(part => !part || part === "." || part === ".." || /[\\:\0]/.test(part)))
+    throw Error("无法确认本篇论文在当前 Vault 中的笔记位置。");
+  const file = Zotero.File.pathToFile(vault);
+  for (const part of parts) {
+    file.append(part);
+    if (!file.exists() || file.isSymlink()) throw Error("笔记不存在或路径指向了其他位置。");
+  }
+  if (!file.isFile()) throw Error("未找到本篇的论文笔记。");
+  await flow.selection(target);
+  await Zotero.launchURL("obsidian://open?path=" + encodeURIComponent(file.path));
+  return target.previous ? "已请求 Obsidian 打开上一版精读。" : "已请求 Obsidian 打开本篇论文笔记。";
+}
+
 async function prepareGptPro(provider = gptProvider()) {
   checkGptProvider(provider);
   const Api = loadZoteroApi();
@@ -752,12 +939,7 @@ async function prepareGptPro(provider = gptProvider()) {
   }
   if (!activePdf() || client !== coreClient) throw new Error("当前 PDF 或论文库已切换，请重新准备。");
   const packet = await client.prepareGptPro(snapshot.paper_uid, provider, sha256);
-  if (packet?.paper_uid !== snapshot.paper_uid || packet.pdf_sha256 !== sha256
-      || packet.provider !== provider || packet.source_version !== sourceVersion
-      || packet.protocol !== "paperflow.web-analysis.v1" || packet.producer !== "gpt-pro"
-      || typeof packet.prompt !== "string" || !packet.prompt.trim()) {
-    throw new Error("Core 返回的提示词与当前论文不符。");
-  }
+  verifiedGptPrompt(packet, snapshot.paper_uid, provider, sha256, sourceVersion);
   const target = await api.currentReplyContext();
   if (!activePdf() || client !== coreClient || target.item?.id !== item.id || target.attachment?.id !== attachmentID ||
       target.item?.deleted || target.attachment?.deleted) {
@@ -766,7 +948,7 @@ async function prepareGptPro(provider = gptProvider()) {
   checkGptProvider(provider);
   await copyGptPrompt(packet.prompt);
   prefSet(gptProviderPref, provider);
-  return `已复制 ${snapshot.paper_uid} v${sourceVersion} 的精读提示词。请在右侧 GPT 确认已连接 ${gptServices[provider].name}，上传本篇 PDF 后粘贴并发送。`;
+  return `已复制 ${snapshot.paper_uid} v${sourceVersion} 的精读提示词。请在右侧 GPT 确认已连接 ${gptServices[provider].name}，选择「PDF 全文」或手动附上本篇 PDF，再粘贴并发送。`;
 }
 
 async function analyzeSelectedItems() {
@@ -815,6 +997,20 @@ async function analyzeSelectedItems() {
   notify(`PaperFlow 导入并分析：${results.join("，")}。`);
 }
 
+async function archiveReaderReply(client, uid, content, acceptedProvider, manual = false) {
+  const flow = readingWorkflow?.client === client ? readingWorkflow : null;
+  const finish = flow?.beginArchive?.(uid);
+  try {
+    const receipt = await client.importCopiedReply(uid, content, acceptedProvider);
+    if (receipt?.paper_uid !== uid) throw Error("Core 未返回本篇论文的保存回执。");
+    if (manual && flow && flow === readingWorkflow && client === coreClient && !receipt.discussion_id) {
+      try { await flow.manualSaved(receipt); }
+      catch (error) { Zotero.debug?.("PaperFlow 手动回执核对失败 · " + error.message); }
+    }
+    return receipt;
+  } finally { finish?.(); }
+}
+
 async function saveCopiedGptProReply(snapshot, acceptedProvider) {
   try {
     const Api = loadZoteroApi();
@@ -835,8 +1031,7 @@ async function saveCopiedGptProReply(snapshot, acceptedProvider) {
     }
     if (!coreClient) coreClient = configuredCore();
     if (!coreClient) throw new Error("请连接当前 Vault 的 Core。");
-    const receipt = await coreClient.importCopiedReply(uid, snapshot.content, acceptedProvider);
-    if (receipt?.paper_uid !== uid) throw new Error("Core 未返回本篇论文的保存回执。");
+    const receipt = await archiveReaderReply(coreClient, uid, snapshot.content, acceptedProvider, true);
     return { message: (receipt.discussion_reused || receipt.analysis_reused)
       ? "这份回复已在 Vault 中。" : `已保存到 Vault · ${uid}` };
   } catch (error) {
@@ -909,6 +1104,15 @@ function openControlCenter() {
         analyze: analyzeSelectedItems,
         prepareGptPro,
         gptProvider,
+        readingQueue: () => readingFor()?.snapshot() || { mode: "off", canSend: false, jobs: [] },
+        setReadingMode: request => currentReading().setMode(request),
+        manageReadingQueue: request => currentReading().manage(request),
+        startReading: target => currentReading().start(target),
+        viewReading: target => currentReading().view(target),
+        continueReading: target => currentReading().navigate(target),
+        openReviewPage: target => currentReading().navigate(target, true),
+        newPaperVersion, prepareVersionChange, copySupplement,
+        openObsidian: installedVaultRecord()?.vault ? openReadingNote : null,
         attachAiMarkdown: attachSelectedAiMarkdown,
         saveCopiedReply: saveCopiedGptProReply,
         readerDiscussionStatus,
@@ -941,7 +1145,9 @@ async function openGptProReading(item) {
       }
     }
     // Share the center's in-flight and unsaved-reply guards with both shortcuts.
-    if (openControlCenter()) await controlCenter.showAnalysis({ prepare: true });
+    if (openControlCenter()) await controlCenter.showAnalysis(
+      readingFor()?.canSend() ? { start: true } : { prepare: true }
+    );
   } catch (error) {
     notify(`PaperFlow 精读准备未完成 · ${error.message || error}`);
   }
@@ -1249,14 +1455,18 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
             if (before.lastModified !== after.lastModified || before.size !== after.size) throw Error("PDF 正在变化");
             return { ...result, modified: after.lastModified };
           },
-          save: async packet => {
-            const receipt = await client.importCopiedReply(packet.paper_uid, JSON.stringify(packet), packet.provider);
+          save: async (packet, askedAt) => {
+            const receipt = await archiveReaderReply(client, packet.paper_uid, JSON.stringify(packet), packet.provider);
             const discussion = packet.protocol === "paperflow.discussion.v1";
             if (receipt?.paper_uid !== packet.paper_uid ||
                 (discussion ? !receipt.discussion_id : typeof receipt.analysis_reused !== "boolean")) {
               throw Error("Core 未返回本篇论文的保存回执。");
             }
             update(packet.paper_uid, discussion ? "已归档追问" : "已保存整篇分析", true);
+            if (!discussion && !receipt.analysis_reused && !closed && readingWorkflow?.client === client) {
+              try { await readingWorkflow.saved(packet, askedAt); }
+              catch (error) { Zotero.debug?.("PaperFlow 回执核对失败 · " + error.message); }
+            }
             return receipt;
           },
         });
@@ -1419,7 +1629,7 @@ function addMenuItem() {
     ? win.document.createXULElement("menuitem")
     : win.document.createElement("menuitem");
   analyzeMenuItem.id = "paperflow-zotero-gpt-pro";
-  analyzeMenuItem.setAttribute("label", "PaperFlow：准备 GPT Pro 精读");
+  analyzeMenuItem.setAttribute("label", "PaperFlow：GPT Pro 精读…");
   analyzeMenuItem.addEventListener("command", () => openGptProReading());
   menu.appendChild(analyzeMenuItem);
   markdownMenuItem = win.document.createXULElement
@@ -1517,15 +1727,15 @@ function startup(data = {}) {
     installedVault: () => Boolean(configuredCore()?.localSession),
     status: authenticatedCoreStatus,
     async jobs() {
-      coreClient = configuredCore();
-      if (!coreClient) throw new Error("尚未配对");
-      return coreClient.jobs(50);
+      const client = configuredCore();
+      if (!client) throw new Error("尚未配对");
+      return client.jobs(50);
     },
     async jobAction(jobId, action) {
-      coreClient = configuredCore();
-      if (!coreClient) throw new Error("尚未配对");
-      if (action === "retry") return coreClient.retryJob(jobId);
-      if (action === "cancel") return coreClient.cancelJob(jobId);
+      const client = configuredCore();
+      if (!client) throw new Error("尚未配对");
+      if (action === "retry") return client.retryJob(jobId);
+      if (action === "cancel") return client.cancelJob(jobId);
       throw new Error("未知作业操作");
     },
     validateUrl(value) {
@@ -1535,6 +1745,7 @@ function startup(data = {}) {
     },
     changed() {
       coreClient = configuredCore();
+      restartReading();
       if (zoteroUi) {
         zoteroUi.analysisProfile = prefGet("extensions.paperflow-zotero.analysisProfile", "full_analysis");
         zoteroUi.debounceMs = Number(prefGet("extensions.paperflow-zotero.eventDebounceMs", 10000));
@@ -1562,6 +1773,7 @@ function startup(data = {}) {
   if (coreClient?.localSession) startInstalledCore().catch(error => Zotero.debug?.(String(error)));
   startArchivePolling();
   startReaderDiscussions();
+  restartReading();
   const Reader = loadZoteroReader();
   if (Reader) {
     readerIntegration = new Reader(Zotero, {
@@ -1588,18 +1800,15 @@ function startup(data = {}) {
       debounceMs: Number(prefGet("extensions.paperflow-zotero.eventDebounceMs", "10000")),
       analysisProfile: prefGet("extensions.paperflow-zotero.analysisProfile", "full_analysis"),
       eventPublisher: syncPersonalLibraryPaper,
-      isArchiveWrite: (id) => {
-        if (!archiveWrites.size) return false;
-        const Api = loadZoteroApi();
-        const item = Zotero.Items?.get?.(id);
-        const parent = item?.parentItem || item;
-        return Boolean(Api && parent && archiveWrites.has(new Api(Zotero).paperUid(parent)));
-      },
+      isArchiveWrite,
     });
     zoteroUi.start();
   }
   const notifier = {
     notify(event, type, ids) {
+      if (readingWorkflow && readingWorkflow.client !== coreClient) restartReading();
+      try { readingWorkflow?.notify(event, type, ids); }
+      catch (error) { Zotero.debug?.("PaperFlow 精读 · " + error.message); }
       // The event contains only public Zotero object fields and is sent to
       // the authenticated loopback Core. It never opens zotero.sqlite.
       if (event === "add" || event === "modify") {
@@ -1618,6 +1827,8 @@ function startup(data = {}) {
 }
 
 function shutdown() {
+  readingWorkflow?.close();
+  readingWorkflow = null;
   if (macReaderRouter) macReaderRouter.closed = true;
   for (const detach of macReaderWindows.values()) detach();
   macReaderWindows.clear();
@@ -1685,11 +1896,18 @@ function addToolsMenu(win) {
 function onMainWindowLoad({ window }) {
   connectMacReader(window);
   if (coreClient) startReaderDiscussions(window);
+  restartReading(window);
   addToolsMenu(window);
   addMenuItem();
 }
 
 function onMainWindowUnload({ window }) {
+  if (readingWorkflow?.win === window) {
+    readingWorkflow.close();
+    readingWorkflow = null;
+    const replacement = Zotero.getMainWindows?.().find(win => win !== window && !win.closed);
+    if (replacement) restartReading(replacement);
+  }
   macReaderWindows.get(window)?.();
   macReaderWindows.delete(window);
   if (readerWindow === window) {

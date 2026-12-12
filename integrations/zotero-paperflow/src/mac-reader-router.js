@@ -32,6 +32,7 @@ function readerSendControl(root) {
 }
 
 const completedReaderRequest = `SELECT a.content != '' AS answered, json_extract(a.data_json,'$.url') AS url,
+  trim(COALESCE(NULLIF(json_extract(q.data_json,'$.userInput'),''),q.content)) AS question,
   json_extract(a.data_json,'$.failed') AS failed, json_extract(a.data_json,'$.model') AS model
   , EXISTS (SELECT 1 FROM messages old
     WHERE old.surface=q.surface AND old.scope_key=q.scope_key AND old.role='assistant'
@@ -39,11 +40,17 @@ const completedReaderRequest = `SELECT a.content != '' AS answered, json_extract
   FROM messages q JOIN messages a USING(surface,scope_key,conversation_id,branch_id,variant_index)
   WHERE q.surface='sidepanel' AND q.scope_key=:scope AND q.role='user' AND a.role='assistant'
     AND a.position=q.position+1 AND q.created_at>=:since
-    AND trim(COALESCE(NULLIF(json_extract(q.data_json,'$.userInput'),''),q.content))=:question
+    AND (:question IS NULL OR trim(COALESCE(NULLIF(json_extract(q.data_json,'$.userInput'),''),q.content))=:question)
   ORDER BY q.created_at LIMIT 2`;
 
 class PaperFlowMacReaderRouter {
   constructor(options) { Object.assign(this, options); this.busy = false; }
+
+  static async questionHash(question, webCrypto = globalThis.crypto) {
+    const text = new TextEncoder().encode(question.trim());
+    const hash = await webCrypto.subtle.digest("SHA-256", text);
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
 
   pendingFor(uid) {
     const saved = this.pending();
@@ -118,7 +125,9 @@ class PaperFlowMacReaderRouter {
     return () => { for (const type of ["keydown", "click"]) win.removeEventListener(type, capture, true); };
   }
 
-  async prepare(win, attachmentID, question, current, send, status = () => {}) {
+  // Both manual questions and an approved full reading must pass the same
+  // connector, attachment and exact browser-tab checks. A resume only routes.
+  async route(win, attachmentID, current, status = () => {}, beforeInspect = null) {
     const paper = await this.paper(attachmentID);
     if (!paper || !current()) return;
     const previous = this.pendingFor(paper.uid);
@@ -152,14 +161,30 @@ class PaperFlowMacReaderRouter {
     // GPT Pro can acknowledge the URL before the restored conversation renders.
     // Give its connector time to establish the previous-answer baseline.
     if (confirmed !== marked && target !== chatHome && this.settlePage) await this.settlePage(win);
+    if (beforeInspect && current()) await beforeInspect(paper);
     const page = await this.edge("inspect", tab);
     if (page.href !== marked || page.url !== target || !current() || !this.browserMode() ||
         connectorBusy(connected()) || liveChatPage(connected()) !== marked)
       throw Error("发送前对话发生变化，问题仍在输入框中。");
     this.opening = null;
-    const request = { ...paper, question, since: Date.now(), tab, target };
+    return { paper, tab, target, marked };
+  }
+
+  async prepare(win, attachmentID, question, current, send, status = () => {}, beforeInspect = null) {
+    // Only automated readings use the pre-inspection hook. Keep their full
+    // prompt in memory and store a digest for recovery after a restart.
+    const identity = beforeInspect
+      ? { questionHash: await PaperFlowMacReaderRouter.questionHash(question, win.crypto) }
+      : { question };
+    const route = await this.route(win, attachmentID, current, status, beforeInspect);
+    if (!route || !current()) return;
+    const { paper, tab, target, marked } = route;
+    const connected = () => win.Meet?.Connector;
+    const request = { ...paper, ...identity, since: Date.now(), tab, target };
+    if (this.closed || win.closed || !this.browserMode() || connectorBusy(connected()) ||
+        liveChatPage(connected()) !== marked) throw Error("发送前对话发生变化，问题仍在输入框中。");
     this.dispatching = request;
-    send();
+    send(request);
     status("正在确认 GPT Pro 是否已接收问题。");
     const deadline = Date.now() + 15000;
     while (!connectorBusy(connected())) {
@@ -173,7 +198,24 @@ class PaperFlowMacReaderRouter {
     }
     this.savePending(request.uid, request);
     status("");
-    await this.finish(win, request);
+    await this.finish(win, request, question);
+  }
+
+  async withReader(action) {
+    if (this.busy || this.closed) throw Object.assign(Error("阅读侧栏正在处理上一轮。"), { retryable: true });
+    this.busy = true;
+    try { return await action(); }
+    finally { this.dispatching = null; this.busy = false; }
+  }
+
+  sendPrepared(root, beforeClick) {
+    const button = readerSendControl(root);
+    if (!button) throw Error("GPT Pro 未显示可用的发送按钮。");
+    this.submitting = button;
+    try {
+      beforeClick();
+      button.click();
+    } finally { this.submitting = null; }
   }
 
   async inspectReplyPage(win, request) {
@@ -190,7 +232,7 @@ class PaperFlowMacReaderRouter {
     }
   }
 
-  async finish(win, request) {
+  async finish(win, request, question = request.question) {
     const end = Date.now() + 180000;
     let nextObservation = 0;
     while (!this.closed && !win.closed && Date.now() < end) {
@@ -205,10 +247,18 @@ class PaperFlowMacReaderRouter {
         nextObservation = Date.now() + 2500;
       }
       const rows = await this.history(db => db.execute(completedReaderRequest, {
-        scope: request.scope, since: request.since, question: request.question,
+        scope: request.scope, since: request.since, question: question ?? null,
       }));
       if (rows.length > 1) throw Error("发现重复提问，请先核对 GPT Pro 的回复。");
       const get = key => rows[0]?.getResultByName(key);
+      if (rows.length && question == null) {
+        // If the process restarted, only a unique turn in the same attachment
+        // and time range with the exact original prompt can release the hold.
+        const actual = get("question");
+        if (!actual || await PaperFlowMacReaderRouter.questionHash(actual, win.crypto) !== request.questionHash)
+          throw Error("GPT Pro 历史中的问题与本轮不符，请先核对。");
+        question = actual;
+      }
       if (get("failed")) { this.savePending(request.uid, null); throw Error("GPT Pro 本轮回复失败。"); }
       if (get("repeated") && !connectorBusy(win.Meet?.Connector)) {
         this.savePending(request.uid, null);

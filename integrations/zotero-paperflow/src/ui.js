@@ -239,7 +239,7 @@ class PaperFlowZoteroUi {
       actions.appendChild(button);
     };
     if (this.prepareReading && !item?.deleted && (item?.isRegularItem?.() || item?.isPDFAttachment?.())) {
-      addAction("准备 GPT Pro 精读", () => this.prepareReading(item));
+      addAction("GPT Pro 精读…", () => this.prepareReading(item));
     }
     if (this.openControlCenter) addAction("打开控制中心", () => this.openControlCenter());
     const hint = this._html(doc, "small");

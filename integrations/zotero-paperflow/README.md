@@ -3,11 +3,23 @@
 这是 PaperFlow 的 Zotero 9+ 集成。它把 Zotero 条目、Collection 和 Reader 作为主要阅读
 入口。GPT Pro 负责网页分析，本机 Core 负责归档书目、PDF 和分析回复。
 
-- 只使用 Zotero 公开的 bootstrap、Notifier 和菜单 API；
+- 通过 Zotero bootstrap、Notifier 和菜单 API 处理条目与阅读事件。GPT Pro 联动使用阅读侧栏控件和只读的本机插件历史。
 - 不读取或修改 `zotero.sqlite`；
 - 不复制、移动或删除 Zotero storage；
 - 事件观察器默认等待 10 秒（可在 Zotero 偏好中用 `extensions.paperflow-zotero.eventDebounceMs` 调整）再将个人文库中新建或变更的书目与 PDF 同步到本机 Core。分类变更和附件稍后到达都可触发同步；
-- Item Tree 状态列、Item Pane、PaperFlow Collection 和“使用 GPT Pro 分析…”菜单均已接入。
+- 可从条目列表、条目面板和 PaperFlow 菜单查看状态或发起分析。
+
+## 精读工作流（本地预览）
+
+请配套使用同一开发版的 PaperFlow 插件和 Core。自动发送仅支持 macOS 日常安装的 ChatGPT 论文模式。启用 GPT Pro 网页连接，在个人文库打开 PDF，展开 GPT 侧栏并选 **PDF 全文**。原版 GPT Pro 和 Connector 可独立更新。其他平台、网站或组件不兼容时，请使用 **手动复制与导入**。
+
+1. 点 **GPT Pro 精读…** 核对并确认。网页接收全文文本、论文元数据和提示词，原 PDF 需要自行附加。**控制中心 → 分析** 显示核对 PDF、准备全文、等待回复和归档复核的本机进度。归档后可查看精读、继续追问或重新分析。[首次使用](../../docs/web-analysis-exchange.md#本地开发版的快速精读)
+2. 自动触发默认关闭。允许外发的文库可在 **控制中心 → 队列** 选择首次打开 PDF 或收藏到个人文库，点 **应用设置** 并确认。收藏时已登记的 PDF 下载完成后会自动核对。发送前若提示等待切回，请回到原 PDF。
+3. 已发送的任务可点 **重新核对回复**，不会重发。网页已有回复时，可复制完整 JSON，回到同篇论文的分析页点 **保存已复制的 GPT Pro 回复到 Vault**。匹配的归档会解除队列等待。[等待和恢复](../../docs/web-analysis-exchange.md#等待和恢复)
+4. 在 **原文复核** 查看 v2 报告按分句抽查的页码、编号和数值。展开 **图表与公式补充提问** 可对照候选页、复制问题，在原会话附上原件并自行发送。文字线索无法验证图像细节。[复核范围](../../docs/web-analysis-exchange.md#原文复核开发版)
+5. 同一 arXiv 条目标明更高版号后，打开新版 PDF，在分析页核对新旧版本和新文件哈希，再确认切换。旧 PDF、精读和个人笔记保留。**版本变化** 只对照代表性摘录，仍需查阅原件。[版本切换与对比限制](../../docs/web-analysis-exchange.md#核对新版论文)
+
+## 日常安装和连接（1.7.6）
 
 1.7.6 图形安装器会把所选库登记到本机 Zotero 默认配置里。首次启用插件后即可自动启动并连接该库的 Core，无需填写令牌。每次连接受保护的接口前，插件会核对本次 Core 实例，并读取当前会话凭据。可在 **设置 → PaperFlow → 检查连接** 验证。
 

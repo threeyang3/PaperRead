@@ -4,6 +4,8 @@ from pathlib import Path
 from typing import Any
 from jinja2 import FileSystemLoader, StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
+from paperflow.ai.evidence_review import review_markdown
+from paperflow.revisions import comparison_markdown
 from paperflow.utils import atomic_write, iso_beijing, now_beijing
 from paperflow.reading import reading_links
 from paperflow.i18n import tr
@@ -127,6 +129,21 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         analysis_template = analysis_template or env.get_template(template)
         analysis_body = _compact_generated_markdown(analysis_template.render(**template_values))
     body = body or analysis_body
+    reading = template_values.get("reading") or {}
+    if reading.get("review"):
+        evidence = review_markdown(reading["review"], reading["pdf"], wiki=True)
+        # Also cover existing Vault templates installed before evidence review.
+        def include_review(text: str) -> str:
+            text = text.replace("> [!abstract] 完整精读", "> [!abstract] 整篇分析已归档", 1)
+            title, _, rest = text.partition("\n")
+            return f"{title}\n\n{evidence}\n\n{rest.lstrip()}" if title.startswith("# ") else f"{evidence}\n\n{text}"
+
+        body = include_review(body)
+        analysis_body = include_review(analysis_body)
+    if reading.get("version_comparison"):
+        comparison = comparison_markdown(root, reading["version_comparison"], wiki=True)
+        body = body.rstrip() + "\n\n" + comparison + "\n"
+        analysis_body = analysis_body.rstrip() + "\n\n" + comparison + "\n"
     if not links.get("ai_analysis"):
         # Existing Vault templates predate the conditional AI link. Strip only
         # their generated empty navigation line, before restoring user prose.

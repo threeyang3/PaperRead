@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from paperflow.ai.evidence_review import review_markdown
+from paperflow.revisions import comparison_markdown
 from paperflow.obsidian.frontmatter import dump_frontmatter
 from paperflow.obsidian.view_model import reading_view
 from paperflow.reading import load_reading, discussion_body
@@ -147,7 +149,15 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
     label = {
         "complete": "完整精读", "discussion": "仅有追问", "failed": "分析失败", "running": "分析中",
     }.get(reading["state"], "待精读")
+    review = reading["review"]
+    if review:
+        label = "整篇分析已归档"
     sections = [f"# {title}", "", f"> {label} · 本版追问 {len(turns)} 轮"]
+    if review:
+        pdf = resolve_under(root, *Path(reading["pdf"]).parts).as_uri() if root and reading["pdf"] else ""
+        sections += ["", review_markdown(review, pdf, wiki=False)]
+    if root and reading["version_comparison"]:
+        sections += ["", comparison_markdown(root, reading["version_comparison"], wiki=False)]
     if summary:
         sections += ["", "## 一句话概述", "", summary]
     elif status not in {"complete", "running"}:

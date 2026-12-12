@@ -9,6 +9,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from paperflow.ai.evidence_review import load_review
+from paperflow.revisions import load_comparison
 from paperflow.security.paths import resolve_under
 from paperflow.utils import sha256_bytes
 from paperflow.zotero.paper_import import MAX_PDF_BYTES
@@ -116,6 +118,7 @@ def reading_status(
         "publication_pending": 0,
         "publication_failed": False,
         "publication_last_success": False,
+        "review": None,
     }
     digest = str(paper.get("system_content_hash") or "")
     if uid and paper.get("paper_pdf_path"):
@@ -134,6 +137,10 @@ def reading_status(
             pass
     if standalone(root):
         return result
+    if comparison := load_comparison(root, paper):
+        result["version_comparison"] = comparison
+    if uid and result["analysis_status"] == "complete":
+        result["review"] = load_review(root, paper)
 
     # Read the persisted settings directly. Importing the publication worker here
     # would load the entire analysis and PDF pipeline on the first pane refresh.

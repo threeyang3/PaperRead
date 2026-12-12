@@ -92,6 +92,20 @@ async function main() {
   assert.match(requests.at(-1).url, /web-result\/doi%3A10.0%2Fpaper$/);
   assert.equal(requests.at(-1).options.body, "copyable GPT Pro reply");
   assert.equal(requests.at(-1).options.headers.Authorization, `Bearer ${token}`);
+  const upgrade = { item_key: "ABCD1234", library_id: 1, paper_uid: "arxiv:2504.16054",
+    previous_version: 1, previous_sha256: "a".repeat(64), source_version: 2, pdf_sha256: "b".repeat(64) };
+  const beforeVersion = requests.length;
+  for (const confirmed of [false, undefined, 1, "true"])
+    assert.throws(() => client.confirmVersion({ ...upgrade, confirmed }), /确认/);
+  assert.equal(requests.length, beforeVersion);
+  const confirmation = { ...upgrade, confirmed: true };
+  assert.equal((await client.confirmVersion(confirmation)).ok, true);
+  const request = requests.at(-1);
+  assert.equal(request.url, "http://127.0.0.1:23140/zotero/versions/confirm");
+  assert.equal(request.options.method, "POST");
+  assert.equal(request.options.headers.Authorization, `Bearer ${token}`);
+  assert.equal(request.options.headers["Content-Type"], "application/json; charset=utf-8");
+  assert.deepEqual(JSON.parse(request.options.body), confirmation);
   assert.throws(() => new sandbox.PaperFlowCoreClient("https://example.com", token), /loopback/);
   assert.throws(() => client.setToken("short"), /invalid/);
   const noToken = new sandbox.PaperFlowCoreClient();
@@ -102,6 +116,11 @@ async function main() {
   let busy = 2;
   sandbox.setTimeout = (fn, ms) => { delays.push(ms); fn(); };
   const originalFetch = sandbox.fetch;
+  sandbox.fetch = async () => ({ ok: false, status: 409,
+    json: async () => ({ status: "version-conflict", error: "PDF changed" }) });
+  await assert.rejects(client.confirmVersion(confirmation),
+    error => error.httpStatus === 409 && error.receipt.status === "version-conflict");
+  assert.equal(delays.length, 0, "confirming a version conflict must not retry a write");
   sandbox.fetch = async (url, options) => {
     sent.push([url, options.body]);
     if (busy-- > 0) return { ok: false, status: 409, json: async () => ({status: "workspace-busy"}) };

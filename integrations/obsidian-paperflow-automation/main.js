@@ -1289,6 +1289,11 @@ class PaperFlowAutomationPlugin extends Plugin {
       callback: () => this.pickWebResult()
     });
     this.addCommand({
+      id: "open-current-reading",
+      name: text("查看当前论文精读", "Open current paper analysis"),
+      callback: () => this.openCurrentReading()
+    });
+    this.addCommand({
       id: "open-paper-reading-workspace",
       name: text("打开论文阅读工作区", "Open paper reading workspace"),
       callback: async () => {
@@ -1426,6 +1431,32 @@ class PaperFlowAutomationPlugin extends Plugin {
         text(`无法创建 PDF 标注：${error.message}`, `Could not create PDF annotation: ${error.message}`),
         12000
       );
+    }
+  }
+
+  async openCurrentReading() {
+    try {
+      const context = activePaperContext(this.app);
+      const { vault, metadataCache, workspace } = this.app;
+      const candidates = vault.getMarkdownFiles().filter(file => {
+        const analysis = metadataCache.getFileCache(file)?.frontmatter;
+        if (analysis?.type !== "paper-ai-analysis" || analysis.paper_uid !== context.paperUid ||
+            typeof analysis.paper_hub !== "string") return false;
+        const hub = vault.getAbstractFileByPath(analysis.paper_hub);
+        const linked = hub && paperContextFromFrontmatter(metadataCache.getFileCache(hub)?.frontmatter);
+        return linked?.paperUid === context.paperUid && linked.pdfPath === context.pdfPath &&
+          linked.pdfVersion === context.pdfVersion;
+      });
+      if (candidates.length !== 1) {
+        return new Notice(candidates.length
+          ? text("找到多份匹配的精读，请从论文主页打开。", "Multiple matching analyses. Open one from the paper hub.")
+          : text("尚未找到精读正文。请在 Zotero 控制中心选择“立即精读”，或导入已复制的回复。",
+            "No analysis found. Start reading in the Zotero control center or import a copied reply."));
+      }
+      // Open the verified file directly. A missing link must never create an empty analysis.
+      await workspace.getLeaf("tab").openFile(candidates[0]);
+    } catch (error) {
+      new Notice(String(error.message || error));
     }
   }
 
@@ -3371,22 +3402,28 @@ class PaperFlowControlCenterView extends ItemView {
     const body = this.section(
       grid,
       text("分析", "ANALYSIS"),
-      text("分析已有论文", "Analyze an imported paper"),
+      text("精读与追问", "Analysis and follow-ups"),
       text(
-        "打开论文或 PDF，复制提示词到 Zotero 的 GPT Pro。在 GPT Pro 中用对应网页服务分析并复制回复，即可导入。继续追问后，同一按钮可保存讨论并补入对应章节。",
-        "Open a paper or PDF and copy its prompt to Zotero GPT Pro. Run the selected web service in GPT Pro, then copy and import its reply. Use the same button to save later discussion in the relevant section."
+        "打开论文主页或 PDF 查看精读。立即精读、继续追问和队列管理请在 Zotero 控制中心操作。",
+        "Open a paper hub or PDF to read its analysis. Start a reading, ask follow-up questions and manage the queue in the Zotero control center."
       ),
       "paperflow-card-blue"
     );
-    this.selectInput(body, "webProvider", text("GPT Pro 网页服务", "GPT Pro web service"), WEB_ANALYSIS_PROVIDERS);
     const handoff = this.buttonRow(body);
-    const prepare = handoff.createEl("button", { cls: "paperflow-action",
-      text: text("复制当前论文的 GPT Pro 提示词", "Copy GPT Pro prompt for current paper") });
-    prepare.addEventListener("click", () => this.plugin.copyWebPrompt(this.control().webProvider));
-    const paste = handoff.createEl("button", { cls: "paperflow-action primary",
+    const view = handoff.createEl("button", { cls: "paperflow-action primary",
+      text: text("查看精读", "View analysis") });
+    view.addEventListener("click", () => this.plugin.openCurrentReading());
+    const paste = handoff.createEl("button", { cls: "paperflow-action",
       text: text("导入已复制的 GPT Pro 回复", "Import copied GPT Pro reply") });
     paste.addEventListener("click", () => this.plugin.importCopiedWebResult());
-    const receive = handoff.createEl("button", { cls: "paperflow-action",
+    const manual = body.createEl("details");
+    manual.createEl("summary", { text: text("手动复制与文件导入", "Manual prompts and file import") });
+    this.selectInput(manual, "webProvider", text("GPT Pro 网页服务", "GPT Pro web service"), WEB_ANALYSIS_PROVIDERS);
+    const manualActions = this.buttonRow(manual);
+    const prepare = manualActions.createEl("button", { cls: "paperflow-action",
+      text: text("复制当前论文的 GPT Pro 提示词", "Copy GPT Pro prompt for current paper") });
+    prepare.addEventListener("click", () => this.plugin.copyWebPrompt(this.control().webProvider));
+    const receive = manualActions.createEl("button", { cls: "paperflow-action",
       text: text("导入 JSON 文件", "Import JSON file") });
     receive.addEventListener("click", () => this.plugin.pickWebResult());
     const web = body.createEl("details");

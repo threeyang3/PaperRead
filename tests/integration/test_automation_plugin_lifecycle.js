@@ -964,6 +964,36 @@ async function main() {
   const prepareButton = view.contentEl.findByTag("button").find(button => /复制当前论文|Copy GPT Pro prompt/.test(button.text));
   const initialFile = plugin.app.workspace.getActiveFile;
   const initialCache = plugin.app.metadataCache;
+  const viewAnalysis = view.contentEl.findByTag("button").find(button => /查看精读|View analysis/.test(button.text));
+  const analysisCommand = registeredCommands.find(command => command.id === "open-current-reading");
+  const analysisFile = { path: "Custom/reading.md", extension: "md" };
+  const hubFile = { path: "Custom/paper.md", extension: "md" };
+  const existingFiles = [hubFile];
+  const filesOpened = [];
+  const initialVault = plugin.app.vault;
+  const initialLeaf = plugin.app.workspace.getLeaf;
+  const analysisData = { type: "paper-ai-analysis", paper_uid: uid, paper_hub: hubFile.path };
+  plugin.app.workspace.getActiveFile = () => hubFile;
+  plugin.app.workspace.getLeaf = () => ({ openFile: async file => filesOpened.push(file) });
+  plugin.app.vault = {
+    getMarkdownFiles: () => existingFiles,
+    getAbstractFileByPath: relative => existingFiles.find(file => file.path === relative),
+  };
+  plugin.app.metadataCache = { getFileCache: file => ({ frontmatter: file === hubFile
+    ? { type: "paper", paper_uid: uid, paper_pdf_path: "Custom/current.pdf" } : analysisData }) };
+  await viewAnalysis.listeners.click();
+  assert.deepEqual(filesOpened, [], "opening a missing analysis never creates a blank file");
+  existingFiles.push(analysisFile);
+  await analysisCommand.callback();
+  assert.deepEqual(filesOpened, [analysisFile]);
+  analysisData.paper_uid = "arxiv:other";
+  await viewAnalysis.listeners.click();
+  analysisData.paper_uid = uid;
+  existingFiles.push({ path: "Custom/ambiguous.md", extension: "md" });
+  await viewAnalysis.listeners.click();
+  assert.deepEqual(filesOpened, [analysisFile], "do not guess between mismatched or ambiguous analyses");
+  plugin.app.workspace.getLeaf = initialLeaf;
+  plugin.app.vault = initialVault;
   plugin.app.workspace.getActiveFile = () => ({ extension: "md" });
   plugin.app.metadataCache = { getFileCache: () => ({ frontmatter: {
     type: "paper", paper_uid: uid, paper_pdf_path: "example.pdf"

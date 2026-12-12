@@ -87,7 +87,7 @@ def _web_prompt(
         identity["producer"] = "gpt-pro"
     prompt = "\n\n".join(
         [
-            protocol_resource("prompts/readpaper-web-exchange-v6.md").read_text(encoding="utf-8"),
+            protocol_resource("prompts/readpaper-web-exchange-v7.md").read_text(encoding="utf-8"),
             "Fixed envelope fields:\n" + json.dumps(identity, ensure_ascii=False, indent=2),
             "Paper metadata:\n" + metadata.model_dump_json(indent=2),
             "Instructions for the analysis field only (no fences inside the object):\n"

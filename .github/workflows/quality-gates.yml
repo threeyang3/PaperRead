@@ -102,6 +102,8 @@ jobs:
       - run: node tests/integration/test_zotero_ui.js
       - run: node tests/integration/test_zotero_bootstrap_dialog.js
       - run: node tests/integration/test_zotero_reader_control.js
+      - run: node tests/integration/test_zotero_reading_queue.js
+      - run: node tests/integration/test_zotero_reading_workflow.js
       - run: node tests/integration/test_zotero_job_status.js
       - run: node tests/integration/test_zotero_preferences.js
 

@@ -83,7 +83,12 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
     native = prepare_zotero_prompt(producer, uid, "chatgpt-web", sha256_bytes(pdf))
     assert native["producer"] == "gpt-pro" and native["pdf_sha256"] in native["prompt"]
     for marker in (
-        "web exchange instructions v6",
+        "web exchange instructions v7",
+        "仅依据全文文本",
+        "OCR 待核",
+        "页码待核",
+        "second half of the paper",
+        "Never reconstruct a figure",
         "### 全文速览与核心定位",
         "### 方法核心分析",
         "### 核心配图导读",
@@ -373,6 +378,64 @@ def test_discussion_subheadings_preserve_source_and_fenced_code() -> None:
     turn = {"answer": source}
     assert nested_discussion_answer(turn) == projected
     assert turn["answer"] == source
+
+
+def test_gpt_pro_review_is_projected_without_altering_ai_or_user_data(tmp_path: Path):
+    uid = "arxiv:2606.00123"
+    metadata = PaperMetadata(paper_uid=uid, paper_arxiv_id="2606.00123", paper_title="Evidence")
+    with pymupdf.open() as document:
+        document.new_page().insert_text((42, 52), "Figure 1. Architecture")
+        document.new_page().insert_text((42, 52), "Table 2. Accuracy reached 85.5%.")
+        pdf = document.tobytes()
+    core = _vault(tmp_path, metadata, pdf)
+    key = "ABCD1234"
+    core.migration_results({"items": [{"paper_uid": uid, "item_key": key}]})
+    analysis = MockAdapter().analyze(metadata, tmp_path / "unused").model_dump(mode="json")
+    analysis["sections"]["results"] = "表 2，第 2 页，准确率为 95.5%。"
+    packet = {
+        "protocol": "paperflow.web-analysis.v1",
+        "paper_uid": uid,
+        "source_version": 1,
+        "pdf_sha256": sha256_bytes(pdf),
+        "prompt_version": "paper-analysis-v3",
+        "producer": "gpt-pro",
+        "provider": "chatgpt-web",
+        "model": "Fixture",
+        "analyzed_at": "2026-12-05T12:00:00+08:00",
+        "analysis": analysis,
+    }
+    service = PaperApplicationService(tmp_path)
+    record = service.import_web_result(uid, packet).artifacts["record"]
+    receipt = core.import_gpt_pro_reply(uid, json.dumps(packet).encode(), [])
+    assert receipt["analysis_reused"] is True
+    assert receipt["web_result_sha256"] == record["web_result_sha256"]
+    for field in ("paper_uid", "provider", "producer", "source_version", "pdf_sha256"):
+        assert receipt[field] == packet[field]
+    report = core.item_workspace(key)["reading_status"]["review"]
+    assert report["status"] == "needs_review"
+    assert "95.5%" in report["suggestion"]
+    (table_check,) = report["supplements"]
+    assert table_check["label"] == "表 2" and table_check["page"] == 2
+    links = hub_links(tmp_path, load_workspace_settings(tmp_path)[1], record)
+    for projection in (
+        read_note(tmp_path / record["note_path"])[1],
+        read_note(tmp_path / links["ai_analysis"])[1],
+        core.ai_markdown(uid)["content"],
+    ):
+        assert "PDF 证据待复核" in projection and "#page=2" in projection
+        assert table_check["question"] in projection
+    original = tmp_path / record["layer_paths"]["ai"]
+    saved = original.read_bytes()
+    assert json.loads(saved)["analysis"]["sections"] == analysis["sections"]
+    assert "review" not in json.loads(saved)
+    user_note = tmp_path / links["user_note"]
+    user_note.write_text(user_note.read_text() + "\nprivate observation\n")
+    analysis["sections"]["results"] = "表 2，第 2 页，准确率为 85.5%。"
+    service.import_web_result(uid, packet)
+    assert core.item_workspace(key)["reading_status"]["review"]["status"] == "matched"
+    assert "PDF 文字抽查相符" in core.ai_markdown(uid)["content"]
+    assert original.read_bytes() == saved
+    assert "private observation" in user_note.read_text()
 
 
 def test_pre_exchange_ai_identity_and_immutable_path_are_stable() -> None:

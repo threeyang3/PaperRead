@@ -49,6 +49,7 @@ def test_archives_have_product_resources_and_no_current_vault_data(release_dist:
         assert "paperflow/cli.py" in wheel_names
         assert "paperflow/resources/prompts/readpaper-web-exchange-v5.md" in wheel_names
         assert "paperflow/resources/prompts/readpaper-web-exchange-v6.md" in wheel_names
+        assert "paperflow/resources/prompts/readpaper-web-exchange-v7.md" in wheel_names
         assert "paperflow/resources/schemas/raw-paper.schema.json" in wheel_names
         assert "paperflow/resources/taxonomy/arxiv-query-profiles.yaml" in wheel_names
         assert "paperflow/resources/integrations/obsidian-form-flow/integration.json" in wheel_names

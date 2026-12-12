@@ -267,6 +267,202 @@ async function main() {
   assert.equal(overview.analysis.textContent, "—");
   panel.close();
   assert.ok(!tick && !timeout);
+
+  // Exercise explicit disclosure, selection guards and the local reading queue
+  // with in-memory actions. No PDF, clipboard, browser or account is involved.
+  const calls = [];
+  const queue = {
+    mode: "off", paused: false, canSend: true,
+    jobs: ["queued", "waiting", "review", "retrying", "failed", "done"].map(status => ({
+      id: status, status, uid: "paper-" + status, provider: "chatgpt-web",
+    })),
+  };
+  let finishView;
+  let upgrade = false, switched = 0;
+  const reading = new controlSandbox.PaperFlowControlCenter({ getMainWindow: () => win }, {
+    reader, actions: {
+      gptProvider: () => "chatgpt-web",
+      readingQueue: async () => JSON.parse(JSON.stringify(queue)),
+      startReading(payload) { calls.push(["start", payload]); return { message: "已加入队列" }; },
+      viewReading() { return new Promise(resolve => { finishView = resolve; }); },
+      continueReading(payload) { calls.push(["follow", payload]); },
+      openReviewPage(payload) { calls.push(["page", payload]); },
+      copySupplement(payload) { calls.push(["supplement", payload]); },
+      newPaperVersion() { return upgrade ? { previous: 1, version: 2 } : null; },
+      async prepareVersionChange() {
+        return { previous: 1, version: 2, hash: "ab".repeat(6), apply() {
+          switched++;
+          upgrade = false;
+          return "已切换到 v2";
+        }};
+      },
+      openObsidian(payload) { calls.push(["obsidian", payload]); },
+      prepareGptPro(provider) { calls.push(["copy", provider]); return "已复制"; },
+      setReadingMode(payload) { calls.push(["mode", payload]); queue.mode = payload.mode; },
+      manageReadingQueue(payload) {
+        calls.push(["queue", payload]);
+        if (["pause", "resume"].includes(payload.action)) queue.paused = payload.action === "pause";
+      },
+    },
+  });
+  const find = label => elements.filter(el => el.textContent === label).at(-1);
+  const click = async node => {
+    now += 100;
+    assert.ok(node && !node.hidden && !node.disabled, node?.textContent);
+    await node.handlers.click();
+    await new Promise(setImmediate);
+  };
+  selectionItems = [selected];
+  Object.assign(statusA, { analysis_status: "pending", discussion_count: 0, handoff_prepared: false });
+  assert.ok(reading.open());
+  reading.root.isConnected = true;
+  await reading.showAnalysis({ start: true });
+  assert.deepEqual(calls, []);
+  assert.ok(elements.some(el => el.textContent?.includes("PDF 全文文本") &&
+    el.textContent.includes("ChatGPT") && el.textContent.includes("仅限本篇")));
+  selectionItems = [other];
+  await click(find("确认发送到 ChatGPT"));
+  assert.deepEqual(calls, [], "an earlier consent cannot apply to the newly selected paper");
+  selectionItems = [selected];
+  await reading.refresh();
+  await click(reading._primary.start);
+  await click(find("确认发送到 ChatGPT"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].itemKey, selected.key);
+  assert.equal(calls[0][1].reanalyze, false);
+  assert.equal(calls[0][1].confirmed, true);
+  assert.equal(reading.replyStatus.textContent, "已加入队列");
+  queue.jobs.unshift({ id: "this", itemKey: selected.key, libraryID: selected.libraryID,
+    uid: "paper-new", status: "failed", reason: "请先核对侧栏草稿", provider: "chatgpt-web" });
+  await reading.refreshQueue();
+  assert.match(reading._progress.automatic.textContent, /请先核对侧栏草稿/);
+  assert.equal(reading._primary.start.disabled, true);
+  Object.assign(queue.jobs[0], { status: "downloading", reason: "", step: 1, progress: "等待 PDF 下载" });
+  await reading.refreshQueue();
+  assert.match(reading._progress.automatic.textContent, /等待 PDF 下载/);
+  assert.equal(reading._progress.steps.hidden, false);
+  assert.equal(find("核对 PDF")["aria-current"], "step");
+  queue.jobs.shift();
+  await reading.refreshQueue();
+  assert.equal(reading._progress.steps.hidden, true);
+  assert.equal(reading._primary.start.disabled, false);
+  statusA.analysis_status = "complete";
+  statusA.review = {
+    status: "needs_review", page_count: 8, pages: [3],
+    issues: [{ page: 3, message: "请核对单位" }, { page: 20, message: "页码超出范围" }],
+    suggestion: "回看原文图注。",
+    supplements: [{ label: "图 2", page: 5, question: "横轴代表什么？" }],
+  };
+  await reading.refresh();
+  assert.ok(reading._primary.start.hidden && !reading._primary.view.hidden);
+  assert.ok(find("回看原文图注。"));
+  assert.equal(find("打开第 20 页"), undefined);
+  await click(find("打开第 3 页"));
+  assert.equal(calls.at(-1)[1].page, 3);
+  await click(find("对照第 5 页"));
+  assert.equal(calls.at(-1)[1].page, 5);
+  await click(find("复制补充问题"));
+  assert.equal(calls.at(-1)[0], "supplement");
+  assert.equal(calls.at(-1)[1].question, "横轴代表什么？");
+  const preview = click(reading._primary.view);
+  await new Promise(setImmediate);
+  assert.ok(reading._readingActions.disabled, "all reading actions stay locked until the current action settles");
+  await reading.refresh();
+  assert.ok(reading._readingActions.disabled);
+  finishView({ filename: "test.md", content: "---\ntype: paper-ai-analysis\npaper_uid: fixture\n---\n\n<script>not HTML</script>" });
+  await preview;
+  assert.equal(reading._readingActions.disabled, false);
+  assert.equal(reading._preview.body.textContent, "<script>not HTML</script>");
+  assert.match(reading._preview.properties.textContent, /paper_uid: fixture/);
+  assert.ok(!reading._preview.source.open && !reading._preview.source.hidden);
+  assert.equal(reading._preview.box.hidden, false);
+  await click(find("在 Obsidian 打开"));
+  assert.equal(calls.at(-1)[0], "obsidian");
+  await click(reading._primary.follow);
+  assert.equal(calls.at(-1)[0], "follow");
+  await click(reading._primary.reanalyze);
+  assert.equal(calls.at(-1)[0], "follow");
+  await click(find("确认重新分析"));
+  assert.equal(calls.at(-1)[1].reanalyze, true);
+  upgrade = true;
+  await reading.showAnalysis({ start: true });
+  assert.ok(find("核对新版 v2") && reading._primary.reanalyze.hidden);
+  assert.equal(switched, 0);
+  selectionItems = [other];
+  await click(find("确认切换版本"));
+  assert.equal(switched, 0);
+  selectionItems = [selected];
+  await reading.refresh();
+  await click(reading._primary.upgrade);
+  await click(find("确认切换版本"));
+  assert.equal(switched, 1);
+  assert.ok(reading._primary.upgrade.hidden);
+  statusA.version_comparison = { previous_version: 1, source_version: 2, previous_note_path: "older.md",
+    changes: [{label: "结果", status: "changed", before: "85%", after: "90%", after_page: 3, source: "pdf"}] };
+  await reading.refresh();
+  assert.ok(find("版本变化 · v1 → v2") && find("结果 · 有变化 · 原文摘录") && find("v2 · 第 3 页　90%"));
+  await click(find("在 Obsidian 查看上一版"));
+  assert.equal(calls.at(-1)[1].previous, true);
+  const oldPreview = click(reading._primary.view);
+  await new Promise(setImmediate);
+  selectionItems = [other];
+  await reading.refresh();
+  finishView({ content: "stale preview" });
+  await oldPreview;
+  assert.equal(reading._preview.body.textContent, "");
+  assert.equal(reading._preview.properties.textContent, "");
+  assert.equal(reading._preview.box.open, false);
+  assert.ok(reading._preview.box.hidden && reading._progress.review.hidden);
+  reading._activateTab("queue");
+  await new Promise(setImmediate);
+  const controls = reading._queue;
+  assert.equal(controls.mode.value, "off");
+  controls.mode.value = "first-open";
+  await click(controls.apply);
+  assert.equal(queue.mode, "off");
+  assert.ok(elements.some(el => el.textContent?.includes("个人文库") &&
+    el.textContent.includes("唯一") && el.textContent.includes("不会扫描旧库")));
+  await click(find("确认开启自动精读"));
+  assert.equal(queue.mode, "first-open");
+  assert.equal(calls.at(-1)[1].confirmed, true);
+  controls.mode.value = "favorite";
+  await click(controls.apply);
+  assert.equal(queue.mode, "first-open");
+  await click(find("确认开启自动精读"));
+  assert.equal(queue.mode, "favorite");
+  controls.mode.value = "off";
+  await click(controls.apply);
+  assert.equal(queue.mode, "off");
+  await click(controls.pause);
+  assert.equal(queue.paused, true);
+  await click(controls.pause);
+  assert.equal(queue.paused, false);
+  await click(find("优先处理"));
+  assert.equal(calls.at(-1)[1].action, "prioritize");
+  await click(find("重新核对回复"));
+  assert.equal(calls.at(-1)[1].id, "review");
+  await click(find("重试"));
+  assert.equal(calls.at(-1)[1].id, "review", "retry can resend and needs confirmation");
+  await click(find("确认重试"));
+  assert.equal(calls.at(-1)[1].id, "failed");
+  await click(find("停止跟踪"));
+  assert.equal(calls.at(-1)[1].id, "failed", "stopping a pending reply can unblock the next send");
+  await click(find("确认停止跟踪"));
+  assert.equal(calls.at(-1)[1].action, "cancel");
+  queue.canSend = false;
+  await reading.refreshQueue();
+  controls.mode.value = "favorite";
+  await click(controls.apply);
+  assert.equal(queue.mode, "off");
+  assert.match(controls.status.textContent, /手动复制/);
+  reading._activateTab("analysis");
+  reading._provider.value = "gemini-web";
+  await click(reading._primary.reanalyze);
+  await click(find("复制精读提示词"));
+  assert.deepEqual(calls.at(-1), ["copy", "gemini-web"]);
+  reading.close();
+  assert.ok(!tick && !timeout);
+
   reader.state = {paper_uid: "legacy", analysis: {status: "analysis-unavailable"}};
   assert.equal(reader.readingSummary().analysis, "分析不可读");
   assert.match(reader.readingSummary().publication, /未知/);
