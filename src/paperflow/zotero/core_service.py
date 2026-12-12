@@ -1280,14 +1280,17 @@ class PaperFlowCoreService:
     def item_status(self, item_key: str) -> dict[str, Any]:
         if not item_key or len(item_key) > 80 or not item_key.replace("-", "").isalnum():
             raise ValueError("invalid Zotero item key")
+        # Older Core builds can silently reassign a UID when a different
+        # item key is unlinked. Advertise the two-way check independently of version.
+        status = {"ok": True, "item_key": item_key, "mapping_identity_guard": True}
         value = self._mapping_for_item(item_key)
         if value is not None:
             analysis = self._analysis_summary(str(value["paper_uid"])) if value.get("paper_uid") else {}
-            return {"ok": True, "item_key": item_key, "linked": True, "mapping": value,
+            return {**status, "linked": True, "mapping": value,
                     "analysis_status": analysis.get("status", "not-analyzed"),
                     "analysis_provider": analysis.get("provider", ""),
                     "analysis_model": analysis.get("model", "")}
-        return {"ok": True, "item_key": item_key, "linked": False, "status": "unlinked"}
+        return {**status, "linked": False, "status": "unlinked"}
 
     def _mapping_for_item(self, item_key: str) -> dict[str, Any] | None:
         return mapping_for_item(self.root, item_key, read_only=True)

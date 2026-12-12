@@ -29,7 +29,7 @@ from paperflow.feed import (
     sync_feed,
     validate_feed,
 )
-from paperflow.feed.git_ops import normalize_github_repository_url
+from paperflow.feed.git_ops import _git, normalize_github_repository_url
 from paperflow.feed.subscriber import _acquire, _download_linked_pdf
 from paperflow.community.publisher import build_outbox, build_pr_tree, immutable_snapshot
 from paperflow.zotero.standalone_sync import sync_core_feed
@@ -515,6 +515,59 @@ def test_unattended_publish_checks_actual_git_destination_before_build(tmp_path:
     assert not (feed / "feed.yaml").exists()
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git not installed")
+@pytest.mark.parametrize("history", ["unborn", "aligned", "private", "missing-remote", "intervening"])
+def test_auto_push_checks_history_even_when_the_tree_is_clean(tmp_path: Path, history: str):
+    publisher, _ = _workspace(tmp_path)
+    settings = _settings()
+    settings.publishing.repository_url = "https://github.com/example/paper-feed"
+    feed = publisher / ".paperflow/publish/feed"
+    init_feed_repository(feed, remote_url=settings.publishing.repository_url)
+    remote = ""
+    if history != "unborn":
+        auto_publish_feed(publisher, settings, push=False, confirmed_automation=True)
+        remote = _git(feed, "rev-parse", "HEAD").stdout.strip()
+        settings.publishing.name = "Changed Feed"
+
+    def private_history():
+        private = feed / "private.md"
+        private.write_text("private notes", encoding="utf-8")
+        _git(feed, "add", private.name)
+        _git(feed, "commit", "-m", "local only")
+        _git(feed, "rm", private.name)
+        _git(feed, "commit", "-m", "remove local notes")
+        assert not _git(feed, "status", "--porcelain").stdout
+
+    if history in {"private", "missing-remote"}:
+        private_history()
+        if history == "missing-remote":
+            remote = ""
+    pushes = []
+
+    def offline_git(path, *args, **kwargs):
+        if args[0] == "ls-remote":
+            assert args == ("ls-remote", "--refs", "origin", "refs/heads/main")
+            if history == "intervening":
+                private_history()
+            output = f"{remote}\trefs/heads/main\n" if remote else ""
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+        if args[0] == "push":
+            pushes.append(args[-1])
+            return subprocess.CompletedProcess(args, 0)
+        return _git(path, *args, **kwargs)
+
+    with patch("paperflow.feed.automation._git", side_effect=offline_git):
+        if history in {"unborn", "aligned"}:
+            result = auto_publish_feed(publisher, settings, push=True, confirmed_automation=True)
+            assert result["pushed"]
+            tip = _git(feed, "rev-parse", "HEAD").stdout.strip()
+            assert pushes == [f"{tip}:refs/heads/main"]
+        else:
+            with pytest.raises(ValueError, match="Feed history"):
+                auto_publish_feed(publisher, settings, push=True, confirmed_automation=True)
+            assert not pushes
+
+
 def test_privacy_scan_blocks_paths_secrets_user_notes_and_pdf(tmp_path: Path) -> None:
     feed = tmp_path / "unsafe"
     feed.mkdir()
@@ -704,6 +757,57 @@ def test_feed_render_matches_analysis_to_the_raw_version_hash(tmp_path: Path) ->
         assert f"paper_arxiv_version: {version}" in text
         assert (analysis_id in text) is (version == 1)
         assert ("Public analysis" in text) is (version == 1)
+
+
+@pytest.mark.parametrize(
+    "conflict", ["other-uid", "newer", "local", "renamed", "other-sidecar", "stale-derived"]
+)
+def test_feed_render_keeps_local_paper_identity_and_revision(tmp_path: Path, conflict: str):
+    from paperflow.obsidian.frontmatter import write_note
+
+    publisher, _ = _workspace(tmp_path)
+    feed = tmp_path / "feed"
+    build_feed(publisher, _settings(), feed)
+    subscriber = tmp_path / "subscriber"
+    init_workspace(subscriber)
+    _, settings = load_workspace_settings(subscriber)
+    install_workspace_resources(subscriber, settings)
+    note = subscriber / "10 Papers/Unclassified/Safe-public-paper-2607.00001.md"
+    uid = "arxiv:2607.00001"
+    data = subscriber / ".paperflow/data"
+    user = data / "user/2607.00001.yaml"
+    if conflict == "other-sidecar":
+        user.write_text(UserPaperRecord(paper_uid="other", user={"user_rating": 4}).model_dump_json())
+    elif conflict == "renamed":
+        (data / "papers").mkdir(exist_ok=True)
+        (data / "papers/arxiv_2607.00001.json").write_text(json.dumps({
+            "paper_uid": uid, "paper_arxiv_version": 2, "note_path": "10 Papers/renamed.md",
+        }))
+    elif conflict == "stale-derived":
+        (data / "derived/2607.00001.json").write_text(json.dumps({
+            "paper_uid": uid, "derived": {
+                "paper_pdf_path": "local/v2.pdf", "system_content_hash": "wrong-version",
+            },
+        }))
+    else:
+        write_note(note, {
+            "paper_uid": "other" if conflict == "other-uid" else uid,
+            "paper_arxiv_version": 2 if conflict == "newer" else 1,
+            "system_import_method": "zotero" if conflict == "local" else "feed:test-feed",
+        }, "<!-- USER_NOTES_START -->private<!-- USER_NOTES_END -->")
+    before = {p: p.read_bytes() if p.exists() else None for p in (note, user)}
+
+    result = sync_feed(subscriber, url=str(feed), name="versions", auto_render_notes=True)
+
+    assert result["created"] == 2
+    if conflict == "stale-derived":
+        assert result["rendered_notes"] == 1
+        text = note.read_text(encoding="utf-8")
+        assert "Public analysis" in text
+        assert "wrong-version" not in text and "local/v2.pdf" not in text
+    else:
+        assert result["rendered_notes"] == 0
+        assert {p: p.read_bytes() if p.exists() else None for p in before} == before
 
 
 @pytest.mark.parametrize("synchronize", [sync_feed, sync_core_feed])

@@ -436,7 +436,9 @@ class PaperFlowControlCenter {
     if (typeof win.addEventListener === "function") {
       this._onKeyDown = (event) => {
         if (event.key === "Escape" && this.root && !this.root.hidden) {
-          this.close();
+          // Like the close button, keep an in-flight action or a pending
+          // clipboard confirmation alive until it is saved or cancelled.
+          this._hide();
         }
       };
       win.addEventListener("keydown", this._onKeyDown);

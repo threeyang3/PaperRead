@@ -2096,6 +2096,15 @@ class PaperFlowAutomationPlugin extends Plugin {
           ["-m", "paperflow.cli", ...argumentsList]
         );
         if (this.unloading) return result;
+        // The plugin and Vault CLI can be upgraded separately. Only retry
+        // when the older CLI rejected the flag before invoking the command.
+        if (argumentsList[0] === "readpaper" && argumentsList.at(-1) === "--summary" &&
+            result.code === 2 && /(?:No such option:|unrecognized arguments:)\s+--summary\b/i.test(result.stderr || "")) {
+          result = await this.spawnPaperFlow(
+            python, source, root, ["-m", "paperflow.cli", ...argumentsList.slice(0, -1)]
+          );
+          if (this.unloading) return result;
+        }
         const detail = (result.stdout || result.stderr || "").trim();
         if (detail) output.push(detail);
         if (result.code !== 0) break;

@@ -108,12 +108,16 @@ async function main() {
   let resumes = 0;
   const requested = [];
   let selection = selected;
-  const replyControl = new controlSandbox.PaperFlowControlCenter({getMainWindow: () => ({document: docMock})}, {
+  const replyWindow = {
+    document: docMock, addEventListener(name, listener) { this[name] = listener; },
+  };
+  const replyControl = new controlSandbox.PaperFlowControlCenter({getMainWindow: () => replyWindow}, {
     reader: { selectedItem: () => selection, refresh: key => requested.push(key) },
     actions: {saveCopiedReply: async () => ({message: "待确认", label: "按回包来源保存",
       resume: async () => { resumes++; return {message: "已保存"}; }})}
   });
   assert.ok(replyControl.open());
+  replyControl.root.isConnected = true;
   await new Promise(setImmediate);
   assert.deepEqual(requested, [selected.key]);
   selection = null;
@@ -128,6 +132,9 @@ async function main() {
   const accept = elements.find(node => node.textContent === "按回包来源保存");
   assert.ok(saveButton.hidden && !accept.hidden && !dismiss.hidden);
   assert.equal(status.textContent, "待确认");
+  replyWindow.keydown({key: "Escape"});
+  assert.ok(replyControl.root.hidden);
+  assert.ok(replyControl.open());
   await replyControl.showAnalysis({prepare: true});
   assert.match(status.textContent, /待确认的回复/);
   assert.ok(!accept.hidden && !dismiss.hidden);
@@ -237,6 +244,8 @@ async function main() {
   const select = elements.filter(node => node.tag === "select").at(-1);
   select.value = "gemini-web";
   const direct = panel.showAnalysis({prepare: true});
+  panel._hide();
+  panel.open();
   await panel.showAnalysis({prepare: true});
   assert.deepEqual(prepared, ["deepseek-web"], "quick action uses the connected service exactly once");
   finishPrepare("提示词已复制，请上传 PDF 后发送。");

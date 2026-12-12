@@ -223,14 +223,14 @@ def sync_feed(
                 versions = Counter(item["paper_uid"] for item in paper_items)
                 for item, raw_path in zip(paper_items, raw_paths, strict=True):
                     uid = item["paper_uid"]
-                    _render_local_note(
+                    rendered = _render_local_note(
                         workspace,
                         raw_path,
                         feed_id=str(feed["feed_id"]),
                         analyses=analyses.get(uid, {}),
                         single_version=versions[uid] == 1,
                     )
-                    rendered_notes += 1
+                    rendered_notes += int(rendered is not None)
         community = {
             "dry_run": dry_run,
             "accepted": 0,
@@ -306,12 +306,13 @@ def _render_local_note(
     feed_id: str,
     analyses: dict[str, Path],
     single_version: bool,
-) -> Path:
+) -> Path | None:
     from paperflow.config import load_config
-    from paperflow.data.compose import compose_record
     from paperflow.data.records import AI_SPECIAL, PublicPaperMetadata
+    from paperflow.data.user_store import load_user_record
+    from paperflow.obsidian.frontmatter import read_note
     from paperflow.obsidian.note_renderer import render_paper
-    from paperflow.paths.service import preview_record_paths
+    from paperflow.paths.service import preview_record_paths, vault_paper_record_path
     from paperflow.pipeline.import_paper import pending_analysis
     from paperflow.workspace import load_workspace_settings
 
@@ -320,6 +321,15 @@ def _render_local_note(
         raw.get("source_id") or raw["paper_uid"], label="source_id"
     )
     version = int(raw.get("source_version") or raw.get("version") or 1)
+    # A renamed local Hub can still share an AI note with this projection.
+    local = vault_paper_record_path(workspace, raw["paper_uid"])
+    if local.is_file():
+        current = json.loads(local.read_text(encoding="utf-8"))
+        if (
+            current.get("paper_uid") != raw["paper_uid"]
+            or int(current.get("paper_arxiv_version") or 1) > version
+        ):
+            return None
     # A Feed provides bibliographic fields and analysis, never local User or Derived data.
     raw["metadata"] = {
         key: value for key, value in raw["metadata"].items() if key in PublicPaperMetadata.model_fields
@@ -347,7 +357,13 @@ def _render_local_note(
         )
         record["ai_analyzed_at"] = selected_analysis.get("created_at", "")
     cfg = load_config(workspace)
-    record = compose_record(workspace, raw, overlay=record)
+    # Local Derived files are keyed by paper, not revision. Composing them here
+    # can attach a different version's PDF, figures and hash to this analysis.
+    user = load_user_record(workspace, record)
+    if user:
+        if user.paper_uid != raw["paper_uid"]:
+            return None
+        record.update({key: value for key, value in user.user.items() if key.startswith("user_")})
     record.setdefault("paper_title", paper_id)
     record.setdefault("paper_authors", [])
     record.setdefault("paper_first_author", "")
@@ -366,7 +382,22 @@ def _render_local_note(
     # imports and the formal path migration.  Hard-coding ``{paper_id}.md``
     # here used to reintroduce ID-only notes after a migration.
     _, settings = load_workspace_settings(workspace)
-    note = workspace / preview_record_paths(workspace, settings, record)["note"]["new_path"]
+    paths = preview_record_paths(workspace, settings, record)
+    note = workspace / paths["note"]["new_path"]
+    # A Feed owns only its own projection. Keep independent local Hubs and
+    # newer revisions even when the configured filename omits the version.
+    if note.is_file():
+        existing, _ = read_note(note)
+        if (
+            existing.get("paper_uid") != raw["paper_uid"]
+            or existing.get("system_import_method") != f"feed:{feed_id}"
+            or int(existing.get("paper_arxiv_version") or 1) > version
+        ):
+            return None
+    for name in ("ai_analysis_note", "user_note"):
+        artifact = workspace / paths[name]["new_path"]
+        if artifact.is_file() and read_note(artifact)[0].get("paper_uid") != raw["paper_uid"]:
+            return None
     if not record.get("paper_pdf_path"):
         year = encode_storage_component_v2(
             raw.get("year") or raw.get("metadata", {}).get("paper_year") or "Unclassified",

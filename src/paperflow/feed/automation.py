@@ -37,6 +37,19 @@ def _pending_feed_paths(feed_root: Path) -> list[str]:
     return sorted(changed)
 
 
+def _verified_push_base(feed_root: Path, ref: str) -> str:
+    """A clean tree can still contain private commits in its local history."""
+    local = _git(feed_root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+    if local.returncode not in (0, 1):
+        raise ValueError("Automatic publishing paused for an unreadable Feed HEAD")
+    base = local.stdout.strip()
+    remote = _git(feed_root, "ls-remote", "--refs", "origin", ref)
+    # An unborn branch can only initialize a branch absent on the remote.
+    if remote.stdout.splitlines() != ([f"{base}\t{ref}"] if base else []):
+        raise ValueError("Automatic publishing paused until local and remote Feed history match")
+    return base
+
+
 def auto_publish_feed(
     root: Path,
     settings: WorkspaceSettings,
@@ -63,14 +76,16 @@ def auto_publish_feed(
             "Feed origin does not match the configured publishing repository"
         )
 
+    ref = f"refs/heads/{publishing.branch}"
     branch = _git(feed_root, "symbolic-ref", "--quiet", "HEAD", check=False)
-    if branch.returncode or branch.stdout.strip() != f"refs/heads/{publishing.branch}":
+    if branch.returncode or branch.stdout.strip() != ref:
         raise ValueError("Automatic publishing paused for a different or detached branch")
     destinations = _git(feed_root, "remote", "get-url", "--push", "--all", "origin")
     if destinations.stdout.splitlines() != [expected]:
         raise ValueError("Automatic publishing paused for an unexpected push destination")
     if _pending_feed_paths(feed_root):
         raise ValueError("Automatic publishing paused until local Feed edits are reviewed")
+    base = _verified_push_base(feed_root, ref) if push else ""
     build = build_feed(root, settings, feed_root)
     validation = validate_feed(feed_root)
     findings = scan_feed(feed_root)
@@ -110,7 +125,12 @@ def auto_publish_feed(
     commit = _git(feed_root, "commit", "-m", message, "--only", "--", *changes)
     pushed = False
     if push:
-        _git(feed_root, "push", "origin", f"HEAD:refs/heads/{publishing.branch}")
+        # Never follow HEAD across an intervening local commit or branch change.
+        history = _git(feed_root, "--no-replace-objects", "rev-list", "--parents", "-1", "HEAD")
+        revision, *parents = history.stdout.split()
+        if parents != ([base] if base else []):
+            raise ValueError("Automatic publishing paused because Feed history changed during build")
+        _git(feed_root, "push", "--no-follow-tags", "origin", f"{revision}:{ref}")
         pushed = True
     return {
         "status": "published" if pushed else "committed",

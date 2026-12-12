@@ -457,22 +457,15 @@ async function syncAiMarkdownProjection(itemKey) {
   }
   const paperUid = await api.ensurePaperUid(item);
   if (!paperUid) throw new Error("Zotero item has no resolved paper identity");
-  const rendered = await coreClient.aiMarkdown(paperUid, String(item.key || itemKey));
+  const client = coreClient;
+  const access = await mappingAccess(client, item, paperUid);
+  const rendered = await client.aiMarkdown(paperUid, String(item.key || itemKey));
   if (!rendered?.content) throw new Error("Core did not return AI Markdown");
   const attached = await api.attachAiMarkdown(item, rendered.content, {
     filename: rendered.filename,
     sha256: rendered.content_sha256,
   });
-  const snapshot = await api.migrationSnapshot([item], "PaperFlow");
-  const migration = await coreClient.migrationResults(snapshot);
-  if (!(migration.mappings || []).length) {
-    const rejected = (migration.rejected || []).find(
-      (value) => value?.paper_uid === paperUid
-    );
-    throw new Error(
-      `Core rejected the post-projection mapping${rejected?.reason ? `: ${rejected.reason}` : ""}`
-    );
-  }
+  const migration = await syncItemMapping(api, item, client, paperUid, { access });
   return { attached, migration, paperUid };
 }
 
@@ -574,27 +567,35 @@ async function syncSelectedAnnotations() {
 // still saving attachments. Re-read the parent on each serialized pass.
 const pendingPaperImports = new Map();
 
-async function readerNeedsMapping(client, item, uid) {
+async function mappingAccess(client, item, uid) {
   const status = await client.itemStatus(item.key);
   if (status?.ok === false || typeof status?.linked !== "boolean" ||
       (status.item_key && status.item_key !== item.key)) {
     throw Error("Core 未确认当前 Zotero 条目的关联状态。");
   }
-  if (!status.linked && !status.mapping) return true;
+  const guarded = status.mapping_identity_guard === true;
+  if (!status.linked && !status.mapping) {
+    // Looking up a new key cannot tell us whether another item owns the UID.
+    if (!guarded) throw Object.assign(Error("请先升级 PaperFlow Core，再自动关联新条目，以免覆盖已有映射。"),
+      { needsCoreUpgrade: true });
+    return { linked: false, guarded };
+  }
   const mapped = status.mapping?.zotero;
-  if (status.mapping?.paper_uid !== uid || mapped?.item_key !== item.key ||
+  if (!status.linked || status.mapping?.paper_uid !== uid || mapped?.item_key !== item.key ||
       (mapped.library_id != null && String(mapped.library_id) !== String(item.libraryID))) {
     throw Error("此 Zotero 条目已关联其他论文或文库，请先核对映射。");
   }
-  return false;
+  return { linked: true, guarded };
 }
 
-async function linkReaderPaper(api, item, client, uid, attachment) {
-  const snapshot = await api.migrationSnapshot([item], "PaperFlow");
+async function syncItemMapping(api, item, client, uid, { access, attachment, collectionName = "PaperFlow" } = {}) {
+  access ??= await mappingAccess(client, item, uid);
+  if (!access.guarded) return null; // Reuse an existing legacy association without rewriting it.
+  const snapshot = await api.migrationSnapshot([item], collectionName);
   const entry = snapshot.items?.[0];
   if (snapshot.items?.length !== 1 || item.deleted || entry?.paper_uid !== uid ||
       entry.item_key !== item.key || entry.library_id !== item.libraryID ||
-      !entry.attachments?.some(file => file.key === attachment.key && file.sha256 === attachment.sha256)) {
+      (attachment && !entry.attachments?.some(file => file.key === attachment.key && file.sha256 === attachment.sha256))) {
     throw Error("论文或 PDF 在关联期间发生变化，请核对后重试。");
   }
   const result = await client.migrationResults(snapshot);
@@ -604,6 +605,7 @@ async function linkReaderPaper(api, item, client, uid, attachment) {
   if (result?.ok === false || result?.mappings?.length !== 1 || result.rejected?.length) {
     throw Error("Core 未确认 Zotero 条目映射。");
   }
+  return result;
 }
 
 async function stageZoteroPaper(api, item, client, preferredID, { linkReader = false } = {}) {
@@ -617,7 +619,8 @@ async function stageZoteroPaper(api, item, client, preferredID, { linkReader = f
     if (previous) await previous.catch(() => {});
     // A pre-existing Reader paper may never have triggered the item notifier.
     // Check under the per-paper queue and only hash all attachments on first link.
-    const needsMapping = linkReader && await readerNeedsMapping(client, item, uid);
+    const access = linkReader ? await mappingAccess(client, item, uid) : null;
+    const needsMapping = access && !access.linked;
     const record = await client.importPaper(snapshot, true);
     if (needsMapping && (record?.status === "manual-review" || (record?.paper_uid && record.paper_uid !== uid))) {
       throw Error("Zotero 与论文库的条目信息有冲突，请核对后再关联。");
@@ -639,7 +642,7 @@ async function stageZoteroPaper(api, item, client, preferredID, { linkReader = f
         throw new Error("Core 未确认 PDF 哈希");
       }
     }
-    if (needsMapping && status !== "manual-review") await linkReaderPaper(api, item, client, uid, attachment);
+    if (needsMapping && status !== "manual-review") await syncItemMapping(api, item, client, uid, { access, attachment });
     return { snapshot, status, sha256, attachmentID: id, sourceVersion: record?.source_version || snapshot.paper_arxiv_version };
   })();
   pendingPaperImports.set(uid, task);
@@ -656,12 +659,12 @@ async function syncPersonalLibraryPaper(itemKey, options) {
     try {
       if (!coreClient) coreClient = configuredCore();
       if (!coreClient) throw new Error("Core 未连接");
-      const result = await stageZoteroPaper(api, item, coreClient);
-      const mapping = await coreClient.migrationResults(await api.migrationSnapshot([item], options.collectionName));
-      if (!mapping.mappings?.length) throw new Error("Core 未确认 Zotero 条目映射");
+      const client = coreClient;
+      const result = await stageZoteroPaper(api, item, client);
+      await syncItemMapping(api, item, client, result.snapshot.paper_uid, { collectionName: options.collectionName });
       return result;
     } catch (error) {
-      if (attempt >= 2) throw error;
+      if (error.needsCoreUpgrade || attempt >= 2) throw error;
       await Zotero.Promise.delay(1000 * (attempt + 1));
     }
   }
@@ -1028,8 +1031,7 @@ async function subscriptionInboxAction({ importPaper = false } = {}) {
     const api = new Api(Zotero);
     const created = await api.createBibliographicItem(selected.paper, "PaperFlow");
     const item = created.item;
-    const snapshot = await api.migrationSnapshot([item], "PaperFlow");
-    await coreClient.migrationResults(snapshot);
+    await syncItemMapping(api, item, coreClient, selected.paper.paper_uid);
     await coreClient.subscriptionDecision({
       paper_uid: selected.paper.paper_uid,
       decision: "imported",
@@ -1116,6 +1118,7 @@ async function syncArchivePapers(client, api, active = () => true) {
     try {
       const old = receipts.papers[uid] || {};
       let item = old.key && await api.findItemByKey(old.key);
+      let access;
       if (item?.deleted) continue;
       if (!item || api.paperUid(item) !== uid || old.pdf !== source.pdf_sha256) {
         const { paper } = await client.getPaper(uid);
@@ -1126,6 +1129,8 @@ async function syncArchivePapers(client, api, active = () => true) {
         archiveWrites.add(uid);
         item = (await api.createBibliographicItem(paper, "PaperFlow")).item;
         if (api.paperUid(item) !== uid) throw new Error("Zotero paper identity differs from archive");
+        access = await mappingAccess(client, item, uid);
+        if (!active()) break;
         await api.attachStoredPdf(item, pdf.bytes, { filename: pdf.filename, sha256: pdf.sha256 });
       }
       const rendered = await client.aiMarkdown(uid, item.key);
@@ -1134,11 +1139,11 @@ async function syncArchivePapers(client, api, active = () => true) {
       }
       if (!active()) break;
       if (old.key === item.key && old.pdf === source.pdf_sha256 && old.markdown === rendered.content_sha256) continue;
+      access ??= await mappingAccess(client, item, uid);
+      if (!active()) break;
       archiveWrites.add(uid);
       await api.attachAiMarkdown(item, rendered.content, { filename: rendered.filename, sha256: rendered.content_sha256 });
-      const snapshot = await api.migrationSnapshot([item], "PaperFlow");
-      const result = await client.migrationResults(snapshot);
-      if (result.mappings?.length !== 1 || result.rejected?.length) throw new Error("Core rejected paper mapping");
+      await syncItemMapping(api, item, client, uid, { access });
       receipts.papers[uid] = { key: item.key, pdf: source.pdf_sha256, markdown: rendered.content_sha256 };
       prefSet(pref, JSON.stringify(receipts));
     } catch (error) {
@@ -1326,17 +1331,7 @@ async function importPaperFromCore() {
       filename: downloaded.filename,
       sha256: downloaded.sha256,
     });
-    const snapshot = await api.migrationSnapshot([created.item], "PaperFlow");
-    const migration = await coreClient.migrationResults(snapshot);
-    const mapped = (migration.mappings || []).length > 0;
-    if (!mapped) {
-      const rejected = (migration.rejected || []).find(
-        (value) => value?.paper_uid === paper.paper_uid
-      );
-      throw new Error(
-        `Core 未接受 Zotero mapping${rejected?.reason ? `：${rejected.reason}` : ""}`
-      );
-    }
+    const migration = await syncItemMapping(api, created.item, coreClient, paper.paper_uid);
     const pipeline = await publishZoteroEvent(
       String(created.item?.key || ""),
       {
@@ -1357,7 +1352,7 @@ async function importPaperFromCore() {
     notify(
       `PaperFlow 导入论文：条目${created.status === "created" ? "已创建" : "已复用"}，` +
       `PDF ${attached.status === "up-to-date" ? "已存在" : "已导入"}，` +
-      `映射 ${migration.mappings?.length || 0} 项；` +
+      (migration ? "已同步映射，" : "已沿用现有关联，") +
       `${pipeline?.pipeline?.reuse_analysis ? "已复用既有分析并开始双端呈现" : "分析已进入事件流水线"}。`
     );
   } catch (error) {

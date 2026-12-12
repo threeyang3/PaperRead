@@ -87,8 +87,10 @@ def test_existing_reader_associations_survive_conflicting_and_stale_imports(tmp_
     mapping = tmp_path / result["mappings"][0]
     saved = mapping.read_bytes()
     index_path(tmp_path).write_text("broken", encoding="utf-8")
-    assert service.item_status("PAPER001")["linked"]
-    assert not service.item_status("PAPER002")["linked"]
+    linked = service.item_status("PAPER001")
+    unlinked = service.item_status("PAPER002")
+    assert linked["linked"] and linked["mapping_identity_guard"] is True
+    assert not unlinked["linked"] and unlinked["mapping_identity_guard"] is True
     assert index_path(tmp_path).read_text() == "broken"
     assert not service.migration_results({"items": replacements})["mappings"]
     assert mapping.read_bytes() == saved

@@ -89,7 +89,7 @@ assert.ok(source.includes("PaperFlow：连接 Core"));
 assert.ok(source.includes("PaperFlow：从 Core 导入论文及 PDF"));
 assert.ok(source.includes("scheduleProjectionJob"));
 assert.ok(source.includes("已复用既有分析并开始双端呈现"));
-assert.ok(source.includes("Core 未接受 Zotero mapping"));
+assert.ok(source.includes("Core 未确认 Zotero 条目映射"));
 assert.ok(source.includes("以后 Core 重启会自动续期会话"));
 
 console.log("PaperFlow Zotero native prompt service tests passed");
@@ -328,16 +328,17 @@ async function testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis() {
   vm.runInContext(source, ui);
   const item = { id: 17, key: "PARENT", libraryID: 1, isRegularItem: () => true };
   const paper = { paper_uid: "arxiv:2606.11184" };
-  let attachment, storedHash = "";
+  let attachment, storedHash = "", guarded = true;
   const calls = [];
   ui.loadZoteroApi = () => class {
     getItemById() { return item; }
     inCollection() { throw Error("Import must not depend on collection membership"); }
     paperSnapshot() { return paper; }
     pdfAttachment() { return attachment; }
-    migrationSnapshot() { return { items: [item] }; }
+    migrationSnapshot() { return { items: [{ ...paper, item_key: item.key, library_id: item.libraryID }] }; }
   };
   ui.configuredCore = () => ({
+    itemStatus: () => ({ linked: false, mapping_identity_guard: guarded }),
     importPaper() { calls.push("metadata"); return { pdf_sha256: storedHash }; },
     uploadPdfChunk(uid, bytes, options) {
       assert.equal(uid, paper.paper_uid);
@@ -359,6 +360,9 @@ async function testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis() {
   await Promise.all([sync(), sync()]);
   assert.equal(calls.filter(step => step === "pdf").length, 1);
   assert.equal(calls.filter(step => step === "mapping").length, 3);
+  guarded = false;
+  await assert.rejects(sync, /升级 PaperFlow Core/);
+  assert.equal(calls.filter(step => step === "mapping").length, 3, "a delayed item notification cannot bypass the guard");
 }
 
 Promise.all([testAnalysisQueuesOnlyVerifiedAttachments(), testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis(), testSavedReplyRecovery()]).catch((error) => {
@@ -380,9 +384,10 @@ async function testSilentArchiveFollowup() {
     createBibliographicItem() { calls.push("paper"); return { item }; },
     attachStoredPdf() { calls.push("pdf"); },
     attachAiMarkdown(_item, text) { if (!attachments.includes(text)) attachments.push(text); },
-    migrationSnapshot: () => ({ items: [item] }),
+    migrationSnapshot: () => ({ items: [{ paper_uid: uid, item_key: item.key }] }),
   };
   const client = {
+    itemStatus: () => ({ linked: false, mapping_identity_guard: true }),
     readpaperSync: () => ({ id: "vault", enabled, papers: { [uid]: { pdf_sha256: "pdf" } } }),
     getPaper: () => ({ paper: { paper_uid: uid } }), paperPdf: () => ({ sha256: "pdf" }),
     aiMarkdown: () => ({ content, content_sha256: content, paper_uid: uid }),
@@ -398,10 +403,25 @@ async function testSilentArchiveFollowup() {
   await ui.syncArchivePapers(client, api);
   assert.deepEqual(calls, first, "an updated discussion must reuse the paper and PDF");
   assert.deepEqual(attachments, ["first reading", content]);
+  const receipt = [...store.values()][0];
+  let unsafeWrite = false;
+  client.itemStatus = () => ({ linked: false });
+  client.migrationResults = () => { unsafeWrite = true; return { mappings: ["other"] }; };
+  content = "unlinked duplicate on an older Core";
+  await ui.syncArchivePapers(client, api);
+  assert.equal(unsafeWrite, false);
+  assert.equal(attachments.length, 2);
+  assert.equal([...store.values()][0], receipt, "an unconfirmed association cannot advance the archive cursor");
+  client.itemStatus = () => ({ linked: true, mapping: { paper_uid: uid, zotero: { item_key: item.key } } });
+  content = "linked update on an older Core";
+  await ui.syncArchivePapers(client, api);
+  assert.equal(unsafeWrite, false, "a legacy association can be used without rewriting it");
+  assert.equal(attachments.at(-1), content);
+  assert.notEqual([...store.values()][0], receipt);
   enabled = false;
   content = "paused";
   await ui.syncArchivePapers(client, api);
-  assert.equal(attachments.length, 2);
+  assert.equal(attachments.length, 3);
 }
 testSilentArchiveFollowup().catch(error => { console.error(error); process.exitCode = 1; });
 
@@ -436,9 +456,9 @@ async function testGptProPreparation() {
     "../../integrations/zotero-paperflow/src/zotero-api.js"), "utf8"), ui);
   ui.loadZoteroApi = () => ui.PaperFlowZoteroApi;
   const uid = "arxiv:2504.16054";
-  let mapping = null, mappings = 0, onPrepare = () => {};
+  let mapping = null, mappings = 0, onPrepare = () => {}, guard;
   const client = {
-    itemStatus: () => ({ linked: Boolean(mapping), mapping, item_key: paper.key }),
+    itemStatus: () => ({ linked: Boolean(mapping), mapping, item_key: paper.key, ...guard }),
     migrationResults: snapshot => {
       const [entry] = snapshot.items;
       assert.equal(snapshot.items.length, 1);
@@ -494,6 +514,11 @@ async function testGptProPreparation() {
   selection = [{ ...attachments[9], isPDFAttachment: () => false }];
   await assert.rejects(() => ui.prepareGptPro(), /PDF 附件/);
   selection = [attachments[9]];
+  for (guard of [undefined, { mapping_identity_guard: false }, { mapping_identity_guard: "true" }]) {
+    await assert.rejects(() => ui.prepareGptPro(), /升级 PaperFlow Core/);
+  }
+  assert.deepEqual([mappings, copies, paths.length, opened.length], [0, 0, 0, 0]);
+  guard = { mapping_identity_guard: true };
   const message = await ui.prepareGptPro("chatgpt-web");
   assert.match(message, /已复制.*ChatGPT.*粘贴.*发送/);
   assert.ok(message.includes(uid + " v1"));
@@ -503,6 +528,7 @@ async function testGptProPreparation() {
   assert.equal(mappings, 1);
   assert.deepEqual(opened, [9]);
   selection = [paper];
+  guard = undefined; // An existing verified link still works on a legacy Core.
   await ui.prepareGptPro("chatgpt-web");
   assert.deepEqual(opened, [9], "do not reopen the active Reader");
   assert.deepEqual(paths, ["9", "8", "9", "9"], "do not regenerate a correct mapping");
@@ -537,6 +563,7 @@ async function testGptProPreparation() {
   await assert.rejects(() => ui.prepareGptPro(), /已关联其他/);
   assert.equal(paths.length, priorReads, "existing identity conflict must stop before staging a PDF");
   mapping = null;
+  guard = { mapping_identity_guard: true };
   client.importPaper = () => ({ status: "manual-review" });
   await assert.rejects(() => ui.prepareGptPro(), /条目信息有冲突/);
   client.importPaper = () => ({ source_version: 1 });
@@ -572,7 +599,7 @@ async function testReaderReceiptsByPaper() {
   const attachment = { id: 32, key: "FILE0001", getFilePathAsync: () => "/fixture/file.pdf", sha256: "a".repeat(64) };
   let links = 0;
   const client = { token: "fixture", baseUrl: "fixture",
-    itemStatus: () => ({ linked: false }),
+    itemStatus: () => ({ linked: false, mapping_identity_guard: true }),
     importPaper: () => ({ source_version: 1, pdf_sha256: attachment.sha256 }),
     migrationResults(snapshot) {
       assert.equal(snapshot.items[0].item_key, parent.key);
@@ -607,6 +634,10 @@ async function testReaderReceiptsByPaper() {
   ui.startReaderDiscussions(win);
   const discussion = { paper_uid: "doi:a", protocol: "paperflow.discussion.v1", provider: "chatgpt-web" };
   handler = async reader => {
+    const current = client.itemStatus;
+    client.itemStatus = () => ({ linked: false });
+    await assert.rejects(() => reader.stage({ parent, attachment }), /升级 PaperFlow Core/);
+    client.itemStatus = current;
     await reader.stage({ parent, attachment });
     await reader.save(discussion);
     reader.report(Error("等待核对"), "doi:b");

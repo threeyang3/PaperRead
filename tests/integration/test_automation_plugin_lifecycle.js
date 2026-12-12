@@ -1266,6 +1266,22 @@ async function main() {
   });
   await plugin.runControlAction("readpaper-auto-status", { vault: fixtureVaultRoot });
   assert.match(plugin.settings.runtime.lastMessage, /250/);
+  const attempts = [];
+  plugin.spawnPaperFlow = async (_python, _source, _root, args) => {
+    attempts.push(args);
+    if (args.includes("--summary")) return {code: 2, stderr: "No such option: --summary"};
+    return {code: 0, stdout: JSON.stringify({enabled: true, papers: {a: {}, b: {}}})};
+  };
+  const legacy = await plugin.runControlAction("readpaper-auto-status", {vault: fixtureVaultRoot});
+  assert.equal(legacy.code, 0);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[1], attempts[0].slice(0, -1));
+  plugin.spawnPaperFlow = async (_python, _source, _root, args) => {
+    attempts.push(args);
+    return {code: 2, stderr: "Invalid value for --vault"};
+  };
+  await plugin.runControlAction("readpaper-auto-pause", {vault: fixtureVaultRoot});
+  assert.equal(attempts.length, 3, "never retry a failed operation for other errors");
   plugin.spawnPaperFlow = async () => {
     fallbackJobs++;
     return { code: 0, stdout: "", stderr: "" };

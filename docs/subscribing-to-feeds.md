@@ -29,7 +29,10 @@ with the source's advertised capabilities and the local trust setting.
 These settings apply to subsequent imports. Previously saved records remain
 on disk. A Vault note uses the analysis matching the original PDF hash. For
 legacy metadata without a hash, the importer requires one source version
-and one analysis source hash before it can select an analysis.
+and one analysis source hash before it can select an analysis. If the target
+Hub belongs to another paper, was created independently or holds a newer
+revision, the importer leaves it in place. The Feed note does not reuse
+locally derived PDF and figure paths from other versions.
 
 Community revisions and retractions are
 stored in a separate cache and rendered into `70 Community`; they never enter

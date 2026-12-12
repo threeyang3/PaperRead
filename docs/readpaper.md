@@ -23,6 +23,10 @@ PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local
 运行 `paperflow readpaper auto-sync status --vault "<Vault>" --summary` 查看总数和首个问题。
 某篇论文更新失败时，计数仍包含它上次成功同步的版本。去掉 `--summary` 可查看每篇的
 哈希和完整错误列表。`readpaper retry-writebacks` 也支持 `--summary`，仍会实际重试写回。
+旧版命令行明确拒绝 `--summary` 时，控制中心会自动去掉这个参数重试一次。
+
+当前开发版的 Zotero 插件在自动关联新条目前会确认 Core 能检查重复绑定。如果提示升级，
+请更新并重启当前 Vault 的 Core 后再重试。已有的正确关联可以继续使用。
 
 ## 自动发布 Zotero GPT Pro 追问到阅览室
 
