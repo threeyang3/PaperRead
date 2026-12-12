@@ -21,6 +21,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -199,7 +200,11 @@ class _CoreHTTPServer(ThreadingHTTPServer):
             if exclusive is None:
                 raise RuntimeError("Windows exclusive socket binding is unavailable")
             self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-        super().server_bind()
+        # HTTPServer performs a blocking reverse lookup before publishing the
+        # session. Only the numeric loopback address is used by this service.
+        TCPServer.server_bind(self)
+        host, self.server_port = self.server_address[:2]
+        self.server_name = str(host)
 
 
 class _Handler(BaseHTTPRequestHandler):

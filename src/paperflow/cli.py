@@ -424,7 +424,8 @@ def zotero_service_start(
     root = _service_root(vault, core_root)
     # Both desktop clients can open the same Vault at login.
     with ExitStack() as stack:
-        deadline = time.monotonic() + 15
+        # Allow the owner to finish its cold start before a second client gives up.
+        deadline = time.monotonic() + 20
         while True:
             try:
                 stack.enter_context(FileLock(runtime_root(root) / "zotero-core-start.lock"))
@@ -496,16 +497,23 @@ def _start_core_process(root: Path, core_root: Path | None, port: int | None, au
         # for the entire Core lifetime even though the launch command has exited.
         close_fds=True,
     )
-    for _ in range(50):
+    # Match the managed Core's startup window. Bound the elapsed time rather
+    # than counting attempts, since the authenticated check can itself wait.
+    deadline = time.monotonic() + 15
+    reason = "no session was published"
+    while time.monotonic() < deadline:
         time.sleep(0.1)
-        session = read_session(root)
-        if process.poll() is not None:
+        code = process.poll()
+        if code is not None:
+            reason = f"the process exited with status {code}"
             break
+        session = read_session(root)
         if not session:
             continue
         try:
             check_core(root)
         except ValueError:
+            reason = "the published session could not be authenticated"
             continue
         _echo_json({"status": "started", "pid": session.get("pid"), "base_url": session["base_url"],
                     "session_state": session_path.relative_to(root).as_posix(),
@@ -514,7 +522,7 @@ def _start_core_process(root: Path, core_root: Path | None, port: int | None, au
     if process.poll() is None:
         process.terminate()
     raise typer.BadParameter(
-        f"Core service did not publish a live session; inspect {runtime.relative_to(root).as_posix()}/zotero-core-service.err.log"
+        f"Core service did not publish a live session ({reason}). Inspect {runtime.relative_to(root).as_posix()}/zotero-core-service.err.log"
     )
 
 

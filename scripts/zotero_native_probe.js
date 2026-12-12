@@ -1,5 +1,7 @@
 "use strict";
 
+let options;
+
 function requireCheck(condition, message) {
   if (!condition) throw new Error(message);
 }
@@ -137,8 +139,25 @@ async function importIntoCore(window, bridge, command) {
   }, "Reader annotation mirror");
 }
 
+async function pairingHash(id) {
+  requireCheck(id, "device pairing was not stored");
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function verifyRenewal(bridge, token, tokenPref, pairPref, expectedPairingHash) {
+  // The background poll can renew before the probe gets control. Compare
+  // against the pairing witnessed in the first process, including in that case.
+  const pairing = bridge.get(pairPref, "");
+  requireCheck(token && bridge.get(tokenPref, "") && await pairingHash(pairing) === expectedPairingHash,
+    "previous device pairing was not persisted");
+  requireCheck((await bridge.status()).connected, "Core restart authentication failed");
+  requireCheck(bridge.get(tokenPref, "") === token && bridge.get(pairPref, "") === pairing,
+    "session renewal did not keep the same pairing");
+  return { ok: true, sessionRenewed: true, samePairing: true };
+}
+
 async function run() {
-  await Zotero.initializationPromise;
   requireCheck(Zotero.File.pathToFile(Zotero.DataDirectory.dir).equals(Zotero.File.pathToFile(options.data)),
     "unexpected Zotero library data directory");
   if (Zotero.isMac) {
@@ -156,17 +175,16 @@ async function run() {
   const tokenPref = "extensions.paperflow-zotero.coreToken";
   const pairPref = "extensions.paperflow-zotero.pairingId";
   const token = await currentToken();
+  // During renewal the bridge can be ready while the headless window is
+  // still opening. An early quit request can be lost during that startup.
+  const window = await until(() => {
+    const win = Zotero.getMainWindow();
+    return win?.ZoteroPane && win.document.readyState === "complete" && win;
+  }, "Zotero headless window");
   if (options.phase === "renewal") {
-    const oldToken = bridge.get(tokenPref, "");
-    const oldPairing = bridge.get(pairPref, "");
-    requireCheck(oldToken && oldToken !== token && oldPairing, "previous device pairing was not persisted");
-    requireCheck((await bridge.status()).connected, "Core restart authentication failed");
-    requireCheck(bridge.get(tokenPref, "") === token && bridge.get(pairPref, "") === oldPairing,
-      "session renewal did not keep the same pairing");
-    return { ok: true, sessionRenewed: true, samePairing: true };
+    return verifyRenewal(bridge, token, tokenPref, pairPref, options.pairingHash);
   }
 
-  const window = await until(() => Zotero.getMainWindow()?.ZoteroPane && Zotero.getMainWindow(), "Zotero headless window");
   const alerts = [];
   const originalAlert = Zotero.alert;
   Zotero.alert = (owner, title, message) => {
@@ -181,26 +199,31 @@ async function run() {
   };
   try {
     requireCheck((await bridge.connect(options.core, token)).connected, "Core pairing failed");
-    requireCheck(bridge.get(pairPref, ""), "device pairing was not stored");
+    const paired = await pairingHash(bridge.get(pairPref, ""));
     bridge.set("extensions.paperflow-zotero.analysisTarget", "both");
     bridge.set("extensions.paperflow-zotero.analysisProfile", "full_analysis");
     bridge.changed();
     await importIntoCore(window, bridge, command);
     await importFromCore(window, command);
     return { ok: true, zoteroVersion: Zotero.version, paired: true, analyzed: true, model: options.model,
-      annotationMirrored: true, importedAndReused: true };
+      pairingHash: paired, annotationMirrored: true, importedAndReused: true };
   } finally {
     Zotero.alert = originalAlert;
   }
 }
 
 function startup() {
-  run().catch(error => ({ ok: false, error: String(error.message || error), stack: String(error.stack || "") }))
+  Zotero.initializationPromise.then(async () => {
+    options = JSON.parse(await Zotero.File.getContentsAsync(optionsPath));
+    return run();
+  }).catch(error => ({ ok: false, error: String(error.message || error), stack: String(error.stack || "") }))
     .then(result => Zotero.File.putContentsAsync(options.report, JSON.stringify(result)))
     .finally(() => {
-      const { nsIAppStartup } = Components.interfaces;
-      Components.classes["@mozilla.org/toolkit/app-startup;1"]
-        .getService(nsIAppStartup).quit(nsIAppStartup.eAttemptQuit);
+      Services.tm.dispatchToMainThread(() => {
+        const { nsIAppStartup } = Components.interfaces;
+        Components.classes["@mozilla.org/toolkit/app-startup;1"]
+          .getService(nsIAppStartup).quit(nsIAppStartup.eAttemptQuit);
+      });
     });
 }
 

@@ -166,9 +166,7 @@ def seed_reverse_import(core: PaperFlowCoreService, pdf: Path) -> None:
     raise RuntimeError("Core fixture analysis did not complete")
 
 
-def run_zotero(executable: Path, profile: Path, options: dict, timeout: int) -> dict:
-    report = profile / f"{options['phase']}.json"
-    options = {**options, "report": str(report)}
+def install_probe(profile: Path, options_path: Path) -> None:
     source = Path(__file__).with_name("zotero_native_probe.js").read_text(encoding="utf-8")
     manifest = {
         "manifest_version": 2,
@@ -185,7 +183,18 @@ def run_zotero(executable: Path, profile: Path, options: dict, timeout: int) -> 
     }
     with ZipFile(profile / "extensions" / f"{PROBE_ID}.xpi", "w", ZIP_DEFLATED) as archive:
         archive.writestr("manifest.json", json.dumps(manifest))
-        archive.writestr("bootstrap.js", f"const options = {json.dumps(options)};\n{source}")
+        archive.writestr("bootstrap.js", f"const optionsPath = {json.dumps(str(options_path))};\n{source}")
+
+
+def run_zotero(executable: Path, profile: Path, options: dict, timeout: int) -> dict:
+    report = profile / f"{options['phase']}.json"
+    report.unlink(missing_ok=True)
+    # Keep the extension identical across restarts. Gecko can cache the
+    # first bootstrap script when an XPI is replaced with the same version.
+    options_path = profile / "probe-options.json"
+    options_path.write_text(json.dumps({**options, "report": str(report)}), encoding="utf-8")
+    if options["phase"] == "workflow":
+        install_probe(profile, options_path)
     command = [str(executable), "-headless", "-no-remote", "-new-instance", "-profile", str(profile)]
     env = {**os.environ, "MOZ_NO_REMOTE": "1"}
     if sys.platform == "darwin":
@@ -206,8 +215,19 @@ def run_zotero(executable: Path, profile: Path, options: dict, timeout: int) -> 
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             process.terminate()
-            process.wait(timeout=10)
-            raise RuntimeError(f"Zotero timed out; see {log.name}") from exc
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+            outcome = "no report"
+            if report.is_file():
+                try:
+                    result = json.loads(report.read_text(encoding="utf-8"))
+                    outcome = "checks passed but exit stalled" if result.get("ok") else "checks failed"
+                except (OSError, ValueError, AttributeError):
+                    outcome = "invalid report"
+            raise RuntimeError(f"Zotero {options['phase']} timed out ({outcome}). See {log.name}") from exc
     if code or not report.is_file():
         raise RuntimeError(f"Zotero exited with status {code}; see {log.name}")
     result = json.loads(report.read_text(encoding="utf-8"))
@@ -288,7 +308,11 @@ def run_workflow(executable: Path, xpi: Path, profile: Path, data: Path, timeout
         core.start()
         if token == read_pairing_token(vault):
             raise RuntimeError("Core did not rotate its session token")
-        second = run_zotero(executable, profile, {**options, "phase": "renewal"}, timeout)
+        second = run_zotero(
+            executable, profile,
+            {**options, "phase": "renewal", "pairingHash": first.pop("pairingHash")},
+            timeout,
+        )
         return {
             "workflow": first,
             "renewal": second,

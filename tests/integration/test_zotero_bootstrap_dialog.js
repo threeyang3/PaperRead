@@ -94,6 +94,42 @@ assert.ok(source.includes("以后 Core 重启会自动续期会话"));
 
 console.log("PaperFlow Zotero native prompt service tests passed");
 
+async function testNativeProbeRenewal() {
+  const { createHash, webcrypto } = require("node:crypto");
+  const probe = { crypto: webcrypto, TextEncoder };
+  const file = path.resolve(__dirname, "../../scripts/zotero_native_probe.js");
+  vm.runInNewContext(fs.readFileSync(file, "utf8"), probe, { filename: file });
+  const tokenPref = "extensions.paperflow-zotero.coreToken";
+  const pairPref = "extensions.paperflow-zotero.pairingId";
+  const pairing = "original-test-pairing";
+  const expected = createHash("sha256").update(pairing).digest("hex");
+  const token = "rotated-test-token";
+  function verify({ initialToken, initialPair = pairing, finalPair = initialPair, connected = true, finalToken = token }) {
+    const prefs = new Map([[tokenPref, initialToken], [pairPref, initialPair]]);
+    const bridge = {
+      get: (key, fallback) => prefs.get(key) ?? fallback,
+      async status() {
+        prefs.set(tokenPref, finalToken);
+        prefs.set(pairPref, finalPair);
+        return { connected };
+      },
+    };
+    return probe.verifyRenewal(bridge, token, tokenPref, pairPref, expected);
+  }
+  // A startup status request may have refreshed the session before the probe.
+  for (const initialToken of ["previous-test-token", token]) {
+    assert.deepStrictEqual({ ...await verify({ initialToken }) },
+      { ok: true, sessionRenewed: true, samePairing: true });
+  }
+  await assert.rejects(() => verify({ initialToken: "" }));
+  await assert.rejects(() => verify({ initialToken: token, initialPair: "" }));
+  await assert.rejects(() => verify({ initialToken: token, initialPair: "different-pairing" }));
+  await assert.rejects(() => verify({ initialToken: "previous-test-token", finalPair: "replacement-pairing" }));
+  await assert.rejects(() => verify({ initialToken: token, connected: false }));
+  await assert.rejects(() => verify({ initialToken: "previous-test-token", finalToken: "previous-test-token" }));
+}
+testNativeProbeRenewal().catch(error => { console.error(error); process.exitCode = 1; });
+
 class LoadedCoreClient {}
 const loaderSandbox = {
   console,

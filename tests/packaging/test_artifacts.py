@@ -213,3 +213,33 @@ def test_zotero_e2e_profile_confines_data_root_to_var(tmp_path: Path) -> None:
     prefs = (profile / "user.js").read_text(encoding="utf-8")
     assert f'user_pref("extensions.zotero.dataDir", {json.dumps(str(data))});' in prefs
     assert 'user_pref("extensions.zotero.useDataDir", true);' in prefs
+
+
+def test_native_probe_reuses_extension_and_requires_a_fresh_report(tmp_path, monkeypatch):
+    from scripts import zotero_native_e2e as native
+
+    profile = native.prepare_profile(tmp_path, None, reset=False)
+    native.prepare_zotero(profile)
+    extension = profile / "extensions" / f"{native.PROBE_ID}.xpi"
+    phases = []
+
+    class FakeZotero:
+        def __init__(self, command, **kwargs):
+            assert "-headless" in command and str(profile) in command
+
+        def wait(self, timeout):
+            options = json.loads((profile / "probe-options.json").read_bytes())
+            phases.append(options["phase"])
+            if len(phases) < 3:
+                Path(options["report"]).write_text('{"ok":true}', encoding="utf-8")
+            return 0
+
+    monkeypatch.setattr(native.subprocess, "Popen", FakeZotero)
+    executable = tmp_path / "zotero-fixture"
+    native.run_zotero(executable, profile, {"phase": "workflow"}, 1)
+    initial = extension.read_bytes()
+    monkeypatch.setattr(native, "install_probe", lambda *_: pytest.fail("probe reinstalled"))
+    native.run_zotero(executable, profile, {"phase": "renewal"}, 1)
+    assert phases == ["workflow", "renewal"] and extension.read_bytes() == initial
+    with pytest.raises(RuntimeError, match="exited"):
+        native.run_zotero(executable, profile, {"phase": "renewal"}, 1)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 import tracemalloc
 import urllib.error
 import urllib.request
@@ -11,6 +12,18 @@ import pytest
 
 from paperflow.zotero.core_service import PaperFlowCoreService, read_pairing_token
 from paperflow.zotero.mapping import apply_links, plan_links
+
+
+def test_core_loopback_bind_does_not_require_reverse_dns(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: pytest.fail("unexpected reverse lookup"))
+    service = PaperFlowCoreService(tmp_path, port=0)
+    service.start()
+    try:
+        assert service.httpd.server_name == "127.0.0.1"
+        assert service.httpd.server_port == service.port > 0
+        assert _request(service.url + "/health")[1]["instance_id"] == service.instance_id
+    finally:
+        service.stop()
 
 
 def _request(url: str, *, token: str = "", method: str = "GET", body: dict | None = None):
