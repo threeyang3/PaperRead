@@ -212,18 +212,38 @@ async function run() {
   }
 }
 
+async function quitProbe(result) {
+  const { nsIAppStartup, nsIFile } = Components.interfaces;
+  const app = Services.startup;
+  if (options.phase === "renewal" && result.ok && result.sessionRenewed && result.samePairing &&
+      Zotero.isMac && app.wasSilentlyStarted) {
+    // A restored reader can still be initializing after the document loads.
+    // Allow it to settle before requesting shutdown of this test instance.
+    await Promise.race([Zotero.uiReadyPromise, Zotero.Promise.delay(10000)]);
+    const profile = Services.dirsvc.get("ProfD", nsIFile);
+    const marker = profile.clone();
+    marker.append(".paperflow-native-e2e");
+    if (profile.equals(Zotero.File.pathToFile(optionsPath).parent) && marker.exists() && marker.isFile()) {
+      // eAttemptQuit can be vetoed by a restored tab without any visible UI.
+      // Only this disposable second launch can request toolkit shutdown after
+      // a veto. The runner still requires exit code zero and a fresh report.
+      Zotero.Promise.delay(5000).then(() => app.quit(nsIAppStartup.eForceQuit));
+    }
+  }
+  app.quit(nsIAppStartup.eAttemptQuit);
+}
+
 function startup() {
   Zotero.initializationPromise.then(async () => {
     options = JSON.parse(await Zotero.File.getContentsAsync(optionsPath));
     return run();
   }).catch(error => ({ ok: false, error: String(error.message || error), stack: String(error.stack || "") }))
-    .then(result => Zotero.File.putContentsAsync(options.report, JSON.stringify(result)))
-    .finally(() => {
-      Services.tm.dispatchToMainThread(() => {
-        const { nsIAppStartup } = Components.interfaces;
-        Components.classes["@mozilla.org/toolkit/app-startup;1"]
-          .getService(nsIAppStartup).quit(nsIAppStartup.eAttemptQuit);
-      });
+    .then(async result => {
+      try {
+        await Zotero.File.putContentsAsync(options.report, JSON.stringify(result));
+      } finally {
+        Services.tm.dispatchToMainThread(() => { void quitProbe(result); });
+      }
     });
 }
 

@@ -127,6 +127,36 @@ async function testNativeProbeRenewal() {
   await assert.rejects(() => verify({ initialToken: "previous-test-token", finalPair: "replacement-pairing" }));
   await assert.rejects(() => verify({ initialToken: token, connected: false }));
   await assert.rejects(() => verify({ initialToken: "previous-test-token", finalToken: "previous-test-token" }));
+
+  // Exercise the shutdown fallback with a mock toolkit that never exits.
+  async function quitModes({ phase = "renewal", ok = true, marked = true, sameProfile = true, silent = true } = {}) {
+    const modes = [];
+    const profile = {
+      equals: other => other === profile,
+      clone: () => ({
+        append: name => assert.strictEqual(name, ".paperflow-native-e2e"),
+        exists: () => marked, isFile: () => true,
+      }),
+    };
+    probe.optionsPath = "fixture";
+    probe.phase = phase;
+    vm.runInContext("options = { phase }", probe);
+    probe.Components = { interfaces: { nsIAppStartup: { eAttemptQuit: 1, eForceQuit: 2 } } };
+    probe.Services = {
+      startup: { wasSilentlyStarted: silent, quit: mode => modes.push(mode) },
+      dirsvc: { get: () => profile },
+    };
+    probe.Zotero = {
+      isMac: true, uiReadyPromise: Promise.resolve(), Promise: { delay: async () => {} },
+      File: { pathToFile: () => ({ parent: sameProfile ? profile : {} }) },
+    };
+    await probe.quitProbe({ ok, samePairing: true, sessionRenewed: true });
+    return modes;
+  }
+  assert.deepStrictEqual(await quitModes(), [1, 2]);
+  for (const args of [{ phase: "workflow" }, { ok: false }, { marked: false }, { sameProfile: false }, { silent: false }]) {
+    assert.deepStrictEqual(await quitModes(args), [1]);
+  }
 }
 testNativeProbeRenewal().catch(error => { console.error(error); process.exitCode = 1; });
 
