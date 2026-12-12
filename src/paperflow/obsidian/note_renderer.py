@@ -8,20 +8,21 @@ from paperflow.utils import atomic_write, iso_beijing, now_beijing
 from paperflow.reading import reading_links
 from paperflow.i18n import tr
 from .frontmatter import preserve_user_fields, read_note, write_note
-from paperflow.data.user_store import merge_user_data, save_user_record
+from paperflow.data.user_store import merge_user_data, save_user_record, user_sidecar_path
 from paperflow.relationships import derive_relationships
 from paperflow.sync_safety import ExpectedFile
 from paperflow.text_quality import display_title, title_aliases, user_display_title, short_title
 from paperflow.obsidian.artifacts import (
+    ambiguous_user_notes,
     ensure_ai_analysis_note,
     has_external_user_note,
     hub_links,
     MIGRATION_MARKER,
+    USER_RE,
 )
 from paperflow.obsidian.view_model import build_paper_view_model, PAPER_VIEW_MODEL_CONTEXT_VERSION
 from paperflow.template_sets import TemplateSetManager
 
-USER_RE = re.compile(r"<!-- USER_NOTES_START -->(.*?)<!-- USER_NOTES_END -->", re.S)
 NARRATIVE_FRONTMATTER_FIELDS = {
     "ai_relevance_reason",
     "ai_novelty_reason",
@@ -50,6 +51,8 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
     record.update(derive_relationships(root, record))
     # Resolve user title and reading fields before rendering the view model;
     # the frontmatter projection is user-owned and must win over Raw/AI.
+    expected = ExpectedFile.capture(note_path)
+    expected_user = ExpectedFile.capture(user_sidecar_path(root, record))
     seeded_frontmatter: dict[str, Any] = {}
     if note_path.exists():
         seeded_frontmatter, _ = read_note(note_path)
@@ -59,12 +62,12 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         record["paper_title_display"] = override_title
         record["paper_display_title"] = override_title
     record.setdefault("paper_short_title", short_title(str(record.get("paper_title") or note_path.stem)))
+    navigation, archive, discussions = reading_links(root, record, english=ui_locale == "en")
     try:
         from paperflow.workspace import load_workspace_settings
         _, settings = load_workspace_settings(root)
         context_record = {**record, "note_path": note_path.relative_to(root).as_posix()}
-        template_values = build_paper_view_model(root, settings, context_record)
-        template_values["links"] = hub_links(root, settings, context_record)
+        template_values = build_paper_view_model(root, settings, context_record, discussions=discussions)
     except Exception:
         settings = None
         template_values = {
@@ -77,9 +80,9 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         "links",
         {"ai_analysis": "", "user_note": "", "annotations": "", "review": "", "community": ""},
     )
-    # Keep the locale template as the complete AI artifact; the active
-    # Template Set controls the compact Paper Hub projection.
-    navigation, archive, discussions = reading_links(root, record, english=ui_locale == "en")
+    complete = settings is not None and template_values["reading"]["state"] == "complete"
+    write_analysis = settings is not None and (complete or bool(discussions))
+    links = template_values["links"]
     if discussions:
         sections = dict(template_values.get("sections") or {})
         for key, entries in discussions.items():
@@ -87,13 +90,11 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
             supplement = "\n\n".join(entries)
             sections[key] = [*(value or []), supplement] if key == "contributions" else "\n\n".join(filter(None, [value, supplement]))
         template_values["sections"] = sections
-    analysis_body = _compact_generated_markdown(
-        env.get_template(template).render(**template_values)
-    )
-    body = analysis_body
+    body = ""
+    analysis_template = None
     try:
         manager = TemplateSetManager(root)
-        hub_path, _, _ = manager._find(manager.active_id())
+        hub_path, manifest, builtin = manager._find(manager.active_id())
         if (hub_path / "Paper Hub.md").exists():
             hub_env = SandboxedEnvironment(
                 loader=FileSystemLoader(hub_path),
@@ -104,8 +105,32 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
             body = _compact_generated_markdown(
                 hub_env.get_template("Paper Hub.md").render(**template_values)
             )
+            # The stock Chinese set uses its preview template for the actual
+            # snapshot. An edited or older Vault locale template still wins.
+            if builtin and manifest["id"] == "academic-zh" and ui_locale != "en":
+                local_template = root / "90 System/Templates" / template
+                stock = manager.builtin_root.parent / template
+                if (
+                    local_template.is_file()
+                    and local_template.read_text(encoding="utf-8") != stock.read_text(encoding="utf-8")
+                ):
+                    # A pre-Hub single-file Vault may rely on its own template
+                    # to rebase PDF page links, even with no analysis or captions.
+                    if not write_analysis and "ai_summary_short" not in record and seeded_frontmatter:
+                        body = _compact_generated_markdown(env.get_template(template).render(**template_values))
+                elif write_analysis:
+                    analysis_template = hub_env.get_template("AI Analysis.md")
     except Exception:
         pass
+    analysis_body = ""
+    if write_analysis or not body:
+        analysis_template = analysis_template or env.get_template(template)
+        analysis_body = _compact_generated_markdown(analysis_template.render(**template_values))
+    body = body or analysis_body
+    if not links.get("ai_analysis"):
+        # Existing Vault templates predate the conditional AI link. Strip only
+        # their generated empty navigation line, before restoring user prose.
+        body = re.sub(r"(?m)^- AI (?:分析：|analysis: )\[\[\]\][ \t]*\n", "", body, count=1)
     if navigation:
         heading = "Further reading and discussion" if ui_locale == "en" else "精读与讨论"
         body = body.rstrip() + f"\n\n## {heading}\n\n{navigation}\n"
@@ -115,11 +140,12 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         # and the formal user-note migration can still recognize ownership.
         body = body.rstrip() + "\n\n<!-- USER_NOTES_START -->\n\n<!-- USER_NOTES_END -->\n"
     old_frontmatter: dict[str, Any] = {}
-    expected = ExpectedFile.capture(note_path)
     if note_path.exists():
         old_frontmatter, old_body = read_note(note_path)
         notes = extract_user_notes(old_body)
-        if notes is None and not has_external_user_note(root, record, old_body):
+        if ambiguous_user_notes(old_body) or (
+            notes is None and not has_external_user_note(root, record, old_body)
+        ):
             review = root / "50 Inbox/Manual Review" / f"{note_path.stem}-merge-{now_beijing().strftime('%Y%m%d-%H%M%S')}.md"
             atomic_write(review, f"# {tr(ui_locale, 'manual_review.title')}\n\n{tr(ui_locale, 'manual_review.message')}\n\n" + body)
             raise RuntimeError(f"Unsafe merge refused; review {review.relative_to(root).as_posix()}")
@@ -169,6 +195,9 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
     values.setdefault("user_added_tags", [])
     values.setdefault("user_last_read_at", None)
     values.setdefault("user_next_review_at", None)
+    # Older Zotero snapshots can be rendered again on PDF upload or discussion.
+    if import_method == "zotero":
+        values.setdefault("paper_categories", [])
     values.setdefault("paper_has_code", bool(record.get("paper_code_url")))
     values.setdefault(
         "paper_has_project_page",
@@ -201,9 +230,9 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         values["system_requires_manual_review"] = False
         values["system_error"] = ""
     values = preserve_user_fields(values, old_frontmatter)
-    save_user_record(root, record, values)
     try:
         expected.assert_unchanged()
+        expected_user.assert_unchanged()
     except RuntimeError:
         review = (
             root
@@ -220,11 +249,15 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         )
         raise
     write_note(note_path, values, body)
-    if settings is not None and (record.get("ai_analysis_status") == "complete" or discussions):
+    save_user_record(root, record, values)
+    if write_analysis:
+        snapshot = {**record, "note_path": note_path.relative_to(root).as_posix()}
+        if not snapshot.get("ai_analysis_status"):
+            snapshot["ai_analysis_status"] = "complete" if complete else "pending"
         ensure_ai_analysis_note(
             root,
             settings,
-            {**record, "note_path": note_path.relative_to(root).as_posix()},
+            snapshot,
             analysis_body,
             locale=ui_locale,
         )

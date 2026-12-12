@@ -65,6 +65,10 @@ def _canonical_paper_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     value["paper_uid"] = paper_uid
     value["paper_title"] = title
     value["paper_authors"] = [str(item).strip() for item in authors if str(item).strip()]
+    if value.get("paper_categories") is None:
+        value["paper_categories"] = []
+    elif not isinstance(value["paper_categories"], list):
+        raise ValueError("paper_categories must be a list")
     value.setdefault("paper_source", "zotero")
     value.setdefault("paper_arxiv_version", 1)
     value.setdefault("paper_abstract", "")

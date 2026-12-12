@@ -10,7 +10,7 @@ import uuid
 import signal
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 import typer
 from ruamel.yaml import YAML
 
@@ -23,16 +23,14 @@ from paperflow.locking import FileLock, LockBusyError, pid_alive as _pid_alive
 from paperflow.obsidian.bases import rebuild_bases
 from paperflow.obsidian.frontmatter import read_note
 from paperflow.obsidian.automation_status import automation_status
-from paperflow.pipeline.analyze import analyze_uid
 from paperflow.pipeline.daily import run_daily
 from paperflow.pipeline.discover import discover as discover_papers
-from paperflow.pipeline.import_paper import import_paper
 from paperflow.pipeline.inbox import process_inbox
 from paperflow.pipeline.render import render_uid
 from paperflow.pipeline.visuals import refresh_record_visuals
 from paperflow.scheduler import windows
 from paperflow.validation import validate_all
-from paperflow.utils import atomic_json, atomic_write, iso_beijing, now_beijing
+from paperflow.utils import atomic_json, atomic_write, iso_beijing
 from paperflow.migrations import migrate_v2
 from paperflow.acceptance import audit as acceptance_audit
 from paperflow.i18n import tr
@@ -46,14 +44,12 @@ from paperflow.migration_engine import (
 )
 from paperflow.paths.service import (
     preview_all,
-    preview_record_paths,
     validate_path_settings,
     variables_documentation,
 )
 from paperflow.paths.migrate import migrate_paths
 from paperflow.paths.redirects import plan_redirect_labels, apply_redirect_labels
 from paperflow.workspace import (
-    backup_workspace_config,
     init_workspace,
     load_workspace_settings,
     resolve_vault_root,
@@ -68,7 +64,7 @@ from paperflow.ai.providers import (
 )
 from paperflow.health import scan_workspace_health
 from paperflow.template_sets import TemplateSetManager
-from paperflow.obsidian.artifacts import apply_user_note_migration, plan_user_note_migration, ensure_user_note, artifact_path
+from paperflow.obsidian.artifacts import apply_user_note_migration, plan_user_note_migration
 from paperflow.obsidian.view_model import build_paper_view_model
 from paperflow.zotero import environment as zotero_environment
 from paperflow.zotero.environment import redact_environment
@@ -428,7 +424,8 @@ def zotero_service_start(
     root = _service_root(vault, core_root)
     # Both desktop clients can open the same Vault at login.
     with ExitStack() as stack:
-        deadline = time.monotonic() + 15
+        # Allow the owner to finish its cold start before a second client gives up.
+        deadline = time.monotonic() + 20
         while True:
             try:
                 stack.enter_context(FileLock(runtime_root(root) / "zotero-core-start.lock"))
@@ -500,16 +497,23 @@ def _start_core_process(root: Path, core_root: Path | None, port: int | None, au
         # for the entire Core lifetime even though the launch command has exited.
         close_fds=True,
     )
-    for _ in range(50):
+    # Match the managed Core's startup window. Bound the elapsed time rather
+    # than counting attempts, since the authenticated check can itself wait.
+    deadline = time.monotonic() + 15
+    reason = "no session was published"
+    while time.monotonic() < deadline:
         time.sleep(0.1)
-        session = read_session(root)
-        if process.poll() is not None:
+        code = process.poll()
+        if code is not None:
+            reason = f"the process exited with status {code}"
             break
+        session = read_session(root)
         if not session:
             continue
         try:
             check_core(root)
         except ValueError:
+            reason = "the published session could not be authenticated"
             continue
         _echo_json({"status": "started", "pid": session.get("pid"), "base_url": session["base_url"],
                     "session_state": session_path.relative_to(root).as_posix(),
@@ -518,7 +522,7 @@ def _start_core_process(root: Path, core_root: Path | None, port: int | None, au
     if process.poll() is None:
         process.terminate()
     raise typer.BadParameter(
-        f"Core service did not publish a live session; inspect {runtime.relative_to(root).as_posix()}/zotero-core-service.err.log"
+        f"Core service did not publish a live session ({reason}). Inspect {runtime.relative_to(root).as_posix()}/zotero-core-service.err.log"
     )
 
 
@@ -2324,12 +2328,21 @@ def paper_import_web_result(
 def readpaper_retry_writebacks(
     repository: Path = typer.Option(..., "--repository", file_okay=False),
     vault: Path | None = typer.Option(None, "--vault"),
+    summary: bool = typer.Option(False, "--summary", help="Show counts and the first pending error."),
 ):
     """Finish queued discussion exports for this checkout without a new AI reply."""
     from paperflow.discussion import retry_writebacks
 
     result = retry_writebacks(PaperApplicationService(vault).config, repository)
-    _echo_json(result)
+    if summary:
+        pending = result["pending"]
+        _echo_json({
+            "completed": result["completed"],
+            "pending_count": len(pending),
+            "pending": [{k: str(v)[:512] for k, v in item.items() if v} for item in pending[:1]],
+        })
+    else:
+        _echo_json(result)
     if result["pending"]:
         raise typer.Exit(1)
 
@@ -2352,17 +2365,31 @@ def readpaper_auto_sync(
     repository: Annotated[Path | None, typer.Option("--repository", file_okay=False)] = None,
     provider: Annotated[str, typer.Option("--provider")] = "chatgpt-web",
     vault: Annotated[Path | None, typer.Option("--vault")] = None,
+    summary: Annotated[bool, typer.Option("--summary", help="Show counts and the first error.")] = False,
 ):
     """Enable, pause or inspect the Vault Core's ReadPaper synchronization."""
     from paperflow.readpaper_sync import configure, status
 
     root = resolve_vault_root(vault)
     if action == "status":
-        _echo_json(status(root))
+        result = status(root)
     elif action in {"enable", "pause"}:
-        _echo_json(configure(root, repository, provider, enabled=action == "enable"))
+        result = configure(root, repository, provider, enabled=action == "enable")
     else:
         raise typer.BadParameter("Use enable, pause or status")
+    if summary:
+        # The Obsidian command runner retains a bounded tail of stdout.
+        errors = result.get("errors", {})
+        first = next(iter(errors), None)
+        result = {
+            "enabled": result["enabled"],
+            "checked_at": result.get("checked_at"),
+            "git": result.get("git", ""),
+            "paper_count": len(result["papers"]),
+            "error_count": len(errors),
+            "first_error": f"{first[:300]} · {str(errors[first])[:512]}" if first else "",
+        }
+    _echo_json(result)
 
 
 @readpaper_app.command("sync")
@@ -2808,13 +2835,18 @@ def render(paper_uid: str, vault: Path | None = typer.Option(None, "--vault")):
     typer.echo(str(_paper_render_impl(paper_uid, vault)))
 
 @app.command()
-def validate():
+def validate(vault: Path | None = typer.Option(None, "--vault")):
     """验证配置、Schema、Bases、论文 YAML 和用户笔记标记。"""
-    errors = validate_all(cfg().root)
+    try:
+        root = resolve_vault_root(vault)
+    except FileNotFoundError as exc:
+        typer.echo(f"ERROR {exc}")
+        raise typer.Exit(1) from exc
+    errors = validate_all(root)
     if errors:
         for error in errors: typer.echo(f"ERROR {error}")
         raise typer.Exit(1)
-    typer.echo(tr(cfg().ui_locale.locale, "validation.passed"))
+    typer.echo(tr(load_config(root).ui_locale.locale, "validation.passed"))
 
 @app.command()
 def status(vault: Path | None = typer.Option(None, "--vault")):

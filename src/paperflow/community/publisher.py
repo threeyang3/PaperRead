@@ -3,14 +3,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from paperflow.community.models import CommunityContribution
 from paperflow.annotations.models import Annotation, PaperReview
 from paperflow.community.privacy import scan_community_contribution
-from paperflow.utils import atomic_json, iso_utc
+from paperflow.feed.conflicts import publish_without_overwrite
+from paperflow.utils import atomic_write, iso_utc
 from paperflow.security.paths import resolve_under, safe_storage_component
 
 
@@ -29,7 +30,7 @@ def canonical_content_sha256(value: dict[str, Any]) -> str:
 
 def verify_content_sha256(value: dict[str, Any]) -> bool:
     expected = str(value.get("content_sha256") or "")
-    return bool(expected) and hmac.compare_digest(
+    return expected.isascii() and hmac.compare_digest(
         expected,
         canonical_content_sha256(value),
     )
@@ -120,23 +121,60 @@ def immutable_snapshot(
     return contribution
 
 
+def snapshot_path(contribution: CommunityContribution) -> Path:
+    paper_id = safe_storage_component(contribution.paper_uid, label="paper_uid")
+    creator = safe_storage_component(contribution.creator, label="creator")
+    contribution_id = safe_storage_component(
+        contribution.contribution_id, label="contribution_id"
+    )
+    return (
+        Path("papers") / paper_id / "community" / creator
+        / contribution_id / f"r{contribution.revision}.json"
+    )
+
+
+def read_snapshot(raw: bytes, relative: Path) -> CommunityContribution:
+    """Validate the exact bytes that would be staged or submitted."""
+    if len(raw) > 64 * 1024:
+        raise ValueError("snapshot exceeds 64 KiB")
+    value = json.loads(raw)
+    model = CommunityContribution.model_validate(value)
+    if not verify_content_sha256(value):
+        raise ValueError("snapshot content hash mismatch")
+    if not verify_content_sha256(model.model_dump(mode="json")):
+        raise ValueError("snapshot must include normalized schema defaults")
+    if relative != snapshot_path(model):
+        raise ValueError("snapshot path does not match its identity")
+    findings = scan_community_contribution(value)
+    if findings:
+        raise ValueError("snapshot privacy validation failed: " + ", ".join(findings))
+    return model
+
+
+def _write_snapshot(target: Path, raw: bytes, *, dry_run: bool) -> None:
+    """Repeated selection may reuse a revision but must not replace it."""
+    if not dry_run and not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+            temporary = Path(directory) / "snapshot"
+            atomic_write(temporary, raw)
+            if publish_without_overwrite(temporary, target):
+                return
+    if target.exists() and target.read_bytes() != raw:
+        raise ValueError("immutable community revision already exists, create a new revision")
+
+
 def build_outbox(
     vault: Path,
     contribution: CommunityContribution,
     *,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    paper_id = safe_storage_component(contribution.paper_uid, label="paper_uid")
-    creator = safe_storage_component(contribution.creator, label="creator")
-    contribution_id = safe_storage_component(
-        contribution.contribution_id, label="contribution_id"
-    )
-    relative = (
-        Path("papers") / paper_id / "community" / creator
-        / contribution_id / f"r{contribution.revision}.json"
-    )
+    relative = snapshot_path(contribution)
+    raw = (contribution.model_dump_json(indent=2) + "\n").encode("utf-8")
+    read_snapshot(raw, relative)
     target = resolve_under(
-        vault / ".paperflow/data/community/outbox",
+        vault, ".paperflow", "data", "community", "outbox",
         *relative.parts,
         label="Community outbox path",
     )
@@ -151,26 +189,24 @@ def build_outbox(
         "git_actions": ["fork", "branch", "commit", "pull-request"],
         "network_changes": 0,
     }
-    if not dry_run:
-        atomic_json(target, contribution.model_dump(mode="json"))
+    _write_snapshot(target, raw, dry_run=dry_run)
     return result
 
 
 def build_pr_tree(vault: Path, destination: Path, *, dry_run: bool = True) -> dict[str, Any]:
-    outbox = vault / ".paperflow/data/community/outbox"
+    outbox = resolve_under(vault, ".paperflow", "data", "community", "outbox")
     files = sorted(outbox.rglob("r*.json"))
-    planned = []
+    planned = {}
     for source in files:
-        value = CommunityContribution.model_validate_json(source.read_text(encoding="utf-8"))
-        findings = scan_community_contribution(value.model_dump(mode="json"))
-        if findings:
-            raise ValueError(f"{source}: {findings}")
+        if source.is_symlink() or not source.resolve().is_relative_to(outbox):
+            raise ValueError("outbox snapshot must be a local regular file")
+        raw = source.read_bytes()
         relative = source.relative_to(outbox)
-        planned.append(relative.as_posix())
-        if not dry_run:
-            target = resolve_under(
-                destination, *relative.parts, label="Community PR staging path"
-            )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-    return {"dry_run": dry_run, "files": planned, "network_changes": 0}
+        read_snapshot(raw, relative)
+        target = resolve_under(destination, *relative.parts, label="Community PR staging path")
+        _write_snapshot(target, raw, dry_run=True)
+        planned[relative.as_posix()] = (target, raw)
+    if not dry_run:
+        for target, raw in planned.values():
+            _write_snapshot(target, raw, dry_run=False)
+    return {"dry_run": dry_run, "files": list(planned), "network_changes": 0}

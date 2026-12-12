@@ -11,26 +11,12 @@ from paperflow._version import __version__ as VERSION
 
 
 ROOT = Path(__file__).parents[2]
-DIST = ROOT / "dist"
 
 
-def _offline_archive() -> Path:
-    archive = DIST / f"PaperFlow-Offline-Installer-{VERSION}.zip"
-    if not archive.is_file():
-        subprocess.run(
-            [sys.executable, str(ROOT / "scripts/build_release.py")],
-            cwd=ROOT,
-            check=True,
-            timeout=300,
-        )
-    assert archive.is_file()
-    return archive
-
-
-def test_offline_bundle_does_not_claim_true_portability() -> None:
-    offline = _offline_archive()
+def test_offline_bundle_does_not_claim_true_portability(release_dist: Path) -> None:
+    offline = release_dist / f"PaperFlow-Offline-Installer-{VERSION}.zip"
     assert offline.is_file()
-    assert not (DIST / f"PaperFlow-portable-{VERSION}.zip").exists()
+    assert not (release_dist / f"PaperFlow-portable-{VERSION}.zip").exists()
     with zipfile.ZipFile(offline) as archive:
         names = archive.namelist()
         prefix = f"PaperFlow-Offline-Installer-{VERSION}/"
@@ -71,7 +57,9 @@ def test_offline_bundle_does_not_claim_true_portability() -> None:
             f"PaperFlow-Zotero-{VERSION}.xpi",
             f"PaperFlow-Edge-Reader-{VERSION}.zip",
         ):
-            assert archive.read(prefix + "clients/" + client) == (DIST / client).read_bytes()
+            assert (
+                archive.read(prefix + "clients/" + client) == (release_dist / client).read_bytes()
+            )
         assert prefix + "docs/installation/move-workspace.md" in names
         assert prefix + "paperflow.cmd" not in names
     assert "not a self-contained portable runtime" in readme
@@ -97,9 +85,10 @@ def test_uninstall_does_not_delete_vault() -> None:
 
 def test_offline_installer_executes_console_script_outside_bundle(
     tmp_path: Path,
+    release_dist: Path,
 ) -> None:
     windows = sys.platform == "win32"
-    archive_path = _offline_archive()
+    archive_path = release_dist / f"PaperFlow-Offline-Installer-{VERSION}.zip"
     extraction = tmp_path / "包含 中文 and spaces"
     with zipfile.ZipFile(archive_path) as archive:
         archive.extractall(extraction)
@@ -139,7 +128,22 @@ def test_offline_installer_executes_console_script_outside_bundle(
         if argument == "--version":
             assert VERSION.encode() in result.stdout
     vault = tmp_path / "do-not-delete-vault"
-    vault.mkdir()
+    config = tmp_path / "isolated.yaml"
+    config.write_text("obsidian:\n  install_form_flow: false\n", encoding="utf-8")
+    for args in (["init", "--non-interactive", "--config", str(config)], ["validate"]):
+        result = subprocess.run(
+            [
+                str(scripts / ("paperflow.exe" if windows else "paperflow")),
+                *args,
+                "--vault",
+                str(vault),
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
     marker = vault / "user-note.md"
     marker.write_text("private", encoding="utf-8")
     uninstall = (

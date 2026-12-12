@@ -22,17 +22,19 @@ def render_record(cfg: Config, record: dict[str, Any], cancellation_token: Any |
     # A Zotero snapshot can arrive before analysis. Only that projection needs
     # placeholder values; legacy Vaults can use different template fallbacks.
     if record.get("system_import_method") == "zotero" and not record.get("ai_analysis_status"):
+        from paperflow.obsidian.view_model import section_bodies
         from paperflow.pipeline.import_paper import pending_analysis
 
-        record = {
-            **pending_analysis(),
-            "version_change_note": "",
-            "ai_analysis_provider": "",
-            "ai_analysis_model": "",
-            "ai_analysis_prompt_version": "",
-            "ai_analyzed_at": None,
-            **record,
-        }
+        if not all(section_bodies(record).values()):
+            record = {
+                **pending_analysis(),
+                "version_change_note": "",
+                "ai_analysis_provider": "",
+                "ai_analysis_model": "",
+                "ai_analysis_prompt_version": "",
+                "ai_analyzed_at": None,
+                **record,
+            }
     record = compose_record(
         cfg.root,
         {"paper_uid": record["paper_uid"], "metadata": record},

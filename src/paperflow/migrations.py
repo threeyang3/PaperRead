@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import shutil
-from pathlib import Path
 
 from paperflow.config import Config
 from paperflow.database import Database
 from paperflow.obsidian.note_renderer import render_paper
+from paperflow.paths.service import extracted_text_path
 from paperflow.pipeline.resources import GENERIC_HOSTS, find_resource_links, plausible_resource_url
 from urllib.parse import urlsplit
 from ruamel.yaml import YAML
@@ -25,7 +25,9 @@ def migrate_v2(cfg: Config, dry_run: bool = True) -> dict:
         record = json.loads(json_path.read_text(encoding="utf-8"))
         all_uids.append(record["paper_uid"])
         before = {key: record.get(key) for key in ["ai_topic_primary", "ai_topics", "paper_project_url", "paper_code_url", "paper_dataset_url", "paper_published_venue", "system_requires_manual_review"]}
-        cache = cfg.root / ".paperflow/cache" / f"{safe_slug(record['paper_uid'])}.txt"
+        cache = extracted_text_path(
+            cfg.root, record["paper_uid"], int(record.get("paper_arxiv_version") or 1)
+        )
         text = record.get("paper_abstract", "")
         if cache.exists():
             text += "\n" + cache.read_text(encoding="utf-8", errors="replace")

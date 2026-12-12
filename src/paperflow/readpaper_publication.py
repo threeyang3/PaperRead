@@ -29,9 +29,12 @@ def _settings(vault: Path) -> Path:
 
 
 def _outbox(vault: Path, config: dict) -> Path:
-    return (
-        vault / ".paperflow/state/readpaper-publication" / sha256_bytes(config["remote"].encode())
+    folder = resolve_under(
+        vault, ".paperflow", "state", "readpaper-publication", sha256_bytes(config["remote"].encode())
     )
+    if (folder / "pending").is_symlink():
+        raise ValueError("Expected a regular publication queue directory")
+    return folder
 
 
 def _remote(repo: Path) -> str:
@@ -109,9 +112,22 @@ def enqueue_turn(vault: Path, turn: dict, *, include_existing: bool = False) -> 
 
 
 def _enqueue(folder: Path, turn: dict) -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", turn["id"]):
+        raise ValueError("Invalid publication queue identity")
+    if (folder / "pending" / f"{turn['id']}.json").is_symlink():
+        raise ValueError("Expected a regular publication queue file")
     item = resolve_under(folder, "pending", turn["id"] + ".json")
-    if not item.is_file():
-        atomic_json(item, {k: turn[k] for k in ("id", "paper_uid", "source_version")})
+    fields = {k: turn[k] for k in ("id", "paper_uid", "source_version")}
+    if item.is_file():
+        try:
+            queued = _object(item)
+        except ValueError:
+            queued = {}
+        # Preserve backoff for a valid job. A validated turn can also rebuild
+        # its own damaged queue entry during history reconciliation.
+        if all(queued.get(k) == v for k, v in fields.items()):
+            return
+    atomic_json(item, fields)
 
 
 def _read_turn(vault: Path, item: dict) -> tuple[dict, dict]:
@@ -176,7 +192,7 @@ def _publish(config: dict, vault: Path, item: dict) -> str:
                 "commit.gpgSign=false",
                 "commit",
                 "-m",
-                f"Archive GPT Pro discussion for {turn['paper_uid']} [skip ci]",
+                f"Archive GPT Pro discussion for {turn['paper_uid']}",
             )
             _git(stage, "push", config["remote"], "HEAD:refs/heads/main", authenticated=True)
         return _git(stage, "rev-parse", "HEAD")
@@ -221,18 +237,36 @@ def publish_pending(vault: Path, *, startup: bool = False) -> None:
             config["history"] = _reconcile(vault, config, folder)
             atomic_json(path, config)
         pending = folder / "pending"
-        for job in sorted(pending.glob("*.json"), key=lambda p: p.stat().st_mtime_ns):
-            item = _object(job)
-            if time.time() < item.get("retry_after", 0):
-                continue
-            result = {"id": item["id"], "paper_uid": item["paper_uid"], "at": iso_utc()}
+        for job in sorted(pending.glob("*.json"), key=lambda p: p.lstat().st_mtime_ns):
+            result: dict = {"id": job.stem, "paper_uid": "", "at": iso_utc()}
+            item: dict | None = None
             try:
-                if not re.fullmatch(r"[0-9a-f]{64}", job.stem) or job.stem != item["id"]:
+                if job.is_symlink() or not job.is_file():
+                    raise ValueError("Expected a regular publication queue file")
+                item = _object(job)
+                if time.time() < item.get("retry_after", 0):
+                    continue
+                item_id = item["id"]
+                paper_uid = item["paper_uid"]
+                if not isinstance(item_id, str) or not isinstance(paper_uid, str):
+                    raise ValueError("Invalid publication queue fields")
+                if not re.fullmatch(r"[0-9a-f]{64}", job.stem) or job.stem != item_id:
                     raise ValueError("Invalid publication queue identity")
+                if type(item.get("source_version")) is not int or item["source_version"] < 1:
+                    raise ValueError("Invalid publication source version")
+                result["paper_uid"] = paper_uid
                 result["commit"] = _publish(config, vault, item)
-            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                item.update(error=str(exc), retry_after=time.time() + 60)
-                atomic_json(job, item)
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                RuntimeError,
+                subprocess.TimeoutExpired,
+            ) as exc:
+                if item is not None:
+                    item.update(error=str(exc), retry_after=time.time() + 60)
+                    atomic_json(job, item)
                 result["error"] = str(exc)
             atomic_json(folder / "last-result.json", result)
             if "commit" in result:

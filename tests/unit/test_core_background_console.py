@@ -29,9 +29,8 @@ def test_windows_core_reports_unexpected_http_exit(monkeypatch) -> None:
     assert events == ["core-start", "core-stop", "tray-stop"]
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows console process flags")
 def test_background_core_and_venv_child_have_no_console(tmp_path: Path, monkeypatch) -> None:
-    """Exercise the launcher through a real Windows Python subprocess.
+    """Check session readiness everywhere and probe a real Python child on Windows.
 
     The venv launcher redirects to the base interpreter. DETACHED_PROCESS can
     make that child open its own console, even when NO_WINDOW is also set.
@@ -41,6 +40,10 @@ def test_background_core_and_venv_child_have_no_console(tmp_path: Path, monkeypa
     (tmp_path / "data").mkdir()
 
     def capture_launch(command, **kwargs):
+        assert kwargs["close_fds"] is True
+        if os.name != "nt":
+            assert kwargs["start_new_session"] is True
+            return SimpleNamespace(poll=lambda: None)
         assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
         assert not kwargs["creationflags"] & subprocess.DETACHED_PROCESS
         probe = popen(
@@ -53,25 +56,39 @@ def test_background_core_and_venv_child_have_no_console(tmp_path: Path, monkeypa
         stdout, stderr = probe.communicate(timeout=15)
         assert probe.returncode == 0, stderr.decode(errors="replace")
         consoles.append(json.loads(stdout))
-        class Launched:
-            def poll(self):
-                return 0
-        return Launched()
+        return SimpleNamespace(poll=lambda: None)
 
     session = {"pid": 12345, "base_url": "http://127.0.0.1:23140"}
-    sessions = iter([None, session])
-    monkeypatch.setattr(cli, "read_session", lambda _root: next(sessions))
+    elapsed = 0.0
+    checked = []
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def check_core(root):
+        checked.append(root)
+        if len(checked) == 1:
+            raise ValueError("session present but not yet ready")
+        return session
+
+    monkeypatch.setattr(cli, "read_session", lambda _root: session if elapsed >= 6 else None)
     monkeypatch.setattr(cli.subprocess, "Popen", capture_launch)
-    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
-    class Healthy:
-        def __enter__(self):
-            return self
-        def __exit__(self, *_args):
-            pass
-    monkeypatch.setattr(cli.urllib.request, "urlopen", lambda *_args, **_kwargs: Healthy())
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr("paperflow.obsidian.onboarding.check_core", check_core)
     result = CliRunner().invoke(cli.app, ["zotero", "service", "start", "--data-root", str(tmp_path)])
     assert result.exit_code == 0, result.output
-    assert consoles == [0]
+    assert json.loads(result.stdout)["status"] == "started"
+    assert checked == [tmp_path.resolve()] * 2
+    if os.name == "nt":
+        assert consoles == [0]
+
+
+def test_background_core_reports_child_exit_without_waiting(tmp_path, monkeypatch):
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(poll=lambda: 3))
+    with pytest.raises(cli.typer.BadParameter, match="exited with status 3"):
+        cli._start_core_process(tmp_path, tmp_path, None, auto_port=True)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")

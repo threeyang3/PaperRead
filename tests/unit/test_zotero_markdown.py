@@ -93,3 +93,62 @@ def test_full_analysis_sections_keep_evidence_and_unknowns_without_fabrication()
     assert "Training data unavailable" in text
     assert "## 费曼问题" not in text
     assert build_ai_markdown(record) == text
+
+
+def test_zotero_reading_interleaves_key_figures_and_keeps_original_captions(tmp_path: Path):
+    root = tmp_path / "临时库"
+    root.mkdir()
+    (root / "阅读 原文.pdf").write_bytes(b"%PDF-1.7")
+    assets = []
+    for number, kind in enumerate(["figure", "result", "architecture", "result"], start=1):
+        image = root / f"fig{number}.png"
+        image.write_bytes(b"image")
+        assets.append({
+            "kind": kind, "figure_number": str(number), "page": number,
+            "path": image.name, "caption": f"Original caption {number}.\nSecond line.",
+        })
+    (tmp_path / "outside.png").write_bytes(b"outside")
+    record = {
+        "paper_uid": "arxiv:2504.16054", "paper_pdf_path": "阅读 原文.pdf",
+        "ai_summary_short": "摘要",
+        "sections": {
+            "problem": "### 全文速览与核心定位\n\n研究动机", "contributions": ["贡献"],
+            "method": "### 方法核心分析\n\n方法文字", "experiments": "实验条件",
+            "results": "结果对比", "limitations": "泛化边界",
+        },
+        "extraction": {"visual_assets": [*assets, assets[1], {**assets[0], "path": "../outside.png"},
+                                         {**assets[0], "path": "missing.png"}]},
+    }
+    text = build_ai_markdown(record, root=root)
+    order = [
+        "完整精读", "摘要", "## 全文速览与核心定位", "## 方法核心分析", "方法文字", "fig3.png",
+        "实验条件", "结果对比", "fig2.png", "泛化边界", "## 更多论文原图", "fig1.png", "fig4.png",
+    ]
+    assert [text.index(part) for part in order] == sorted(text.index(part) for part in order)
+    assert text.count("方法核心分析") == 1 and text.count("fig2.png") == 1
+    assert "outside.png" not in text and "missing.png" not in text
+    assert "Original caption 3.\n> Second line." in text
+    assert (root / "阅读 原文.pdf").as_uri() + "#page=3" in text
+    assert build_ai_markdown(record, root=root) == text
+
+
+def test_zotero_reading_never_labels_followups_as_full_analysis(tmp_path: Path):
+    from paperflow.pipeline.import_paper import pending_analysis
+
+    record = {"paper_uid": "arxiv:2504.16054", "paper_pdf_path": "v1.pdf", "system_content_hash": "a" * 64}
+    empty = build_ai_markdown(record, root=tmp_path)
+    assert "analysis_status: pending" in empty and "完整精读" not in empty
+    turns = tmp_path / "v1.reading/turns"
+    turns.mkdir(parents=True)
+    turn = {
+        "pdf_sha256": "a" * 64, "paper_uid": record["paper_uid"], "section": "experiments",
+        "id": "b" * 64, "question": "条件是什么？", "answer": "仅室内。",
+        "local_date": "2026-12-13", "discussed_at": "2026-12-13T09:00:00+08:00",
+        "provider": "chatgpt-web", "model": "test",
+    }
+    (turns / (turn["id"] + ".json")).write_text(json.dumps(turn), encoding="utf-8")
+    text = build_ai_markdown({**record, **pending_analysis()}, root=tmp_path)
+    assert "仅有追问 · 本版追问 1 轮" in text and "## 实验设计" in text and "仅室内。" in text
+    assert "完整精读" not in text and "尚未执行 AI 分析" not in text and "待分析" not in text
+    failed = build_ai_markdown({**record, "ai_analysis_status": "failed"}, root=tmp_path)
+    assert "分析失败 · 本版追问 1 轮" in failed and "仅室内。" in failed

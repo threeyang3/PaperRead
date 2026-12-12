@@ -15,6 +15,7 @@ class ParsedInput:
     arxiv_id: str = ""
     version: int = 1
     doi: str = ""
+    version_explicit: bool = False
 
 
 def normalize_url(value: str) -> str:
@@ -35,7 +36,14 @@ def parse_input(value: str) -> ParsedInput:
     if arxiv and ("arxiv" in value.lower() or value.lower().endswith(".pdf") or value == arxiv.group(0)):
         base = arxiv.group("id")
         version = int(arxiv.group("version") or 1)
-        return ParsedInput("arxiv", f"https://arxiv.org/abs/{base}v{version}", base, version)
+        if version < 1:
+            raise ValueError("arXiv version must be positive")
+        explicit = arxiv.group("version") is not None
+        suffix = f"v{version}" if explicit else ""
+        return ParsedInput(
+            "arxiv", f"https://arxiv.org/abs/{base}{suffix}", base, version,
+            version_explicit=explicit,
+        )
     doi = DOI_RE.search(value)
     if doi:
         normalized = doi.group("doi").rstrip(".,;").lower()

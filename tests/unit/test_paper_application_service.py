@@ -127,7 +127,7 @@ def test_service_contract_covers_analyze_refresh_render_and_inspect(
         json.dumps(
             {
                 "paper_uid": uid,
-                "paper_abs_url": "https://arxiv.org/abs/2601.10002",
+                "paper_abs_url": "https://arxiv.org/abs/2601.10002v1",
                 "paper_title": "Service contract fixture",
                 "paper_arxiv_id": "2601.10002",
                 "paper_arxiv_version": 1,
@@ -144,11 +144,11 @@ def test_service_contract_covers_analyze_refresh_render_and_inspect(
         "analyze_uid",
         lambda *_args: {"status": "updated", "paper_uid": uid},
     )
-    monkeypatch.setattr(
-        service_module,
-        "import_paper",
-        lambda *_args, **_kwargs: {"status": "updated", "paper_uid": uid},
-    )
+    def refresh_from_source(cfg, source, *, force):
+        assert source == "https://arxiv.org/abs/2601.10002" and force
+        return {"status": "updated", "paper_uid": uid}
+
+    monkeypatch.setattr(service_module, "import_paper", refresh_from_source)
     rendered = service.config.root / "10 Papers/2026/service-contract.md"
     monkeypatch.setattr(service_module, "render_uid", lambda *_args: rendered)
 

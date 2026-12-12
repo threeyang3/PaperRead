@@ -15,7 +15,30 @@ function readerSection(question, previous) {
   return topics.find(([, pattern]) => pattern.test(question))?.[0] || previous || "problem";
 }
 
-function sidebarPacket(turn, source, previous) {
+const heldReaderReply = Symbol("heldReaderReply");
+const readerProtocols = new Set(["paperflow.discussion.v1", "paperflow.web-analysis.v1"]);
+const readerEnvelopeMarker = /"protocol"\s*:\s*"paperflow\.(?:web-analysis|discussion)\./i;
+
+function structuredReaderReply(answer) {
+  // Match the clipboard importer. Never forward an incomplete or ambiguous
+  // PaperFlow envelope as an ordinary question for automatic publication.
+  const content = answer.trim().replace(/\r\n/g, "\n");
+  let parsed;
+  try { parsed = JSON.parse(content); } catch (_) {}
+  if (readerProtocols.has(parsed?.protocol)) return parsed;
+  const packets = [];
+  const remainder = content.replace(/^```(?:json)?[ \t]*\n([\s\S]*?)\n```[ \t]*$/gim, (block, body) => {
+    let value;
+    try { value = JSON.parse(body); } catch (_) { return block; }
+    if (!readerProtocols.has(value?.protocol)) return block;
+    packets.push(value);
+    return "";
+  });
+  if (packets.length > 1 || readerEnvelopeMarker.test(remainder)) return heldReaderReply;
+  return packets[0];
+}
+
+function sidebarPacket(turn, source, previous, hold = () => {}) {
   const host = /^https:\/\/([a-z0-9.-]+)(?:[/?#]|$)/i.exec(turn.url || "")?.[1]?.toLowerCase();
   const provider = Object.hasOwn(readerSites, host) && readerSites[host];
   if (!provider || !turn.model || !turn.question.trim() || !turn.answer.trim()) return null;
@@ -30,11 +53,18 @@ function sidebarPacket(turn, source, previous) {
   };
   // A prompted structured reply already carries its own identity and section.
   // Only accept it if the independent Reader evidence agrees.
-  const fenced = turn.answer.match(/^```(?:json)?\s*\n([\s\S]*?)\n```\s*$/i);
-  let structured;
-  try { structured = JSON.parse(fenced ? fenced[1] : turn.answer); } catch (_) {}
-  if (["paperflow.discussion.v1", "paperflow.web-analysis.v1"].includes(structured?.protocol)) {
-    if (Object.entries(identity).some(([key, value]) => structured[key] !== value)) return null;
+  const structured = structuredReaderReply(turn.answer);
+  const initial = turn.question.includes("Fixed envelope fields:") &&
+    turn.question.includes("paperflow.web-analysis.v1");
+  if (structured === heldReaderReply || (initial && structured?.protocol !== "paperflow.web-analysis.v1")) {
+    hold("未识别到唯一完整的 PaperFlow 回复。请在 GPT Pro 核对并导入完整 JSON。");
+    return null;
+  }
+  if (structured) {
+    if (Object.entries(identity).some(([key, value]) => structured[key] !== value)) {
+      hold("回复与当前论文、PDF 版本或服务不符，已保留在 GPT Pro。");
+      return null;
+    }
     return structured;
   }
   return { ...identity, protocol: "paperflow.discussion.v1", section, model: turn.model,
@@ -77,8 +107,9 @@ class PaperFlowReaderDiscussions {
     const rows = await db.execute(readerHistoryScopes, { since: this.state.since });
     for (const row of rows) {
       if (!this.active) return;
-      try { await this.scanConversation(db, row); }
-      catch (error) { complete = false; this.report(error); }
+      const context = {};
+      try { await this.scanConversation(db, row, context); }
+      catch (error) { complete = false; this.report(error, context.uid); }
     }
     return complete;
   }
@@ -89,7 +120,7 @@ class PaperFlowReaderDiscussions {
     this.state.conversations = conversations;
   }
 
-  async scanConversation(db, row) {
+  async scanConversation(db, row, context = {}) {
     const field = key => row.getResultByName(key);
     const scope = field("scope_key"), conversation = field("conversation_id");
     const key = JSON.stringify([scope, conversation]);
@@ -106,6 +137,8 @@ class PaperFlowReaderDiscussions {
         || (meta.libraryID && Number(meta.libraryID) !== library)) return;
     const paper = await this.resolve(library, attachment, meta.parentItemKey);
     if (!paper) return;
+    // A failure can precede staging. Never infer its paper from the open tab.
+    context.uid = paper.paper_uid;
     // A reply can complete in place after a later turn is already archived.
     // Older checkpoints need one scan to discover outstanding placeholders.
     const since = cursor.pending ? cursor.time : this.state.since;
@@ -131,11 +164,21 @@ class PaperFlowReaderDiscussions {
         continue;
       }
       if (!pending && (time < cursor.time || (time === cursor.time && cursor.seen.includes(turnKey)))) continue;
-      if (!source) source = await this.stage(paper);
-      if (!source?.sha256 || source.status === "manual-review") throw Error("waiting for matching PDF");
+      if (!source) {
+        source = await this.stage(paper);
+        context.uid = source?.snapshot?.paper_uid || context.uid;
+      }
+      if (!source?.sha256 || source.status === "manual-review") throw Error("正在等待与论文库版本一致的 PDF。");
       if (!this.active) return;
       const section = await this.deliverTurn(at, source, pending?.section ?? cursor.section, db);
       if (!this.active) return;
+      if (section === heldReaderReply) {
+        // Revisit this row when the history changes, without blocking later turns.
+        remaining[turnKey] = pendingTurns[turnKey] = {
+          time, section: pending?.section ?? cursor.section ?? "problem",
+        };
+        continue;
+      }
       // A recovered reply can share the later turn's millisecond timestamp.
       const updatesTopic = time > cursor.time || (time === cursor.time &&
         (!pending || cursor.seen.every(seen => JSON.parse(seen)[2] <= position)));
@@ -154,20 +197,26 @@ class PaperFlowReaderDiscussions {
   }
 
   async deliverTurn(at, source, previousSection, db) {
+    const report = error => this.report(error, source.snapshot.paper_uid);
     if (source.modified > at("asked")) {
-      this.report(Error("PDF 在提问后已更换，原回复保留在 GPT Pro 中"));
+      report(Error("PDF 在提问后已更换，原回复保留在 GPT Pro 中"));
       return;
     }
+    let held = false;
     const packet = sidebarPacket({
       time: at("time"), url: at("url"), api: at("api"), model: at("model"),
       question: at("question"), answer: at("answer"),
-    }, source, previousSection);
+    }, source, previousSection, message => {
+      held = true;
+      report(Error(message));
+    });
+    if (held) return heldReaderReply;
     if (!packet) return;
-    const waiting = this.pendingRoute?.();
+    const waiting = this.pendingRoute?.(packet.paper_uid);
     if (waiting && waiting.uid === packet.paper_uid && waiting.question === at("question").trim() &&
         at("asked") >= waiting.since) {
       if (packet.provider !== "chatgpt-web") {
-        this.report(Error("本轮选择了 ChatGPT，其他服务的回复保留在 GPT Pro 中。"));
+        report(Error("本轮选择了 ChatGPT，其他服务的回复保留在 GPT Pro 中。"));
         return;
       }
       throw Error("正在核对本轮 ChatGPT 对话归属");
@@ -175,11 +224,18 @@ class PaperFlowReaderDiscussions {
     if (packet.provider === "chatgpt-web" && this.threads) {
       this.threadIndex ??= await this.threads.read(db);
       if (this.threads.conflicts(this.threadIndex, packet.paper_uid, at("url"))) {
-        this.report(Error("同一个 ChatGPT 对话关联了不同论文。这条回复保留在 GPT Pro 中，已暂停自动归档。"));
+        report(Error("同一个 ChatGPT 对话关联了不同论文。这条回复保留在 GPT Pro 中，已暂停自动归档。"));
         return;
       }
     }
-    const receipt = await this.save(packet);
+    let receipt;
+    try {
+      receipt = await this.save(packet);
+    } catch (error) {
+      if (error.httpStatus !== 400) throw error;
+      report(error);
+      return heldReaderReply;
+    }
     if (receipt?.paper_uid !== source.snapshot.paper_uid) throw Error("missing PaperFlow receipt");
     return packet.section;
   }

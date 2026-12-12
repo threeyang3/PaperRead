@@ -89,10 +89,76 @@ assert.ok(source.includes("PaperFlow：连接 Core"));
 assert.ok(source.includes("PaperFlow：从 Core 导入论文及 PDF"));
 assert.ok(source.includes("scheduleProjectionJob"));
 assert.ok(source.includes("已复用既有分析并开始双端呈现"));
-assert.ok(source.includes("Core 未接受 Zotero mapping"));
+assert.ok(source.includes("Core 未确认 Zotero 条目映射"));
 assert.ok(source.includes("以后 Core 重启会自动续期会话"));
 
 console.log("PaperFlow Zotero native prompt service tests passed");
+
+async function testNativeProbeRenewal() {
+  const { createHash, webcrypto } = require("node:crypto");
+  const probe = { crypto: webcrypto, TextEncoder };
+  const file = path.resolve(__dirname, "../../scripts/zotero_native_probe.js");
+  vm.runInNewContext(fs.readFileSync(file, "utf8"), probe, { filename: file });
+  const tokenPref = "extensions.paperflow-zotero.coreToken";
+  const pairPref = "extensions.paperflow-zotero.pairingId";
+  const pairing = "original-test-pairing";
+  const expected = createHash("sha256").update(pairing).digest("hex");
+  const token = "rotated-test-token";
+  function verify({ initialToken, initialPair = pairing, finalPair = initialPair, connected = true, finalToken = token }) {
+    const prefs = new Map([[tokenPref, initialToken], [pairPref, initialPair]]);
+    const bridge = {
+      get: (key, fallback) => prefs.get(key) ?? fallback,
+      async status() {
+        prefs.set(tokenPref, finalToken);
+        prefs.set(pairPref, finalPair);
+        return { connected };
+      },
+    };
+    return probe.verifyRenewal(bridge, token, tokenPref, pairPref, expected);
+  }
+  // A startup status request may have refreshed the session before the probe.
+  for (const initialToken of ["previous-test-token", token]) {
+    assert.deepStrictEqual({ ...await verify({ initialToken }) },
+      { ok: true, sessionRenewed: true, samePairing: true });
+  }
+  await assert.rejects(() => verify({ initialToken: "" }));
+  await assert.rejects(() => verify({ initialToken: token, initialPair: "" }));
+  await assert.rejects(() => verify({ initialToken: token, initialPair: "different-pairing" }));
+  await assert.rejects(() => verify({ initialToken: "previous-test-token", finalPair: "replacement-pairing" }));
+  await assert.rejects(() => verify({ initialToken: token, connected: false }));
+  await assert.rejects(() => verify({ initialToken: "previous-test-token", finalToken: "previous-test-token" }));
+
+  // Exercise the shutdown fallback with a mock toolkit that never exits.
+  async function quitModes({ phase = "renewal", ok = true, marked = true, sameProfile = true, silent = true } = {}) {
+    const modes = [];
+    const profile = {
+      equals: other => other === profile,
+      clone: () => ({
+        append: name => assert.strictEqual(name, ".paperflow-native-e2e"),
+        exists: () => marked, isFile: () => true,
+      }),
+    };
+    probe.optionsPath = "fixture";
+    probe.phase = phase;
+    vm.runInContext("options = { phase }", probe);
+    probe.Components = { interfaces: { nsIAppStartup: { eAttemptQuit: 1, eForceQuit: 2 } } };
+    probe.Services = {
+      startup: { wasSilentlyStarted: silent, quit: mode => modes.push(mode) },
+      dirsvc: { get: () => profile },
+    };
+    probe.Zotero = {
+      isMac: true, uiReadyPromise: Promise.resolve(), Promise: { delay: async () => {} },
+      File: { pathToFile: () => ({ parent: sameProfile ? profile : {} }) },
+    };
+    await probe.quitProbe({ ok, samePairing: true, sessionRenewed: true });
+    return modes;
+  }
+  assert.deepStrictEqual(await quitModes(), [1, 2]);
+  for (const args of [{ phase: "workflow" }, { ok: false }, { marked: false }, { sameProfile: false }, { silent: false }]) {
+    assert.deepStrictEqual(await quitModes(args), [1]);
+  }
+}
+testNativeProbeRenewal().catch(error => { console.error(error); process.exitCode = 1; });
 
 class LoadedCoreClient {}
 const loaderSandbox = {
@@ -328,16 +394,17 @@ async function testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis() {
   vm.runInContext(source, ui);
   const item = { id: 17, key: "PARENT", libraryID: 1, isRegularItem: () => true };
   const paper = { paper_uid: "arxiv:2606.11184" };
-  let attachment, storedHash = "";
+  let attachment, storedHash = "", guarded = true;
   const calls = [];
   ui.loadZoteroApi = () => class {
     getItemById() { return item; }
     inCollection() { throw Error("Import must not depend on collection membership"); }
     paperSnapshot() { return paper; }
     pdfAttachment() { return attachment; }
-    migrationSnapshot() { return { items: [item] }; }
+    migrationSnapshot() { return { items: [{ ...paper, item_key: item.key, library_id: item.libraryID }] }; }
   };
   ui.configuredCore = () => ({
+    itemStatus: () => ({ linked: false, mapping_identity_guard: guarded }),
     importPaper() { calls.push("metadata"); return { pdf_sha256: storedHash }; },
     uploadPdfChunk(uid, bytes, options) {
       assert.equal(uid, paper.paper_uid);
@@ -359,6 +426,9 @@ async function testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis() {
   await Promise.all([sync(), sync()]);
   assert.equal(calls.filter(step => step === "pdf").length, 1);
   assert.equal(calls.filter(step => step === "mapping").length, 3);
+  guarded = false;
+  await assert.rejects(sync, /升级 PaperFlow Core/);
+  assert.equal(calls.filter(step => step === "mapping").length, 3, "a delayed item notification cannot bypass the guard");
 }
 
 Promise.all([testAnalysisQueuesOnlyVerifiedAttachments(), testPersonalLibrarySaveWaitsForPdfWithoutQueuingAnalysis(), testSavedReplyRecovery()]).catch((error) => {
@@ -380,9 +450,10 @@ async function testSilentArchiveFollowup() {
     createBibliographicItem() { calls.push("paper"); return { item }; },
     attachStoredPdf() { calls.push("pdf"); },
     attachAiMarkdown(_item, text) { if (!attachments.includes(text)) attachments.push(text); },
-    migrationSnapshot: () => ({ items: [item] }),
+    migrationSnapshot: () => ({ items: [{ paper_uid: uid, item_key: item.key }] }),
   };
   const client = {
+    itemStatus: () => ({ linked: false, mapping_identity_guard: true }),
     readpaperSync: () => ({ id: "vault", enabled, papers: { [uid]: { pdf_sha256: "pdf" } } }),
     getPaper: () => ({ paper: { paper_uid: uid } }), paperPdf: () => ({ sha256: "pdf" }),
     aiMarkdown: () => ({ content, content_sha256: content, paper_uid: uid }),
@@ -398,9 +469,272 @@ async function testSilentArchiveFollowup() {
   await ui.syncArchivePapers(client, api);
   assert.deepEqual(calls, first, "an updated discussion must reuse the paper and PDF");
   assert.deepEqual(attachments, ["first reading", content]);
+  const receipt = [...store.values()][0];
+  let unsafeWrite = false;
+  client.itemStatus = () => ({ linked: false });
+  client.migrationResults = () => { unsafeWrite = true; return { mappings: ["other"] }; };
+  content = "unlinked duplicate on an older Core";
+  await ui.syncArchivePapers(client, api);
+  assert.equal(unsafeWrite, false);
+  assert.equal(attachments.length, 2);
+  assert.equal([...store.values()][0], receipt, "an unconfirmed association cannot advance the archive cursor");
+  client.itemStatus = () => ({ linked: true, mapping: { paper_uid: uid, zotero: { item_key: item.key } } });
+  content = "linked update on an older Core";
+  await ui.syncArchivePapers(client, api);
+  assert.equal(unsafeWrite, false, "a legacy association can be used without rewriting it");
+  assert.equal(attachments.at(-1), content);
+  assert.notEqual([...store.values()][0], receipt);
   enabled = false;
   content = "paused";
   await ui.syncArchivePapers(client, api);
-  assert.equal(attachments.length, 2);
+  assert.equal(attachments.length, 3);
 }
 testSilentArchiveFollowup().catch(error => { console.error(error); process.exitCode = 1; });
+
+async function testGptProPreparation() {
+  const prefs = new Map();
+  const tabs = { selectedID: "zotero-pane" };
+  const paper = { id: 7, key: "PAPER001", libraryID: 1, isRegularItem: () => true,
+    getAttachments: () => [8, 9], getField: field => ({ title: "Paper", url: "https://arxiv.org/abs/2504.16054" })[field] || "" };
+  const attachment = id => ({ id, parentItem: paper, libraryID: 1, isPDFAttachment: () => true,
+    attachmentContentType: "application/pdf", getFilePathAsync: () => String(id) });
+  const attachments = { 8: attachment(8), 9: attachment(9) };
+  let selection = [attachments[9]], active, clipboard = "", copies = 0;
+  const win = { Zotero_Tabs: tabs, ZoteroPane: { getSelectedItems: () => selection },
+    Meet: { Connector: { AI: "Gemini", time: Date.now() / 1000, url: "https://gemini.google.com/app/abc" } } };
+  const opened = [], paths = [];
+  const utils = { copyTextToClipboard: async text => { copies++; clipboard = text; },
+    getClipboard: () => clipboard.replace(/\n/g, "\r\n") };
+  const ui = {
+    console, crypto: require("node:crypto").webcrypto, TextEncoder,
+    IOUtils: { read: async file => { paths.push(file); return new TextEncoder().encode("%PDF-1.7\n" + file); } },
+    Zotero: {
+      getMainWindow: () => win, isMac: true, Libraries: { userLibraryID: 1 },
+      Prefs: { get: key => prefs.get(key), set: (key, value) => prefs.set(key, value) },
+      Items: { getAsync: id => attachments[id] }, Utilities: { Internal: utils },
+      Reader: { getByTabID: tab => tab === "reader" ? active : null,
+        open: async id => { opened.push(id); tabs.selectedID = "reader"; return active = { itemID: id }; } },
+    },
+  };
+  vm.createContext(ui);
+  vm.runInContext(source, ui);
+  vm.runInContext(fs.readFileSync(path.resolve(__dirname,
+    "../../integrations/zotero-paperflow/src/zotero-api.js"), "utf8"), ui);
+  ui.loadZoteroApi = () => ui.PaperFlowZoteroApi;
+  const uid = "arxiv:2504.16054";
+  let mapping = null, mappings = 0, onPrepare = () => {}, guard;
+  const client = {
+    itemStatus: () => ({ linked: Boolean(mapping), mapping, item_key: paper.key, ...guard }),
+    migrationResults: snapshot => {
+      const [entry] = snapshot.items;
+      assert.equal(snapshot.items.length, 1);
+      assert.equal(entry.paper_uid, uid);
+      assert.equal(entry.item_key, paper.key);
+      assert.equal(entry.library_id, paper.libraryID);
+      mapping = { paper_uid: uid, zotero: entry };
+      mappings++;
+      return { mappings: ["paper.json"], rejected: [] };
+    },
+    importPaper: () => ({ source_version: 1 }),
+    uploadPdfChunk: (_uid, _bytes, options) => ({ status: "stored", sha256: options.sha256 }),
+    prepareGptPro(paper_uid, provider, pdf_sha256) {
+      onPrepare();
+      return { paper_uid, provider, pdf_sha256, source_version: 1, producer: "gpt-pro",
+        protocol: "paperflow.web-analysis.v1", prompt: "精读\n提示词" };
+    },
+  };
+  ui.configuredCore = () => client;
+  const providerKey = "extensions.paperflow-zotero.gptProvider";
+  const mode = "extensions.paperflow-zotero.macReader.enabled";
+  const menu = [], commands = [], notices = [];
+  win.document = {
+    getElementById: () => ({ appendChild: item => menu.push(item) }),
+    createXULElement: () => ({ setAttribute(key, value) { this[key] = value; },
+      addEventListener(event, handler) { this[event] = handler; } }),
+  };
+  ui.center = { open: () => true, showAnalysis: options => commands.push(options.prepare) };
+  ui.notify = text => notices.push(text);
+  vm.runInContext("controlCenter = center", ui);
+  ui.addMenuItem();
+  const prepare = menu.find(item => item.id === "paperflow-zotero-gpt-pro");
+  assert.equal(prepare.label, "PaperFlow：准备 GPT Pro 精读");
+  await prepare.command();
+  await ui.openGptProReading(attachments[9]);
+  await ui.openGptProReading(attachments[8]);
+  assert.deepEqual(commands, [true, true]);
+  assert.match(notices[0], /切换/);
+  ui.center.open = () => false;
+  await prepare.command();
+  assert.equal(commands.length, 2);
+  assert.match(notices[1], /窗口/);
+  prefs.set(providerKey, "deepseek-web");
+  assert.equal(ui.gptProvider(), "gemini-web");
+  win.Meet.Connector.url = "https://gemini.google.com.example.org/";
+  assert.equal(ui.gptProvider(), "deepseek-web");
+  win.Meet.Connector.url = "https://gemini.google.com/app/abc";
+  win.Meet.Connector.time -= 180;
+  assert.equal(ui.gptProvider(), "deepseek-web");
+  prefs.set(mode, true);
+  assert.equal(ui.gptProvider(), "chatgpt-web");
+  await assert.rejects(() => ui.prepareGptPro("gemini-web"), /关闭 ChatGPT 论文模式/);
+  selection = [{ ...attachments[9], isPDFAttachment: () => false }];
+  await assert.rejects(() => ui.prepareGptPro(), /PDF 附件/);
+  selection = [attachments[9]];
+  for (guard of [undefined, { mapping_identity_guard: false }, { mapping_identity_guard: "true" }]) {
+    await assert.rejects(() => ui.prepareGptPro(), /升级 PaperFlow Core/);
+  }
+  assert.deepEqual([mappings, copies, paths.length, opened.length], [0, 0, 0, 0]);
+  guard = { mapping_identity_guard: true };
+  const message = await ui.prepareGptPro("chatgpt-web");
+  assert.match(message, /已复制.*ChatGPT.*粘贴.*发送/);
+  assert.ok(message.includes(uid + " v1"));
+  assert.equal(clipboard, "精读\n提示词");
+  assert.equal(prefs.get(providerKey), "chatgpt-web");
+  assert.deepEqual(paths, ["9", "8", "9"], "stage selected sibling first, then build the first mapping");
+  assert.equal(mappings, 1);
+  assert.deepEqual(opened, [9]);
+  selection = [paper];
+  guard = undefined; // An existing verified link still works on a legacy Core.
+  await ui.prepareGptPro("chatgpt-web");
+  assert.deepEqual(opened, [9], "do not reopen the active Reader");
+  assert.deepEqual(paths, ["9", "8", "9", "9"], "do not regenerate a correct mapping");
+  assert.equal(mappings, 1);
+  onPrepare = () => { active = { itemID: 8 }; };
+  await assert.rejects(() => ui.prepareGptPro("chatgpt-web"), /切换|不符/);
+  assert.equal(copies, 2, "same paper with a different active PDF must not overwrite the clipboard");
+  onPrepare = () => {};
+  tabs.selectedID = "zotero-pane";
+  ui.Zotero.Reader.open = async () => false;
+  await assert.rejects(() => ui.prepareGptPro("chatgpt-web"), /打开/);
+  assert.equal(copies, 2);
+  tabs.selectedID = "reader";
+  prefs.set(mode, false);
+  onPrepare = () => prefs.set(mode, true);
+  await assert.rejects(() => ui.prepareGptPro("gemini-web"), /关闭 ChatGPT 论文模式/);
+  assert.equal(copies, 2);
+  onPrepare = () => {};
+  prefs.set(mode, false);
+  utils.copyTextToClipboard = async () => false;
+  await assert.rejects(() => ui.prepareGptPro("gemini-web"), /剪贴板|复制/);
+  utils.copyTextToClipboard = async () => { clipboard = "truncated"; };
+  await assert.rejects(() => ui.prepareGptPro("gemini-web"), /剪贴板|复制/);
+  utils.copyTextToClipboard = async () => { throw Error("blocked"); };
+  await assert.rejects(() => ui.prepareGptPro("gemini-web"), /剪贴板|复制/);
+  const packet = client.prepareGptPro;
+  client.prepareGptPro = (...args) => ({ ...packet(...args), source_version: 2 });
+  await assert.rejects(() => ui.prepareGptPro("gemini-web"), /不符/);
+  assert.equal(prefs.get(providerKey), "chatgpt-web");
+  const priorReads = paths.length;
+  mapping = { ...mapping, paper_uid: "doi:other" };
+  await assert.rejects(() => ui.prepareGptPro(), /已关联其他/);
+  assert.equal(paths.length, priorReads, "existing identity conflict must stop before staging a PDF");
+  mapping = null;
+  guard = { mapping_identity_guard: true };
+  client.importPaper = () => ({ status: "manual-review" });
+  await assert.rejects(() => ui.prepareGptPro(), /条目信息有冲突/);
+  client.importPaper = () => ({ source_version: 1 });
+  client.uploadPdfChunk = () => ({ status: "manual-review" });
+  await assert.rejects(() => ui.prepareGptPro(), /PDF.*版本不同/);
+  assert.equal(mappings, 1);
+  client.uploadPdfChunk = (_uid, _bytes, options) => ({ status: "stored", sha256: options.sha256 });
+  client.migrationResults = () => ({ mappings: [], rejected: [{ reason: "mapping-identity-conflict" }] });
+  await assert.rejects(() => ui.prepareGptPro(), /保留原映射/);
+  client.migrationResults = () => ({ mappings: [] });
+  await assert.rejects(() => ui.prepareGptPro(), /未确认.*映射/);
+  let read = 0;
+  ui.IOUtils.read = async file => new TextEncoder().encode("%PDF-1.7\n" + file + ++read);
+  await assert.rejects(() => ui.prepareGptPro(), /PDF.*发生变化/);
+  paper.libraryID = 2;
+  await assert.rejects(() => ui.prepareGptPro(), /个人文库/);
+  assert.equal(copies, 2);
+}
+testGptProPreparation().catch(error => { console.error(error); process.exitCode = 1; });
+
+async function testReaderReceiptsByPaper() {
+  const prefs = new Map();
+  let poll, handler, revision = 0, refreshes = 0, dbOpen = false;
+  const win = {
+    setTimeout(fn) { poll = fn; return 1; }, clearTimeout() {},
+    ChromeUtils: { importESModule: () => ({ Sqlite: { openConnection: async options => {
+      assert.equal(options.readOnly, true);
+      dbOpen = true;
+      return { async close() { dbOpen = false; } };
+    } } }) },
+  };
+  const parent = { key: "PAPER001", libraryID: 1 };
+  const attachment = { id: 32, key: "FILE0001", getFilePathAsync: () => "/fixture/file.pdf", sha256: "a".repeat(64) };
+  let links = 0;
+  const client = { token: "fixture", baseUrl: "fixture",
+    itemStatus: () => ({ linked: false, mapping_identity_guard: true }),
+    importPaper: () => ({ source_version: 1, pdf_sha256: attachment.sha256 }),
+    migrationResults(snapshot) {
+      assert.equal(snapshot.items[0].item_key, parent.key);
+      links++;
+      return { mappings: ["a.json"] };
+    },
+    importCopiedReply: async paper_uid => ({ paper_uid, discussion_id: "ok" }) };
+  const ui = {
+    PathUtils: path,
+    IOUtils: { exists: async () => true, stat: async file => ({ lastModified: file.endsWith(".pdf") ? 1 : ++revision, size: 1 }) },
+    Zotero: { DataDirectory: { dir: "/fixture" }, Libraries: { userLibraryID: 1 },
+      Prefs: { get: key => prefs.get(key), set: (key, value) => prefs.set(key, value) } },
+    center: { root: { isConnected: true, hidden: false },
+      async refresh() { assert.equal(dbOpen, false); refreshes++; } },
+    PaperFlowReaderDiscussions: class {
+      constructor(options) { Object.assign(this, options); }
+      async scan() { await handler(this); return true; }
+    },
+    PaperFlowReaderThreads: class {},
+  };
+  vm.createContext(ui);
+  vm.runInContext(source, ui);
+  vm.runInContext("controlCenter = center", ui);
+  ui.configuredCore = () => client;
+  ui.loadZoteroApi = () => class {
+    paperSnapshot() { return { paper_uid: "doi:a" }; }
+    pdfAttachment(_item, id) { assert.equal(id, attachment.id); return attachment; }
+    migrationSnapshot([item]) {
+      return { items: [{ item_key: item.key, library_id: item.libraryID, paper_uid: "doi:a", attachments: [attachment] }] };
+    }
+  };
+  ui.startReaderDiscussions(win);
+  const discussion = { paper_uid: "doi:a", protocol: "paperflow.discussion.v1", provider: "chatgpt-web" };
+  handler = async reader => {
+    const current = client.itemStatus;
+    client.itemStatus = () => ({ linked: false });
+    await assert.rejects(() => reader.stage({ parent, attachment }), /升级 PaperFlow Core/);
+    client.itemStatus = current;
+    await reader.stage({ parent, attachment });
+    await reader.save(discussion);
+    reader.report(Error("等待核对"), "doi:b");
+    reader.report(Error("unscoped"));
+  };
+  await poll();
+  assert.equal(links, 1, "Reader auto-archive must link an existing item even without explicit preparation");
+  assert.equal(refreshes, 1);
+  assert.equal(ui.readerDiscussionStatus("doi:a"), "已归档追问");
+  assert.equal(ui.readerDiscussionStatus("doi:b"), "等待核对");
+  assert.equal(ui.readerDiscussionStatus("doi:c"), "");
+  assert.equal(ui.readerDiscussionStatus(), "");
+  ui.center.root.hidden = true;
+  client.importCopiedReply = async paper_uid => ({ paper_uid, analysis_reused: false });
+  handler = reader => reader.save({ ...discussion, protocol: "paperflow.web-analysis.v1", paper_uid: "doi:b" });
+  await poll();
+  assert.equal(ui.readerDiscussionStatus("doi:b"), "已保存整篇分析");
+  assert.equal(refreshes, 1, "background receipt must not open or refresh a hidden center");
+  ui.center.root.hidden = false;
+  client.importCopiedReply = async () => ({ paper_uid: "doi:a", discussion_id: "other" });
+  let rejected = false;
+  handler = async reader => {
+    await assert.rejects(() => reader.save({ ...discussion, paper_uid: "doi:c" }), /回执/);
+    rejected = true;
+  };
+  await poll();
+  assert.ok(rejected);
+  assert.equal(ui.readerDiscussionStatus("doi:c"), "");
+  assert.equal(refreshes, 1);
+  vm.runInContext("coreClient = null", ui);
+  assert.equal(ui.readerDiscussionStatus("doi:a"), "");
+  vm.runInContext("stopReaderDiscussions()", ui);
+}
+testReaderReceiptsByPaper().catch(error => { console.error(error); process.exitCode = 1; });

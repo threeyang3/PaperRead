@@ -1,8 +1,9 @@
 # Paper Workspace：论文 Hub、AI 分析与用户笔记
 
 AI 分析快照的属性只保存可检索的标量与来源信息（摘要、推荐、评分、Provider、
-模型、Prompt 版本和时间）；正文只保留问题、贡献、方法、实验、结果、局限和
-关系等解释性内容。阅读建议和 AI 来源不会在同一快照正文重复出现，Paper Hub
+模型、Prompt 版本和时间）。开发版默认中文正文从当前状态与摘要开始，按问题、
+贡献、方法、实验、结果和局限编排，追问进入对应章节。只有追问时会标明「仅追问」。
+阅读建议和 AI 来源不会在同一快照正文重复出现，Paper Hub
 只呈现一次面向读者的阅读建议。用户修改 Paper Hub 或 `60 User Notes` 不会改写
 该快照，也不会改变已发布 Feed 的 AI 文件。
 
@@ -28,9 +29,15 @@ paperflow migrate user-notes --vault "E:\ObsidianVaults\ArxivLearn" --dry-run
 paperflow migrate user-notes --vault "E:\ObsidianVaults\ArxivLearn" --apply
 ```
 
-迁移会保留 Workspace backup 和 `.paperflow/backups/user-notes-*`。旧论文 Hub 不会被删除；目标已存在时会报告冲突并跳过该篇。
+工作区备份会收录默认和自定义的独立笔记目录。迁移前还会在
+`.paperflow/backups/user-notes-*` 保存将要修改的 Hub 原文。
+当前开发版会在预览的 `conflicts` 中列出重复或缺失成对标记、目标属于另一篇论文、
+以及目标正文与待迁移内容不同的情况。执行时会跳过冲突，保留两边的原文。
+同一篇论文已迁移且内容一致时，可以直接复用独立笔记。
 
 ## 模板集
+
+开发版的默认中文主页提供精读、PDF 和用户笔记入口。内置中文模板集的预览和正式精读页共用 `AI Analysis.md`。Vault 中的 `Paper Note Template.md` 如有本地改动或版本差异，优先保留该模板的正文格式。英文和自定义模板集沿用各自的渲染方式。
 
 ```powershell
 paperflow templates list --vault "E:\ObsidianVaults\ArxivLearn"

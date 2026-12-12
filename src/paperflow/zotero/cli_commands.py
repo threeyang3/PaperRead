@@ -12,7 +12,7 @@ from paperflow.workspace import load_workspace_settings, resolve_vault_root
 from paperflow.zotero.local_api import ZoteroLocalApi, ZoteroLocalApiError
 from paperflow.zotero.mapping import load_items
 from paperflow.zotero.migration import ingest_plugin_results, plan_migration, verify_migration
-from paperflow.zotero.store import data_root as store_data_root, ensure_layout, layout, state_root, runtime_root, standalone
+from paperflow.zotero.store import data_root as store_data_root, ensure_layout, layout, state_root, standalone
 from paperflow.sync_safety import find_sync_conflicts
 from paperflow.zotero.markdown import render_ai_projection
 from paperflow.zotero.feynman import ensure_questions, load_answers, save_answer
@@ -214,17 +214,13 @@ def attach_zotero_commands(zotero_app: typer.Typer) -> None:
         root = _command_root(None, core_root)
         if not (root / "data").is_dir() or (root / ".paperflow").exists():
             raise typer.BadParameter("zotero sync-subscriptions requires --data-root standalone mode")
-        from ruamel.yaml import YAML
+        from paperflow.scheduler.core import read_standalone_config, standalone_subscription_sources
 
-        config_path = root / "config.yaml"
-        loaded = YAML(typ="safe").load(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
-        config = loaded if isinstance(loaded, dict) else {}
-        configured = (config.get("subscriptions") or {}).get("sources") or []
+        configured = standalone_subscription_sources(read_standalone_config(root))
         requested = {str(value).strip() for value in source if str(value).strip()}
         selected = [
             value for value in configured
-            if isinstance(value, dict) and value.get("url")
-            and (not requested or str(value.get("name") or value["url"]) in requested)
+            if not requested or str(value.get("name") or value["url"]) in requested
         ]
         if not apply_changes:
             typer.echo(json.dumps({
@@ -245,7 +241,7 @@ def attach_zotero_commands(zotero_app: typer.Typer) -> None:
                 trust=str(value.get("trust") or "metadata-and-ai"),
                 auto_download_pdf=bool(value.get("auto_download_pdf", False)),
                 auto_render_notes=bool(value.get("auto_render_notes", False)),
-                capabilities=list(value.get("capabilities") or ["raw", "ai"]),
+                capabilities=list(value.get("capabilities", ["raw", "ai"]) or []),
             )
             for value in selected
         ]

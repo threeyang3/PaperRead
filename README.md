@@ -92,6 +92,8 @@ Direct PDF editing remains disabled.
 PaperFlow 把 Zotero 作为论文管理和 PDF 阅读的主要前端，Obsidian PDF 功能保留为兼容模式。
 1.7.6 支持直接从 arXiv 保存到 Zotero 个人文库，可保留在未分类或放入任意分类。Core 自动建立论文主页，PDF 到齐后补上原文链接。打开当前 PDF，在 Zotero 的 GPT Pro 阅读侧栏提问；新网页回复会自动进入 Papers 的对应章节和讨论日志。需要完整结构化分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…** 准备提示词。[网页分析步骤](docs/web-analysis-exchange.md)
 
+**本地开发版**在右键和条目区提供 **准备 GPT Pro 精读**。插件打开并核对当前 PDF、复制提示词。确认目标网站后，在右侧 GPT 上传 PDF、粘贴并发送。控制中心分别显示本版追问、整篇精读和 ReadPaper 发布状态。默认中文主页可直接打开精读和原文，正文把方法图和结果图放在相应章节。[开发版操作与状态说明](docs/web-analysis-exchange.md#本地开发版的快速精读)
+
 命令行也可以检查本机连接。
 
 ```text

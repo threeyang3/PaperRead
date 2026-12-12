@@ -1,4 +1,7 @@
 .env
+.DS_Store
+.coverage
+coverage.json
 .venv/
 .paperflow/.venv/
 .paperflow/cache/**
@@ -23,6 +26,10 @@ paperflow.yaml
 30 Reading Notes/
 40 Daily Briefs/
 50 Inbox/
+60 User Notes/
+60 Reviews/
+60 Annotations/
+70 Community/
 80 Attachments/
 90 System/
 dist/

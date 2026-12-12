@@ -10,11 +10,44 @@ from paperflow.feed.git_ops import (
     feed_git_status,
     normalize_github_repository_url,
 )
-from paperflow.feed.publisher import build_feed, scan_feed, validate_feed
+from paperflow.feed.publisher import MANAGED_FEED_PATHS, build_feed, scan_feed, validate_feed
 from paperflow.workspace import WorkspaceSettings
 
 
 BEIJING = ZoneInfo("Asia/Shanghai")
+
+
+def _pending_feed_paths(feed_root: Path) -> list[str]:
+    """Never include a publisher's index or unrelated files in an unattended commit."""
+    status = _git(
+        feed_root, "status", "--porcelain=v1", "-z", "--no-renames",
+        "--ignored", "--untracked-files=all",
+    )
+    changed = set()
+    for entry in status.stdout.split("\0"):
+        if not entry:
+            continue
+        top = entry[3:].split("/", 1)[0]
+        # Even ignored files enter the checksum inventory, so their paths could leak.
+        if entry.startswith("!!") or top not in MANAGED_FEED_PATHS:
+            raise ValueError("Automatic publishing paused for unmanaged or ignored files")
+        if entry[0] not in {" ", "?"}:
+            raise ValueError("Automatic publishing paused for existing staged changes")
+        changed.add(top)
+    return sorted(changed)
+
+
+def _verified_push_base(feed_root: Path, ref: str) -> str:
+    """A clean tree can still contain private commits in its local history."""
+    local = _git(feed_root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+    if local.returncode not in (0, 1):
+        raise ValueError("Automatic publishing paused for an unreadable Feed HEAD")
+    base = local.stdout.strip()
+    remote = _git(feed_root, "ls-remote", "--refs", "origin", ref)
+    # An unborn branch can only initialize a branch absent on the remote.
+    if remote.stdout.splitlines() != ([f"{base}\t{ref}"] if base else []):
+        raise ValueError("Automatic publishing paused until local and remote Feed history match")
+    return base
 
 
 def auto_publish_feed(
@@ -43,12 +76,22 @@ def auto_publish_feed(
             "Feed origin does not match the configured publishing repository"
         )
 
+    ref = f"refs/heads/{publishing.branch}"
+    branch = _git(feed_root, "symbolic-ref", "--quiet", "HEAD", check=False)
+    if branch.returncode or branch.stdout.strip() != ref:
+        raise ValueError("Automatic publishing paused for a different or detached branch")
+    destinations = _git(feed_root, "remote", "get-url", "--push", "--all", "origin")
+    if destinations.stdout.splitlines() != [expected]:
+        raise ValueError("Automatic publishing paused for an unexpected push destination")
+    if _pending_feed_paths(feed_root):
+        raise ValueError("Automatic publishing paused until local Feed edits are reviewed")
+    base = _verified_push_base(feed_root, ref) if push else ""
     build = build_feed(root, settings, feed_root)
     validation = validate_feed(feed_root)
     findings = scan_feed(feed_root)
     if findings:
         raise RuntimeError(f"Public Feed privacy scan failed: {findings}")
-    changes = _git(feed_root, "status", "--porcelain=v1").stdout.splitlines()
+    changes = _pending_feed_paths(feed_root)
     if not changes:
         return {
             "status": "unchanged",
@@ -74,15 +117,20 @@ def auto_publish_feed(
             "user.email",
             "paperflow-automation@users.noreply.github.com",
         )
-    _git(feed_root, "add", "--all")
+    _git(feed_root, "add", "--all", "--", *changes)
     message = (
         "PaperFlow auto publish "
         + datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M %Z")
     )
-    commit = _git(feed_root, "commit", "-m", message)
+    commit = _git(feed_root, "commit", "-m", message, "--only", "--", *changes)
     pushed = False
     if push:
-        _git(feed_root, "push", "origin", publishing.branch)
+        # Never follow HEAD across an intervening local commit or branch change.
+        history = _git(feed_root, "--no-replace-objects", "rev-list", "--parents", "-1", "HEAD")
+        revision, *parents = history.stdout.split()
+        if parents != ([base] if base else []):
+            raise ValueError("Automatic publishing paused because Feed history changed during build")
+        _git(feed_root, "push", "--no-follow-tags", "origin", f"{revision}:{ref}")
         pushed = True
     return {
         "status": "published" if pushed else "committed",

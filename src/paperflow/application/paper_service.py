@@ -24,7 +24,7 @@ from paperflow.database import Database
 from paperflow.locking import FileLock, pipeline_lock
 from paperflow.obsidian.artifacts import artifact_path
 from paperflow.obsidian.frontmatter import read_note, write_note
-from paperflow.paths.service import vault_paper_record_path
+from paperflow.paths.service import extracted_text_path, vault_paper_record_path
 from paperflow.pipeline.analyze import analyze_uid
 from paperflow.pipeline.import_paper import ImportUserIntent, import_paper
 from paperflow.pipeline.render import render_uid
@@ -345,6 +345,9 @@ class PaperApplicationService:
     def refresh(self, paper_uid: str) -> OperationResult:
         record = json.loads(self._record_path(paper_uid).read_text(encoding="utf-8"))
         source = record.get("paper_abs_url") or record.get("paper_pdf_url")
+        if paper_uid.startswith("arxiv:") and record.get("paper_uid") == paper_uid:
+            # Explicit add links pin a revision. Refresh asks for the latest.
+            source = "https://arxiv.org/abs/" + paper_uid.removeprefix("arxiv:")
         if not source:
             raise ValueError(f"Paper {paper_uid} has no refreshable source URL")
         with FileLock(self.config.root / ".paperflow/runtime/pipeline.lock"):
@@ -386,7 +389,9 @@ class PaperApplicationService:
         raw_exists, raw_path = artifact(layer_paths.get("raw"))
         pdf_exists, pdf_path = artifact(record.get("paper_pdf_path"))
         note_exists, note_path = artifact(record.get("note_path"))
-        text_path = self.config.root / ".paperflow/cache" / f"{safe_slug(canonical_uid)}.txt"
+        text_path = extracted_text_path(
+            self.config.root, canonical_uid, int(record.get("paper_arxiv_version") or 1)
+        )
         ai_record_exists, ai_record_path = artifact(layer_paths.get("ai"))
 
         ai_note_exists = False

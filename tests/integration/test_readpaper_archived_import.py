@@ -264,6 +264,10 @@ def test_reading_archive_and_followup_survive_rerender_and_explicit_writeback(
     partial = runner.invoke(app, [*command, "--write-to-readpaper", str(repo), str(source)])
     assert partial.exit_code == 1 and json.loads(partial.stdout)["status"] == "writeback-pending"
     assert not repo.exists()
+    summary = runner.invoke(app, [*retry, "--summary"])
+    assert summary.exit_code == 1
+    assert json.loads(summary.stdout)["pending_count"] == 1
+    assert json.loads(summary.stdout)["pending"][0]["paper_uid"] == UID
     source.unlink()
     assert (
         json.loads(runner.invoke(app, [*retry[:3], str(offline), *retry[4:]]).stdout)["completed"]
@@ -397,6 +401,33 @@ def test_old_version_queue_recovers_independently_of_a_bad_entry(archived):
     assert retry_writebacks(service.config, repo)["completed"] == 0
 
 
+def test_large_archive_status_fits_control_center_without_losing_cli_detail(archived):
+    from typer.testing import CliRunner
+
+    from paperflow.cli import app
+    from paperflow.readpaper_sync import _file
+
+    _, vault, _ = archived
+    atomic_json(_file(vault, "config.json"), {"enabled": True, "id": "archive"})
+    papers = {f"local:{i}": {"pdf_sha256": "0" * 64} for i in range(250)}
+    errors = {uid: "无法同步" for uid in list(papers)[:20]}
+    atomic_json(
+        _file(vault, "state.json"),
+        {"id": "archive", "papers": papers, "errors": errors, "git": "local-changes"},
+    )
+    args = ["readpaper", "auto-sync", "status", "--vault", str(vault)]
+    runner = CliRunner()
+    full = runner.invoke(app, args)
+    assert len(full.stdout) > 16000 and json.loads(full.stdout)["papers"] == papers
+    brief = runner.invoke(app, [*args, "--summary"])
+    assert brief.exit_code == 0, brief.output
+    assert len(brief.stdout) < 16000
+    summary = json.loads(brief.stdout)
+    assert summary["paper_count"] == 250 and "papers" not in summary
+    assert summary["error_count"] == 20 and summary["first_error"] == "local:0 · 无法同步"
+    assert summary["git"] == "local-changes" and summary["enabled"]
+
+
 def test_auto_sync_pulls_new_reading_preserves_edits_and_resumes(archived, tmp_path):
     import subprocess
     from paperflow.readpaper_sync import configure, refresh, status
@@ -467,6 +498,42 @@ def test_auto_sync_pulls_new_reading_preserves_edits_and_resumes(archived, tmp_p
     refresh(vault, force=True)
     assert status(vault)["git"].startswith("local-cache:")
     assert UID in status(vault)["papers"] and private.read_text() == "private annotation"
+
+
+def test_auto_sync_keeps_the_last_good_revision_of_a_failed_paper(archived, monkeypatch):
+    from paperflow import readpaper_sync as sync
+
+    repo, vault, entry = archived
+    previous = {"pdf_sha256": entry["pdf_sha256"], "analysis_sha256": "0" * 64}
+    config = {
+        "id": "test",
+        "enabled": True,
+        "repository": str(repo),
+        "provider": "chatgpt-web",
+        "branch": "main",
+        "upstream": "origin/main",
+    }
+    atomic_json(sync._file(vault, "config.json"), config)
+    atomic_json(sync._file(vault, "state.json"), {"id": "test", "papers": {UID: previous}})
+    replies = iter(["main", "origin/main", "dirty", "main", "origin/main", "dirty"])
+    monkeypatch.setattr(sync, "_git", lambda *args: next(replies))
+    monkeypatch.setattr(sync, "sync_catalog", lambda *args: None)
+    attempts = []
+
+    def update(repo, vault, uid, provider, last):
+        attempts.append(last)
+        if len(attempts) == 1:
+            raise ValueError("invalid analysis")
+        return {**last, "analysis_sha256": "1" * 64}
+
+    monkeypatch.setattr(sync, "_update_paper", update)
+    sync.refresh(vault)
+    assert sync.status(vault)["errors"] == {UID: "invalid analysis"}
+    assert sync.status(vault)["papers"][UID] == previous
+    sync.refresh(vault, force=True)
+    assert attempts == [previous, previous]
+    assert sync.status(vault)["papers"][UID]["analysis_sha256"] == "1" * 64
+    assert sync.status(vault)["errors"] == {}
 
 
 @pytest.mark.parametrize("kind", ["local", "url"])
@@ -588,6 +655,43 @@ def publishing(archived, tmp_path):
     return vault, checkout, git, deliver, packet
 
 
+def test_history_repair_does_not_follow_queue_links(tmp_path):
+    from paperflow import readpaper_publication as publication
+
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    other = pending / ("0" * 64 + ".json")
+    other.write_text("private")
+    digest = "1" * 64
+    try:
+        (pending / f"{digest}.json").symlink_to(other)
+    except OSError as exc:
+        pytest.skip(f"File symlinks unavailable: {exc}")
+    with pytest.raises(ValueError, match="regular publication queue file"):
+        publication._enqueue(tmp_path, {"id": digest, "paper_uid": UID, "source_version": 2})
+    assert other.read_text() == "private"
+
+
+def test_history_rebuilds_damaged_pending_entry_without_publishing_other_files(publishing):
+    from paperflow import readpaper_publication as publication
+
+    vault, checkout, git, deliver, packet = publishing
+    config = publication.configure_publication(vault, "enable", checkout)
+    digest = deliver(packet)["discussion_id"]
+    pending = publication._outbox(vault, config) / "pending"
+    unknown = pending / ("0" * 64 + ".json")
+    unknown.write_text("{")
+    (pending / f"{digest}.json").write_text("{")
+    publication.publish_pending(vault)
+    assert [p.name for p in pending.glob("*.json")] == [unknown.name]
+    assert unknown.read_text() == "{"
+    git("fetch", "origin")
+    first = git("rev-parse", "origin/main")
+    assert git("show", "origin/main:analysis-index.json").count(digest) >= 2
+    publication.publish_pending(vault, startup=True)
+    assert git("ls-remote", "origin", "refs/heads/main").split()[0] == first
+
+
 def test_reader_publication_creates_link_only_archive_retries_and_updates_same_paper(
     publishing, tmp_path, monkeypatch
 ):
@@ -637,7 +741,7 @@ def test_reader_publication_creates_link_only_archive_retries_and_updates_same_p
     git("fetch", "origin")
     first = git("rev-parse", "origin/main")
     assert git("show", "origin/main:news.md") == "parallel archive update"
-    assert "[skip ci]" in git("log", "-1", "--format=%s", first)
+    assert "[skip ci]" not in git("log", "-1", "--format=%s", first)
     assert (
         json.loads(git("show", "origin/main:catalog.json"))["papers"][0]["pdf_state"] == "link-only"
     )

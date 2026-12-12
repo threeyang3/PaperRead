@@ -288,7 +288,9 @@ class PaperFlowZoteroApi {
     for (const rawKey of keys) {
       if (preferredID && rawKey !== String(preferredID)) continue;
       const attachment = await this.getItemById(rawKey);
-      if (!attachment) continue;
+      if (!attachment || attachment.deleted || attachment.isPDFAttachment?.() === false) continue;
+      const parentID = attachment.parentID || attachment.parentItemID || attachment.parentItem?.id;
+      if (parentID && String(parentID) !== String(parent.id)) continue;
       const { filename, isPdf } = this._attachmentInfo(attachment);
       if (!isPdf) continue;
       let filePath = "";
@@ -823,18 +825,25 @@ class PaperFlowZoteroApi {
     return { status: "created", item, collection: ensured, membership };
   }
 
-  async currentReplyPaper() {
+  async currentReplyContext() {
     const win = this.Zotero.getMainWindow?.();
-    const tabs = win?.Zotero_Tabs;
-    let item;
-    if (tabs?.selectedID && tabs.selectedID !== "zotero-pane") {
-      const reader = this.Zotero.Reader?.getByTabID?.(tabs.selectedID);
+    const tabID = win?.Zotero_Tabs?.selectedID;
+    let item, reader;
+    if (tabID && tabID !== "zotero-pane") {
+      reader = this.Zotero.Reader?.getByTabID?.(tabID);
       item = await this.getItemById(reader?.itemID);
     } else {
       const items = win?.ZoteroPane?.getSelectedItems?.() || [];
       if (items.length === 1) item = items[0];
     }
-    return item?.parentItem || (item?.parentID || item?.parentItemID ? this.getItemById(item.parentID || item.parentItemID) : item);
+    const parentID = item?.parentID || item?.parentItemID;
+    const parent = item?.parentItem || (parentID ? await this.getItemById(parentID) : null);
+    const paper = parent || (parentID ? null : item);
+    return { win, tabID, reader, item: paper, attachment: parent ? item : null };
+  }
+
+  async currentReplyPaper() {
+    return (await this.currentReplyContext()).item;
   }
 
   selectedItems(win = this.Zotero.getMainWindow && this.Zotero.getMainWindow()) {

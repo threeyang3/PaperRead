@@ -140,6 +140,86 @@ def test_visual_cache_repairs_missing_asset(tmp_path: Path) -> None:
     assert missing.is_file()
 
 
+def test_visual_cache_does_not_orphan_generated_images_when_switching_limits(tmp_path: Path):
+    pdf = tmp_path / "paper.pdf"
+    _synthetic_paper(pdf)
+    directory = tmp_path / "paper.assets"
+    for limit in (1, 2, 1, 2):
+        assets = extract_visual_assets(
+            pdf, directory, root=tmp_path, paper_uid="arxiv:limits", max_assets=limit,
+        )
+        assert len(assets) == limit
+        assert set(directory.glob("*.png")) == {tmp_path / asset["path"] for asset in assets}
+
+
+@pytest.mark.parametrize("extra", ["notes.md", "folder/private.md", "figure-9-p1.png"])
+def test_rebuild_refuses_to_remove_unmanaged_assets(tmp_path: Path, extra: str) -> None:
+    pdf = tmp_path / "paper.pdf"
+    _synthetic_paper(pdf)
+    assets = tmp_path / "paper.assets"
+    kwargs = {"root": tmp_path, "paper_uid": "arxiv:preserve"}
+    extract_visual_assets(pdf, assets, **kwargs, max_assets=1)
+    personal = assets / extra
+    personal.parent.mkdir(exist_ok=True)
+    personal.write_bytes(b"private bytes")
+    before = {path: path.read_bytes() for path in assets.rglob("*") if path.is_file()}
+    with pytest.raises(ValueError, match="unmanaged"):
+        extract_visual_assets(pdf, assets, **kwargs, max_assets=2)
+    assert all(path.read_bytes() == data for path, data in before.items())
+    assert not list(tmp_path.glob(".paper.assets.*"))
+
+
+def test_rebuild_rejects_vault_root_and_symlinked_asset_paths(tmp_path: Path) -> None:
+    from paperflow.pipeline.visuals import _safe_asset_directory
+
+    root = tmp_path / "vault.assets"
+    root.mkdir()
+    with pytest.raises(ValueError):
+        _safe_asset_directory(root, root)
+    real = root / "private"
+    real.mkdir()
+    linked = root / "linked.assets"
+    try:
+        linked.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlinks unavailable on this system")
+    for candidate in (linked, linked / "paper.assets"):
+        with pytest.raises(ValueError):
+            _safe_asset_directory(root, candidate)
+    _synthetic_paper(real / "paper.pdf")
+    record = {"paper_uid": "arxiv:paper", "paper_pdf_path": "linked.assets/paper.pdf"}
+    with pytest.raises(ValueError):
+        refresh_record_visuals(root, record, local_only=True)
+    assert not (real / "paper.assets").exists()
+
+
+@pytest.mark.parametrize("redirect_image", [False, True])
+def test_arxiv_redirects_fall_back_without_following(tmp_path: Path, redirect_image: bool):
+    pdf = tmp_path / "paper.pdf"
+    _synthetic_paper(pdf)
+    requests = []
+
+    def handler(request: httpx.Request):
+        requests.append(str(request.url))
+        if request.url.host != "arxiv.org":
+            return httpx.Response(404)
+        if redirect_image and request.url.path.endswith("v1"):
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                '<figure class="ltx_figure"><img src="x.png"/>'
+                '<figcaption>Figure 1: Overview of the model architecture.</figcaption>'
+                '</figure>'
+            ))
+        return httpx.Response(302, headers={"location": "https://other.invalid/image"})
+
+    assets = extract_visual_assets(
+        pdf, tmp_path / "paper.assets", root=tmp_path, paper_uid="arxiv:2607.00001",
+        max_assets=1, arxiv_id="2607.00001", html_transport=httpx.MockTransport(handler),
+    )
+    html = "https://arxiv.org/html/2607.00001v1"
+    assert requests == ([html, html + "/x.png"] if redirect_image else [html])
+    assert assets[0]["source_type"] == "pdf-crop"
+
+
 def test_failed_visual_rebuild_preserves_previous_assets(
     tmp_path: Path, monkeypatch
 ) -> None:

@@ -10,6 +10,14 @@ from paperflow.utils import safe_slug
 from paperflow.workspace import WorkspaceSettings
 
 
+def extracted_text_path(root: Path, paper_uid: str, version: int) -> Path:
+    """Keep v1 paths stable and isolate later extracts even if an upgrade fails."""
+    cache = root / ".paperflow/cache"
+    if version > 1:
+        cache = cache / f"v{version}"
+    return cache / f"{safe_slug(paper_uid)}.txt"
+
+
 def vault_paper_record_path(root: Path, paper_uid: str) -> Path:
     """Find the Vault aggregate, including snapshots from older Zotero Core builds."""
     directory = root / ".paperflow/data/papers"

@@ -13,7 +13,10 @@ from ruamel.yaml import YAML
 from paperflow.data.records import UserPaperRecord
 from paperflow.obsidian.frontmatter import read_note
 from paperflow.obsidian.note_renderer import extract_user_notes
-from paperflow.workspace import WorkspaceSettings, dump_yaml
+from paperflow.security.paths import resolve_under
+from paperflow.workspace import (
+    WorkspacePaths, WorkspaceSettings, _environment_overlay, _load_yaml, dump_yaml,
+)
 
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -27,16 +30,38 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _user_note_roots(root: Path, backups: Path) -> set[Path]:
+    # Pre-migration backups must also work before the workspace schema is
+    # current. Keep prior locations as well as the effective local override.
+    names = {WorkspacePaths().user_note.root}
+    for data in (
+        _load_yaml(resolve_under(root, ".paperflow", "workspace.yaml")),
+        _load_yaml(resolve_under(root, ".paperflow", "workspace.local.yaml")),
+        _environment_overlay(),
+    ):
+        rule = data.get("paths", {}).get("user_note", {})
+        if "root" in rule:
+            names.add(str(rule["root"]).replace("\\", "/"))
+    result = set()
+    for name in names:
+        source = resolve_under(root, *Path(name).parts, label="User Note root")
+        if source.is_relative_to(backups) or backups.is_relative_to(source):
+            raise ValueError(f"User Note folder overlaps workspace backups: {name}")
+        result.add(source.relative_to(root))
+    return result
+
+
 def create_workspace_backup(
     root: Path,
     *,
     label: str = "workspace",
     include_pdfs: bool = False,
 ) -> Path:
-    destination = (
-        root
-        / ".paperflow/backups"
-        / f"{label}-{datetime.now(BEIJING).strftime('%Y%m%d-%H%M%S')}"
+    root = root.resolve()
+    backups = resolve_under(root, ".paperflow", "backups")
+    note_roots = _user_note_roots(root, backups)
+    destination = resolve_under(
+        backups, f"{label}-{datetime.now(BEIJING).strftime('%Y%m%d-%H%M%S-%f')}"
     )
     destination.mkdir(parents=True, exist_ok=False)
     includes = [
@@ -61,30 +86,44 @@ def create_workspace_backup(
         "90 System/Templates",
         "90 System/Taxonomy",
         ".obsidian",
+        *(folder.as_posix() for folder in sorted(note_roots)),
     ]
     manifest: list[dict[str, Any]] = []
+    seen: set[Path] = set()
     for relative in includes:
         source = root / relative
+        source.resolve().relative_to(root)
         if not source.exists():
             continue
         files = [source] if source.is_file() else sorted(source.rglob("*"))
         for path in files:
+            resolved = path.resolve()
+            resolved.relative_to(root)
+            if resolved.is_relative_to(backups):
+                raise ValueError(f"Backup source overlaps workspace backups: {path}")
             if not path.is_file():
                 continue
             rel = path.relative_to(root)
+            if rel in seen:
+                continue
+            seen.add(rel)
             target = destination / "files" / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
             manifest.append(
                 {
                     "path": rel.as_posix(),
-                    "size": path.stat().st_size,
-                    "sha256": _sha256(path),
+                    "size": target.stat().st_size,
+                    "sha256": _sha256(target),
                     "copied": True,
+                    "preserve_existing": any(rel.is_relative_to(folder) for folder in note_roots),
                 }
             )
     for pdf in sorted((root / "80 Attachments/Papers").rglob("*.pdf")):
         rel = pdf.relative_to(root)
+        pdf.resolve().relative_to(root)
+        if rel in seen:
+            continue
         item = {
             "path": rel.as_posix(),
             "size": pdf.stat().st_size,

@@ -15,6 +15,7 @@ from typing import Any
 
 from paperflow.paths.service import record_variables
 from paperflow.paths.templates import SafePathTemplate, resolve_inside
+from paperflow.sync_safety import ExpectedFile
 from paperflow.utils import atomic_write, iso_beijing, now_beijing
 from paperflow.obsidian.frontmatter import dump_frontmatter, read_note, write_note
 
@@ -33,6 +34,15 @@ MIGRATED_LINK_RE = re.compile(
     r"(?:已迁移到|migrated\s+to|我的笔记|my\s+notes)\s*[:：-]?\s*\[\[([^\]]+)\]\]",
     re.IGNORECASE,
 )
+
+
+def ambiguous_user_notes(body: str) -> bool:
+    """Only a single, ordered pair of legacy markers is safe to replace."""
+    starts = body.count("<!-- USER_NOTES_START -->")
+    ends = body.count("<!-- USER_NOTES_END -->")
+    if not starts and not ends:
+        return False
+    return starts != 1 or ends != 1 or USER_RE.search(body) is None
 
 
 def has_external_user_note(root: Path, record: dict[str, Any], body: str) -> bool:
@@ -295,10 +305,28 @@ def _record_for_note(root: Path, note: Path) -> dict[str, Any]:
     return {"paper_uid": f"arxiv:{paper_id}", "paper_arxiv_id": paper_id, "paper_title": paper_id, "note_path": note.relative_to(root).as_posix()}
 
 
+def _user_note_conflict(target: Path, uid: str, content: str) -> str:
+    if not target.exists():
+        return ""
+    frontmatter, body = read_note(target)
+    if frontmatter.get("type") != "paper-user-note" or frontmatter.get("paper_uid") != uid:
+        return "target-exists"
+    if content and body.strip() != content:
+        return "target-content-differs"
+    return ""
+
+
 def plan_user_note_migration(root: Path, settings: Any) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
     for note in sorted((root / settings.paths.note.root).rglob("*.md")):
         frontmatter, body = read_note(note)
+        if ambiguous_user_notes(body):
+            conflicts.append({
+                "source": note.relative_to(root).as_posix(),
+                "reason": "ambiguous-user-notes",
+            })
+            continue
         match = USER_RE.search(body)
         if not match:
             continue
@@ -308,6 +336,14 @@ def plan_user_note_migration(root: Path, settings: Any) -> dict[str, Any]:
         if note.parent.name.isdigit() and len(note.parent.name) == 4:
             record.setdefault("paper_year", note.parent.name)
         target = artifact_path(root, settings, record, "user_note")
+        conflict = _user_note_conflict(target, _uid(record), content)
+        if conflict:
+            conflicts.append({
+                "source": note.relative_to(root).as_posix(),
+                "target": target.relative_to(root).as_posix(),
+                "reason": conflict,
+            })
+            continue
         items.append({
             "source": note.relative_to(root).as_posix(),
             "target": target.relative_to(root).as_posix(),
@@ -316,38 +352,47 @@ def plan_user_note_migration(root: Path, settings: Any) -> dict[str, Any]:
             "target_exists": target.exists(),
             "paper_uid": _uid(record),
         })
-    return {"dry_run": True, "items": items, "count": len(items)}
+    return {"dry_run": True, "items": items, "count": len(items), "conflicts": conflicts}
 
 
 def apply_user_note_migration(root: Path, settings: Any) -> dict[str, Any]:
     plan = plan_user_note_migration(root, settings)
     backup_root = root / ".paperflow/backups" / f"user-notes-{now_beijing().strftime('%Y%m%d-%H%M%S')}"
     changed = 0
-    conflicts: list[dict[str, Any]] = []
+    conflicts = list(plan["conflicts"])
     for item in plan["items"]:
         source = root / item["source"]
         target = root / item["target"]
+        expected = ExpectedFile.capture(source)
         frontmatter, body = read_note(source)
         match = USER_RE.search(body)
-        if not match:
+        if (
+            not match
+            or ambiguous_user_notes(body)
+            or hashlib.sha256(match.group(1).strip().encode("utf-8")).hexdigest() != item["content_sha256"]
+        ):
+            conflicts.append({"source": item["source"], "target": item["target"], "reason": "source-changed"})
             continue
-        record = dict(frontmatter)
+        record = _record_for_note(root, source)
         record["note_path"] = item["source"]
         source_year = source.parent.name
         if source_year.isdigit() and len(source_year) == 4:
             record.setdefault("paper_year", source_year)
-        if target.exists():
-            target_frontmatter, _ = read_note(target)
-            if target_frontmatter.get("type") != "paper-user-note" or target_frontmatter.get("paper_uid") != _uid(record):
-                conflicts.append({"source": item["source"], "target": item["target"], "reason": "target-exists"})
-                continue
+        if _uid(record) != item["paper_uid"] or artifact_path(root, settings, record, "user_note") != target:
+            conflicts.append({"source": item["source"], "target": item["target"], "reason": "source-changed"})
+            continue
         backup = backup_root / source.relative_to(root)
         backup.parent.mkdir(parents=True, exist_ok=True)
         backup.write_bytes(source.read_bytes())
         if not target.exists():
             ensure_user_note(root, settings, record, content=match.group(1), locale="en" if "my notes" in match.group(1).lower() else "zh-CN")
+        conflict = _user_note_conflict(target, _uid(record), match.group(1).strip())
+        if conflict or not target.is_file():
+            conflicts.append({"source": item["source"], "target": item["target"], "reason": conflict or "target-missing"})
+            continue
         link = f"\n## 用户笔记\n\n> 已迁移到 [[{target.relative_to(root).with_suffix('').as_posix()}]]。\n\n<!-- {MIGRATION_MARKER} source={item['source']} sha256={item['content_sha256']} -->\n"
-        new_body = USER_RE.sub(link, body, count=1)
+        new_body = USER_RE.sub(lambda _match: link, body, count=1)
+        expected.assert_unchanged()
         atomic_write(source, dump_frontmatter(frontmatter) + "\n" + new_body.lstrip())
         changed += 1
     return {"dry_run": False, "items": plan["items"], "changed": changed, "conflicts": conflicts, "backup": backup_root.relative_to(root).as_posix() if changed else ""}

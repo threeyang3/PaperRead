@@ -338,9 +338,9 @@ async function main() {
     assert.deepEqual(controlCommands("web-prepare", { ...payload, allowPdfUpload: true }),
       [["paper", "analyze", uid, "--web-prepare", provider, "--allow-pdf-upload", "--gpt-pro"]]);
     assert.deepEqual(controlCommands("readpaper-auto-enable", payload),
-      [["readpaper", "auto-sync", "enable", "--repository", repository, "--provider", provider, "--vault", fixtureVaultRoot]]);
-    assert.deepEqual(controlCommands("readpaper-auto-pause", payload), [["readpaper", "auto-sync", "pause", "--vault", fixtureVaultRoot]]);
-    assert.deepEqual(controlCommands("readpaper-auto-status", payload), [["readpaper", "auto-sync", "status", "--vault", fixtureVaultRoot]]);
+      [["readpaper", "auto-sync", "enable", "--repository", repository, "--provider", provider, "--vault", fixtureVaultRoot, "--summary"]]);
+    assert.deepEqual(controlCommands("readpaper-auto-pause", payload), [["readpaper", "auto-sync", "pause", "--vault", fixtureVaultRoot, "--summary"]]);
+    assert.deepEqual(controlCommands("readpaper-auto-status", payload), [["readpaper", "auto-sync", "status", "--vault", fixtureVaultRoot, "--summary"]]);
     assert.deepEqual(controlCommands("readpaper-import", payload),
       [["readpaper", "import-analysis", uid, "--provider", provider, "--repository", repository, "--vault", fixtureVaultRoot]]);
   }
@@ -458,6 +458,12 @@ async function main() {
   assert.ok(!splitOutput.includes("split-secret"));
   assert.match(splitOutput, /\[REDACTED\]/);
   assert.equal(streamingRedactor.flush(), "");
+  const chineseOutput = Buffer.from('{"status":"论文已同步"}\n');
+  const decoder = AutomationPlugin.__test.createAutomationLogRedactor();
+  const split = chineseOutput.indexOf("文") + 1;
+  const received = decoder.push(chineseOutput.subarray(0, split)) +
+    decoder.push(chineseOutput.subarray(split)) + decoder.flush();
+  assert.equal(JSON.parse(received).status, "论文已同步");
   const summarized = AutomationPlugin.__test.redactCommandArguments([
     "annotation",
     "create",
@@ -1002,7 +1008,7 @@ async function main() {
     assert.deepEqual(webCommands, []);
   }
   assert.deepEqual(controlCommands("readpaper-retry", { repository: "/local/ReadPaper", vault: fixtureVaultRoot }),
-    [["readpaper", "retry-writebacks", "--repository", "/local/ReadPaper", "--vault", fixtureVaultRoot]]);
+    [["readpaper", "retry-writebacks", "--repository", "/local/ReadPaper", "--vault", fixtureVaultRoot, "--summary"]]);
   const ai = { extension: "md" }, hub = { extension: "md" };
   const data = { type: "paper-ai-analysis", paper_hub: "hub.md", paper_uid: uid };
   const contextApp = {
@@ -1253,6 +1259,33 @@ async function main() {
   };
   await plugin.runJob("source-sync", "schedule");
   assert.equal(fallbackJobs, 1);
+  plugin.spawnPaperFlow = async () => ({
+    code: 0, stdout: JSON.stringify({
+      enabled: true, checked_at: "2026-07-18T00:00:00Z", paper_count: 250, error_count: 0
+    })
+  });
+  await plugin.runControlAction("readpaper-auto-status", { vault: fixtureVaultRoot });
+  assert.match(plugin.settings.runtime.lastMessage, /250/);
+  const attempts = [];
+  plugin.spawnPaperFlow = async (_python, _source, _root, args) => {
+    attempts.push(args);
+    if (args.includes("--summary")) return {code: 2, stderr: "No such option: --summary"};
+    return {code: 0, stdout: JSON.stringify({enabled: true, papers: {a: {}, b: {}}})};
+  };
+  const legacy = await plugin.runControlAction("readpaper-auto-status", {vault: fixtureVaultRoot});
+  assert.equal(legacy.code, 0);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[1], attempts[0].slice(0, -1));
+  plugin.spawnPaperFlow = async (_python, _source, _root, args) => {
+    attempts.push(args);
+    return {code: 2, stderr: "Invalid value for --vault"};
+  };
+  await plugin.runControlAction("readpaper-auto-pause", {vault: fixtureVaultRoot});
+  assert.equal(attempts.length, 3, "never retry a failed operation for other errors");
+  plugin.spawnPaperFlow = async () => {
+    fallbackJobs++;
+    return { code: 0, stdout: "", stderr: "" };
+  };
   const savedSchedule = path.join(sessionDir, "subscription-schedule.json");
   fs.writeFileSync(savedSchedule, JSON.stringify({ enabled: false, interval_minutes: 90 }));
   assert.deepEqual(await plugin.sourceSyncFallback(), { enabled: false, minutes: 90 });
@@ -1278,6 +1311,61 @@ async function main() {
   fs.unlinkSync(savedSchedule);
   fs.unlinkSync(localWorkspace);
   fs.unlinkSync(sessionFile);
+
+  // Saving a control must not undo a newer Core run or restore a stale UI snapshot.
+  const stateFile = plugin.runtimeStatePath();
+  const coreTime = "2026-07-18T07:45:00+08:00";
+  Object.assign(plugin.settings.runtime, {
+    lastDailyAt: "2026-07-17T23:40:00Z", lastDailyDate: "2026-07-18",
+    lastInboxAt: "2026-07-18T00:00:00Z", lastInboxExitCode: 0,
+    lastMessage: "new UI status"
+  });
+  fs.writeFileSync(stateFile, JSON.stringify({
+    lastDailyAt: coreTime, lastDailyDate: "2026-07-18", lastDailyExitCode: 1,
+    lastInboxAt: coreTime, lastInboxExitCode: 1, lastMessage: "old status"
+  }));
+  await plugin.saveSettings();
+  const merged = JSON.parse(fs.readFileSync(stateFile));
+  assert.equal(merged.lastDailyAt, coreTime);
+  assert.equal(merged.lastDailyExitCode, 1);
+  assert.equal(merged.lastInboxExitCode, 0);
+  assert.equal(merged.lastMessage, "new UI status");
+  plugin.settings.runtime.lastMessage = "job started";
+  await plugin.coreOwnsAutomation();
+  assert.equal(plugin.settings.runtime.lastMessage, "job started");
+
+  // Block the first disk write while the user changes a setting again.
+  const originalSave = plugin.saveData;
+  const writes = [];
+  let releaseFirst, writing;
+  const startedSave = new Promise(resolve => { writing = resolve; });
+  const blocked = new Promise(resolve => { releaseFirst = resolve; });
+  plugin.saveData = async value => {
+    if (value.dailyLocalTime === "08:11") {
+      writing();
+      await blocked;
+    }
+    writes.push(value.dailyLocalTime);
+  };
+  plugin.settings.dailyLocalTime = "08:11";
+  const firstSave = plugin.saveSettings();
+  await startedSave;
+  plugin.settings.dailyLocalTime = "08:12";
+  const secondSave = plugin.saveSettings();
+  releaseFirst();
+  await Promise.all([firstSave, secondSave]);
+  assert.deepEqual(writes, ["08:11", "08:12"]);
+  plugin.saveData = async () => { throw new Error("save unavailable"); };
+  plugin.settings.dailyLocalTime = "08:13";
+  await assert.rejects(plugin.saveSettings(), /save unavailable/);
+  plugin.spawnPaperFlow = async () => { fallbackJobs++; };
+  await plugin.runJob("inbox", "manual");
+  assert.equal(fallbackJobs, 1);
+  plugin.spawnPaperFlow = spawnPaperFlow;
+  assert.equal(plugin.runningJob, null);
+  plugin.saveData = originalSave;
+  await plugin.saveSettings();
+  assert.equal(saved.at(-1).dailyLocalTime, "08:13");
 
   const childRoot = fs.mkdtempSync(
     path.join(os.tmpdir(), "paperflow-automation-child-")

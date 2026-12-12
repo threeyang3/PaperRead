@@ -7,7 +7,9 @@ must opt in to the Vault-backed layout explicitly.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 from paperflow.paths.templates import safe_component
 
@@ -36,6 +38,14 @@ def checked_paper_path(root: Path, paper_uid: str) -> Path:
     if not paper_uid or len(paper_uid) > 200 or "\x00" in paper_uid:
         raise ValueError("invalid paper_uid")
     return paper_record_path(root, paper_uid)
+
+
+def read_paper_record(path: Path, paper_uid: str) -> dict[str, Any]:
+    """Legacy file names can map distinct paper IDs to the same path."""
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or value.get("paper_uid") != paper_uid:
+        raise ValueError("stored paper identity does not match requested paper")
+    return value
 
 
 def paper_component(value: object) -> str:
@@ -80,4 +90,4 @@ def ensure_layout(root: Path, *, force_standalone: bool | None = None) -> dict[s
     return {name: path.as_posix() for name, path in paths.items()}
 
 
-__all__ = ["data_root", "ensure_layout", "layout", "paper_record_path", "runtime_root", "standalone", "state_root"]
+__all__ = ["data_root", "ensure_layout", "layout", "paper_record_path", "read_paper_record", "runtime_root", "standalone", "state_root"]

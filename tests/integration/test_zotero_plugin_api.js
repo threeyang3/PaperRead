@@ -39,9 +39,10 @@ async function testReaderDiscussionDelivery() {
     question, answer: "First answer", api: "Zotero GPT Connector", model: "ChatGPT", url: "https://chatgpt.com/c/fixture" };
   const scope = { scope_key: "library:1:attachment:ABCD1234", conversation_id: "conversation", metadata_json: '{"parentItemKey":"PARENT01"}', newest: 101, count: 1 };
   const result = value => ({ getResultByName: key => value[key] });
-  const rows = [row], stored = [], errors = [];
+  const rows = [row], stored = [], errors = [], errorUids = [];
   const db = { execute: async (_sql, args) => args.scope ? rows.filter(r => r.time >= args.since || JSON.parse(args.pendingTimes).includes(r.time)).map(result) : [result(scope)] };
-  const opts = { state: { since: 99, conversations: {} }, checkpoint: () => {}, report: e => errors.push(e.message),
+  const opts = { state: { since: 99, conversations: {} }, checkpoint: () => {},
+    report: (e, uid) => { errors.push(e.message); errorUids.push(uid); },
     resolve: (library, key, parentKey) => api.readerPaper(library, key, parentKey),
     stage: async resolved => { assert.equal(resolved.attachment, pdf); return source; }, save: async packet => { stored.push(packet); return packet; } };
   const service = new PaperFlowReaderDiscussions(opts);
@@ -49,6 +50,7 @@ async function testReaderDiscussionDelivery() {
   service.save = async () => { throw Error("offline"); };
   await service.scan(db);
   assert.deepEqual(errors, ["offline"]);
+  assert.deepEqual(errorUids, ["doi:fixture"]);
   service.save = offline;
   await service.scan(db);
   await service.scan(db);
@@ -98,6 +100,52 @@ async function testReaderDiscussionDelivery() {
   assert.deepEqual(sidebarPacket({ ...row, answer: JSON.stringify(stored[0]) }, source), stored[0]);
   assert.equal(sidebarPacket({ ...row, api: "https://api.openai.com/v1/chat/completions", model: "local-model" }, source), null);
   assert.equal(readerSection("论文有哪些局限性？"), "limitations");
+
+  // GPT Pro often surrounds a copyable JSON block with ordinary prose.
+  const envelope = { protocol: "paperflow.web-analysis.v1", provider: "chatgpt-web",
+    producer: "gpt-pro", paper_uid: source.snapshot.paper_uid, pdf_sha256: source.sha256,
+    source_version: 1, model: "ChatGPT", analysis: { ai_summary_short: "中文摘要" } };
+  const fence = packet => "\x60\x60\x60json\r\n" + JSON.stringify(packet) + "\r\n\x60\x60\x60";
+  const wrapped = "已读完，以下是结果。\r\n" + fence(envelope) + "\r\n需要继续吗？";
+  assert.deepEqual(sidebarPacket({ ...row, answer: wrapped }, source), envelope);
+  assert.deepEqual(sidebarPacket({ ...row, answer: "结论如下。\n" + fence(stored[0]) }, source), stored[0]);
+  assert.equal(sidebarPacket({ ...row, answer: "示例\n" + fence({ x: 1 }) }, source).protocol, "paperflow.discussion.v1");
+  for (const answer of [wrapped + "\n" + fence(envelope), wrapped.slice(0, -32),
+    "说明\n" + fence({ ...envelope, paper_uid: "doi:other" }),
+    "说明\n" + fence({ ...envelope, provider: "gemini-web" })]) {
+    assert.equal(sidebarPacket({ ...row, answer }, source), null, "never archive broken packets as public follow-ups");
+  }
+  const prompt = "# ReadPaper web exchange instructions v5\n\nFixed envelope fields:\n" +
+    JSON.stringify(envelope) + "\n\nPaper metadata:\n" + "x".repeat(2100);
+  const bad = { ...row, position: 17, time: 107, question: prompt, answer: "PDF 尚未上传。" };
+  const invalid = { ...row, position: 19, time: 108, question: "初始化", answer: JSON.stringify(envelope) };
+  const good = { ...row, position: 21, time: 109, question: "模型架构", answer: "后续普通回复" };
+  rows.push(bad, invalid, good);
+  scope.newest = 109;
+  scope.count += 3;
+  const prior = stored.length;
+  restarted.save = async packet => {
+    if (packet.protocol === "paperflow.web-analysis.v1") throw Object.assign(Error("invalid schema"), { httpStatus: 400 });
+    return offline(packet);
+  };
+  await restarted.scan(db);
+  assert.deepEqual(stored.slice(prior).map(p => p.answer), [good.answer]);
+  assert.ok(errors.some(message => message.includes("完整")));
+  assert.ok(errors.some(message => message.includes("invalid schema")));
+  assert.ok(errorUids.every(uid => uid === "doi:fixture"));
+  // The connector can finish an earlier row after the later question was archived.
+  bad.answer = wrapped;
+  invalid.answer = "";
+  restarted.save = offline;
+  await restarted.scan(db);
+  await restarted.scan(db);
+  assert.deepEqual(stored.slice(prior + 1), [envelope]);
+
+  const noPdf = new PaperFlowReaderDiscussions({ ...opts, state: { since: 99, conversations: {} },
+    resolve: async () => ({ paper_uid: "doi:no-pdf" }), stage: async () => { throw Error("PDF unavailable"); } });
+  assert.equal(await noPdf.scan(db), false);
+  assert.equal(errorUids.at(-1), "doi:no-pdf");
+
 }
 
 async function testReaderThreadIsolation() {
@@ -133,7 +181,10 @@ async function testReaderThreadIsolation() {
   assert.equal(Threads.destination(index, hil).mode, "new");
   assert.equal(Threads.destination(index, tac).url, b);
   const report = [], saved = [];
-  const consumer = new PaperFlowReaderDiscussions({ threads, report: e => report.push(e.message),
+  const consumer = new PaperFlowReaderDiscussions({ threads, report: (e, uid) => {
+    assert.equal(uid, tac);
+    report.push(e.message);
+  },
     save: async packet => { saved.push(packet); return packet; } });
   const turn = { asked: 5, time: 6, question: "实验如何设计？", answer: "实验回复", model: "ChatGPT",
     api: "Zotero GPT Connector", url: a };
@@ -145,7 +196,10 @@ async function testReaderThreadIsolation() {
   await consumer.deliverTurn(key => turn[key], source, null, db);
   assert.equal(saved[0].paper_uid, tac);
   assert.equal(saved[0].section, "experiments");
-  consumer.pendingRoute = () => ({uid: tac, question: turn.question, since: turn.asked});
+  consumer.pendingRoute = uid => {
+    assert.equal(uid, tac);
+    return {uid: tac, question: turn.question, since: turn.asked};
+  };
   turn.model = "Gemini";
   turn.url = "https://gemini.google.com/app/example";
   await consumer.deliverTurn(key => turn[key], source, null, db);
@@ -260,6 +314,15 @@ async function testMacReaderSwitching() {
     receipt = { scope: "scope-" + hil, question: "wrong-reply", answered: true, url: tacURL, model: "ChatGPT" };
   }), /不一致/);
   assert.equal(pending.question, "wrong-reply");
+  assert.equal(bindings[hil], hilURL);
+  const unresolved = { ...pending };
+  await assert.rejects(router.prepare(win, hil, "stay-paused", () => true, noSend), /不一致/);
+  await router.prepare(win, tac, "other-paper", () => true, () => {
+    assert.equal(url, tacURL);
+    receipt = { scope: "scope-" + tac, question: "other-paper", answered: true, url: tacURL, model: "ChatGPT" };
+  });
+  assert.deepEqual(router.pendingFor(hil), unresolved);
+  assert.equal(router.pendingFor(tac), null);
   assert.equal(bindings[hil], hilURL);
 
   pending = null;

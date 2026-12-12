@@ -113,12 +113,23 @@ class PaperFlowCoreClient {
     if (local && auth) {
       let proof;
       try {
-        proof = await fetch(base + "/health", { cache: "no-store", redirect: "error" });
+        const healthOptions = { cache: "no-store", redirect: "error" };
+        if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+          healthOptions.signal = AbortSignal.timeout(5000);
+        }
+        proof = await fetch(base + "/health", healthOptions);
       } catch (error) {
         error.coreUnreachable = true;
         throw error;
       }
-      const identity = proof.ok && await proof.json();
+      let identity = null;
+      if (proof.ok) {
+        try {
+          identity = await proof.json();
+        } catch {
+          identity = null;
+        }
+      }
       if (!identity || identity.service !== "paperflow-core" || identity.status !== "ready" ||
           !local.instanceId || identity.instance_id !== local.instanceId) {
         throw new Error("所选论文库的 Core 会话已改变，请稍后重试。");
@@ -136,13 +147,17 @@ class PaperFlowCoreClient {
     if (auth) requestHeaders.Authorization = `Bearer ${local ? local.token : this.token}`;
     let response;
     try {
-      response = await fetch(`${base}${path}`, {
+      const fetchOptions = {
         redirect: "error",
         method,
         headers: requestHeaders,
         body,
         cache: "no-store",
-      });
+      };
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        fetchOptions.signal = AbortSignal.timeout(30000);
+      }
+      response = await fetch(`${base}${path}`, fetchOptions);
     } catch (_error) {
       const error = new Error("PaperFlow Core 不可达，请确认本机服务已启动。");
       error.coreUnreachable = true;
@@ -172,9 +187,13 @@ class PaperFlowCoreClient {
     if (!response.ok) {
       const detail = value && value.error ? `: ${value.error}` : "";
       const error = new Error(`Core HTTP ${response.status}${detail}`);
+      error.httpStatus = response.status;
       error.receipt = value;
       error.needsPairing = response.status === 401;
       throw error;
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("PaperFlow Core 返回了无效响应，无法确认操作结果。");
     }
     return value;
   }

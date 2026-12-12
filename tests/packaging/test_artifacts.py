@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
-import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -14,29 +12,9 @@ from paperflow._version import __version__ as VERSION
 
 
 ROOT = Path(__file__).parents[2]
-DIST = ROOT / "dist"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def current_release_artifacts() -> None:
-    expected = (
-        DIST / f"paperflow-{VERSION}-py3-none-any.whl",
-        DIST / f"PaperFlow-Offline-Installer-{VERSION}.zip",
-        DIST / f"PaperFlow-Template-Vault-{VERSION}.zip",
-        DIST / f"PaperFlow-Obsidian-{VERSION}.zip",
-        DIST / f"PaperFlow-Zotero-{VERSION}.xpi",
-        DIST / "SHA256SUMS",
-    )
-    if not all(path.is_file() for path in expected):
-        subprocess.run(
-            [sys.executable, str(ROOT / "scripts/build_release.py")],
-            cwd=ROOT,
-            check=True,
-            timeout=300,
-        )
-
-
-def test_fixed_release_artifacts_and_checksums() -> None:
+def test_fixed_release_artifacts_and_checksums(release_dist: Path) -> None:
     required = {
         f"paperflow-{VERSION}-py3-none-any.whl",
         f"paperflow-{VERSION}.tar.gz",
@@ -54,20 +32,23 @@ def test_fixed_release_artifacts_and_checksums() -> None:
         "SHA256SUMS",
         "migration-notes.md",
     }
-    assert required <= {path.name for path in DIST.iterdir() if path.is_file()}
+    assert required <= {path.name for path in release_dist.iterdir() if path.is_file()}
     checksums = {}
-    for line in (DIST / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+    for line in (release_dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
         digest, name = line.split("  ", 1)
         checksums[name] = digest
+    assert set(checksums) == required - {"SHA256SUMS"}
     for name in required - {"SHA256SUMS"}:
-        assert hashlib.sha256((DIST / name).read_bytes()).hexdigest() == checksums[name]
+        assert hashlib.sha256((release_dist / name).read_bytes()).hexdigest() == checksums[name]
 
 
-def test_archives_have_product_resources_and_no_current_vault_data() -> None:
-    wheel = DIST / f"paperflow-{VERSION}-py3-none-any.whl"
+def test_archives_have_product_resources_and_no_current_vault_data(release_dist: Path) -> None:
+    wheel = release_dist / f"paperflow-{VERSION}-py3-none-any.whl"
     with zipfile.ZipFile(wheel) as archive:
         wheel_names = set(archive.namelist())
         assert "paperflow/cli.py" in wheel_names
+        assert "paperflow/resources/prompts/readpaper-web-exchange-v5.md" in wheel_names
+        assert "paperflow/resources/prompts/readpaper-web-exchange-v6.md" in wheel_names
         assert "paperflow/resources/schemas/raw-paper.schema.json" in wheel_names
         assert "paperflow/resources/taxonomy/arxiv-query-profiles.yaml" in wheel_names
         assert "paperflow/resources/integrations/obsidian-form-flow/integration.json" in wheel_names
@@ -81,7 +62,7 @@ def test_archives_have_product_resources_and_no_current_vault_data() -> None:
         assert (
             "paperflow/resources/integrations/obsidian-pdf-plus/compatibility.json" in wheel_names
         )
-    source = DIST / f"paperflow-{VERSION}.tar.gz"
+    source = release_dist / f"paperflow-{VERSION}.tar.gz"
     with tarfile.open(source) as archive:
         source_names = archive.getnames()
     banned = [
@@ -93,6 +74,7 @@ def test_archives_have_product_resources_and_no_current_vault_data() -> None:
         "/50 Inbox/",
         "/60 Annotations/",
         "/60 Reviews/",
+        "/60 User Notes/",
         "/70 Community/",
         "/80 Attachments/",
         "/.obsidian/",
@@ -100,8 +82,8 @@ def test_archives_have_product_resources_and_no_current_vault_data() -> None:
     assert not [name for name in source_names if any(value in name for value in banned)]
 
 
-def test_offline_installer_contains_resources_and_no_user_data() -> None:
-    offline = DIST / f"PaperFlow-Offline-Installer-{VERSION}.zip"
+def test_offline_installer_contains_resources_and_no_user_data(release_dist: Path) -> None:
+    offline = release_dist / f"PaperFlow-Offline-Installer-{VERSION}.zip"
     with zipfile.ZipFile(offline) as archive:
         names = archive.namelist()
     assert any(name.endswith("/install.ps1") for name in names)
@@ -119,8 +101,8 @@ def test_offline_installer_contains_resources_and_no_user_data() -> None:
     )
 
 
-def test_template_vault_is_curated_and_contains_no_papers() -> None:
-    template = DIST / f"PaperFlow-Template-Vault-{VERSION}.zip"
+def test_template_vault_is_curated_and_contains_no_papers(release_dist: Path) -> None:
+    template = release_dist / f"PaperFlow-Template-Vault-{VERSION}.zip"
     with zipfile.ZipFile(template) as archive:
         names = archive.namelist()
     assert any(name.endswith("/.paperflow/workspace.yaml") for name in names)
@@ -134,9 +116,9 @@ def test_template_vault_is_curated_and_contains_no_papers() -> None:
     )
 
 
-def test_obsidian_release_contains_installable_plugin_assets() -> None:
+def test_obsidian_release_contains_installable_plugin_assets(release_dist: Path) -> None:
     source = ROOT / "integrations/obsidian-paperflow-automation"
-    plugin = DIST / f"PaperFlow-Obsidian-{VERSION}.zip"
+    plugin = release_dist / f"PaperFlow-Obsidian-{VERSION}.zip"
     assert plugin.is_file()
     with zipfile.ZipFile(plugin) as archive:
         names = set(archive.namelist())
@@ -159,15 +141,17 @@ def test_obsidian_release_contains_installable_plugin_assets() -> None:
         if not name.endswith("default-data.json")
     )
     for name in ["main.js", "manifest.json", "styles.css"]:
-        assert (DIST / name).read_bytes() == (source / name).read_bytes()
+        assert (release_dist / name).read_bytes() == (source / name).read_bytes()
 
 
-def test_zotero_xpi_is_valid_source_package() -> None:
-    plugin = DIST / f"PaperFlow-Zotero-{VERSION}.xpi"
+def test_zotero_xpi_is_valid_source_package(release_dist: Path) -> None:
+    plugin = release_dist / f"PaperFlow-Zotero-{VERSION}.xpi"
     assert plugin.is_file()
     with zipfile.ZipFile(plugin) as archive:
         names = set(archive.namelist())
         manifest = json.loads(archive.read("manifest.json"))
+        for script in (ROOT / "integrations/zotero-paperflow/src").glob("*.js"):
+            assert archive.read(f"src/{script.name}") == script.read_bytes()
     # XPI/ZIP member names are always POSIX paths.  A Windows pathlib.Path
     # passed to ZipFile.write() would produce backslashes and Zotero 9 would
     # fail to resolve the root manifest, reporting the plugin as incompatible.
@@ -189,12 +173,23 @@ def test_zotero_xpi_is_valid_source_package() -> None:
     # manifest is complete; the Extension Proxy remains the safer development
     # path because it avoids copying code into a user profile.
     assert not any(name.startswith("META-INF/") for name in names)
-    update_manifest = DIST / "zotero-update.json"
+    update_manifest = release_dist / "zotero-update.json"
     assert update_manifest.is_file()
     update = json.loads(update_manifest.read_text(encoding="utf-8"))
     record = update["addons"]["paperflow-zotero@threeyang"]["updates"][0]
     assert record["version"] == VERSION
     assert record["update_link"].endswith(f"PaperFlow-Zotero-{VERSION}.xpi")
+
+
+@pytest.mark.parametrize("folder", ["60 User Notes", ".paperflow/backups"])
+def test_release_archive_rejects_personal_notes(tmp_path: Path, folder: str) -> None:
+    from scripts.build_release import audit_archive
+
+    archive = tmp_path / "private.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(f"Template/{folder}/paper.md", "must stay local")
+    with pytest.raises(SystemExit, match="forbidden user data"):
+        audit_archive(archive, template_vault=True)
 
 
 def test_zotero_dev_profile_uses_confined_extension_proxy() -> None:
@@ -218,3 +213,33 @@ def test_zotero_e2e_profile_confines_data_root_to_var(tmp_path: Path) -> None:
     prefs = (profile / "user.js").read_text(encoding="utf-8")
     assert f'user_pref("extensions.zotero.dataDir", {json.dumps(str(data))});' in prefs
     assert 'user_pref("extensions.zotero.useDataDir", true);' in prefs
+
+
+def test_native_probe_reuses_extension_and_requires_a_fresh_report(tmp_path, monkeypatch):
+    from scripts import zotero_native_e2e as native
+
+    profile = native.prepare_profile(tmp_path, None, reset=False)
+    native.prepare_zotero(profile)
+    extension = profile / "extensions" / f"{native.PROBE_ID}.xpi"
+    phases = []
+
+    class FakeZotero:
+        def __init__(self, command, **kwargs):
+            assert "-headless" in command and str(profile) in command
+
+        def wait(self, timeout):
+            options = json.loads((profile / "probe-options.json").read_bytes())
+            phases.append(options["phase"])
+            if len(phases) < 3:
+                Path(options["report"]).write_text('{"ok":true}', encoding="utf-8")
+            return 0
+
+    monkeypatch.setattr(native.subprocess, "Popen", FakeZotero)
+    executable = tmp_path / "zotero-fixture"
+    native.run_zotero(executable, profile, {"phase": "workflow"}, 1)
+    initial = extension.read_bytes()
+    monkeypatch.setattr(native, "install_probe", lambda *_: pytest.fail("probe reinstalled"))
+    native.run_zotero(executable, profile, {"phase": "renewal"}, 1)
+    assert phases == ["workflow", "renewal"] and extension.read_bytes() == initial
+    with pytest.raises(RuntimeError, match="exited"):
+        native.run_zotero(executable, profile, {"phase": "renewal"}, 1)

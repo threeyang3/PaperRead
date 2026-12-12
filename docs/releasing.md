@@ -63,15 +63,22 @@ pip-audit. The Offline Installer contains no `paperflow.cmd` shim: after
 installation use the installed `paperflow` console script. It is an install
 bundle, not a truly portable Python runtime.
 
-For PaperFlow 1.5.1 source release candidates, run:
+Local packaging tests build the current sources once in a temporary directory.
+They leave existing `dist/` files untouched. To verify a specific candidate
+without rebuilding, pass `--release-dist=dist` to the packaging tests.
+The Windows release and documentation jobs reuse their preceding build.
+
+For a local release candidate, run the following checks.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest
-node --test tests/integration/test_scheduler_core.js tests/integration/test_automation_plugin_lifecycle.js
+Get-ChildItem tests/integration/*.js | ForEach-Object {
+    node $_.FullName
+    if ($LASTEXITCODE -ne 0) { throw "Node integration failed" }
+}
 .\.venv\Scripts\python.exe scripts/check_versions.py
 git diff --check
 .\.venv\Scripts\python.exe scripts/build_release.py
-.\.venv\Scripts\python.exe -m pytest tests/packaging/test_artifacts.py
+.\.venv\Scripts\python.exe -m pytest tests --release-dist=dist
 ```
 
 Verify every line of `dist/SHA256SUMS`, run Doctor and audit against a

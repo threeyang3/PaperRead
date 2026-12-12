@@ -21,7 +21,7 @@ from paperflow.community.privacy import scan_community_contribution
 from paperflow.community.publisher import verify_content_sha256
 from paperflow.community.subscriber import community_rating_summary, render_community_note
 from paperflow.feed.publisher import resolve_feed_file, validate_feed
-from paperflow.feed.subscriber import _acquire, _sha256
+from paperflow.feed.subscriber import _acquire, _sha256, _subscription_manifests
 from paperflow.feed.conflicts import copy_preserving_conflicts
 from paperflow.net.pdf_download import DEFAULT_MAX_PDF_BYTES, download_pdf_safely
 from paperflow.security.artifacts import PermissionGuard
@@ -242,24 +242,7 @@ def sync_core_feed(
         feed = YAML(typ="safe").load((feed_root / "feed.yaml").read_text(encoding="utf-8"))
         check_reader_version(str(feed["minimum_reader_version"]))
         feed_id = str(feed["feed_id"])
-        advertised = feed.get("capabilities") or {"raw": True, "ai": True, "community": False}
-        requested = set(capabilities or ["raw", "ai"])
-        enabled = {value for value in requested if advertised.get(value, False)}
-        manifests = [
-            json.loads(line)
-            for line in (feed_root / "manifests/papers.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line
-        ]
-        if trust == "metadata-and-ai" and "ai" in enabled:
-            analysis_manifest = feed_root / "manifests/analyses.jsonl"
-            if analysis_manifest.is_file():
-                manifests.extend(
-                    json.loads(line)
-                    for line in analysis_manifest.read_text(encoding="utf-8").splitlines()
-                    if line
-                )
+        enabled, manifests = _subscription_manifests(feed_root, feed, trust, capabilities)
         feed_component = safe_storage_component(feed_id, label="feed_id")
         paper_components = assert_distinct_storage_components(
             [item["paper_uid"] for item in manifests], label="paper_uid"
@@ -348,11 +331,11 @@ def sync_core_feed(
                 _download_pdf(root, item, cancellation_token=cancellation_token)
                 for item in raw_items
             )
-            if not dry_run and auto_download_pdf
+            if not dry_run and auto_download_pdf and trust != "metadata-only"
             else 0
         )
         rendered_notes = 0
-        if not dry_run and auto_render_notes:
+        if not dry_run and auto_render_notes and "ai" in enabled:
             from paperflow.zotero.markdown import render_ai_projection
 
             for item in raw_items:

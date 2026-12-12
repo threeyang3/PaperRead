@@ -87,11 +87,17 @@ def _web_prompt(
         identity["producer"] = "gpt-pro"
     prompt = "\n\n".join(
         [
-            protocol_resource("prompts/readpaper-web-exchange-v4.md").read_text(encoding="utf-8"),
+            protocol_resource("prompts/readpaper-web-exchange-v6.md").read_text(encoding="utf-8"),
             "Fixed envelope fields:\n" + json.dumps(identity, ensure_ascii=False, indent=2),
             "Paper metadata:\n" + metadata.model_dump_json(indent=2),
-            "Instructions for the analysis field:\n"
+            "Instructions for the analysis field only (no fences inside the object):\n"
             + protocol_resource("prompts/paper-analysis-v3.md").read_text(encoding="utf-8"),
+            "For delivery, wrap analysis in the full envelope. "
+            + (
+                "Send the envelope in one fenced `json` code block."
+                if gpt_pro
+                else "Return the envelope as JSON."
+            ),
             "Follow-up schema (later turns only):\n"
             + protocol_resource("schemas/web-discussion-v1.schema.json").read_text(
                 encoding="utf-8"
@@ -108,7 +114,7 @@ def prepare_zotero_prompt(root: Path, paper_uid: str, provider: str, pdf_sha256:
     identity, pdf, prompt = _web_prompt(root, paper_uid, provider, gpt_pro=True)
     if pdf.sha256 != pdf_sha256:
         raise ValueError("Zotero PDF 与 Vault 当前版本不一致。")
-    atomic_json(_handoff_path(root), {"paper_uid": paper_uid, "provider": provider})
+    atomic_json(_handoff_path(root), identity)
     return {**identity, "prompt": prompt}
 
 
@@ -127,7 +133,7 @@ def prepare_web_exchange(
         copy_selected_pdf(pdf, staged_pdf)
         atomic_write(staged_prompt, prompt)
         if gpt_pro:
-            atomic_json(_handoff_path(root), {"paper_uid": paper_uid, "provider": provider})
+            atomic_json(_handoff_path(root), identity)
     except Exception:
         staged_pdf.unlink(missing_ok=True)
         staged_prompt.unlink(missing_ok=True)

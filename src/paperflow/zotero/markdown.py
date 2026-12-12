@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from paperflow.obsidian.frontmatter import dump_frontmatter
+from paperflow.obsidian.view_model import reading_view
 from paperflow.reading import load_reading, discussion_body
 from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json, atomic_write, iso_beijing, safe_slug
-from paperflow.zotero.store import data_root, paper_record_path, standalone
+from paperflow.zotero.store import data_root, paper_record_path, read_paper_record, standalone
 from paperflow.security.artifacts import PermissionGuard
 
 
@@ -56,13 +57,11 @@ def _paper_record(root: Path, paper_uid: str) -> dict[str, Any]:
     path = paper_record_path(root, paper_uid)
     if not path.is_file():
         raise FileNotFoundError(f"paper record not found: {paper_uid}")
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError(f"paper record is invalid: {paper_uid}")
+    value = read_paper_record(path, paper_uid)
     if standalone(root):
         from paperflow.zotero.standalone_ai import load_current_analysis
 
-        selected = load_current_analysis(root, paper_uid)
+        selected = load_current_analysis(root, paper_uid, version=value.get("paper_arxiv_version"))
         if isinstance(selected, dict) and isinstance(selected.get("analysis"), dict):
             identity = selected.get("identity") or {}
             value = {
@@ -92,16 +91,38 @@ def _render_state_path(root: Path, paper_uid: str) -> Path:
     return data_root(root) / "derived/ai-render-state" / f"{safe_slug(paper_uid)}.json"
 
 
+def _figure_lines(root: Path, image: dict[str, Any], pdf: str) -> list[str]:
+    source = resolve_under(root, *Path(image["path"]).parts).as_uri()
+    page = image["page"]
+    location = f"PDF 第 {page} 页"
+    if pdf:
+        original = resolve_under(root, *Path(pdf).parts).as_uri()
+        location = f"[{location}]({original}#page={page})"
+    caption = str(image["caption"]).strip().replace("\n", "\n> ")
+    return ["", f"![Figure {image['figure_number']}]({source})", "", f"> {location} · {caption}"]
+
+
 def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root: Path | None = None) -> str:
     title = _field(record, "paper_title_display", "paper_display_title", "paper_title") or "Untitled"
-    summary = _field(record, "ai_summary_short", "ai_one_sentence_summary")
-    contributions = _list(record, "ai_contributions", "ai_key_contributions", "ai_novelty_points")
-    methods = _list(record, "ai_method_family", "ai_methods")
-    evidence = _list(record, "ai_experimental_findings", "ai_results", "ai_evidence")
-    limitations = _list(record, "ai_limitations", "ai_risks", "ai_open_questions")
+    notes, turns = load_reading(root, record) if root else ([], [])
+    discussions: dict[str, list[str]] = {}
+    for turn in turns:
+        discussions.setdefault(turn["section"], []).append(discussion_body(turn))
+    reading = reading_view(root, record, discussions)
+    status = _field(record, "ai_analysis_status") or (
+        "complete" if reading["state"] == "complete" else "pending"
+    )
+    summary = reading["summary"]
+    fallback: dict[str, list[str]] = {}
+    if status == "complete" or not record.get("ai_analysis_status"):
+        summary = summary or _field(record, "ai_one_sentence_summary")
+        fallback = {
+            "contributions": _list(record, "ai_contributions", "ai_key_contributions", "ai_novelty_points"),
+            "method": _list(record, "ai_method_family", "ai_methods"),
+            "results": _list(record, "ai_experimental_findings", "ai_results", "ai_evidence"),
+            "limitations": _list(record, "ai_limitations", "ai_risks", "ai_open_questions"),
+        }
     questions = _list(record, "ai_feynman_questions", "feynman_questions")
-    if not summary:
-        summary = "（当前分析没有提供一句话摘要。）"
     frontmatter = {
         "type": "paper-ai-analysis",
         "schema_version": 2,
@@ -113,7 +134,7 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
         "venue": _field(record, "paper_published_venue") or "arXiv",
         "url": _field(record, "paper_abs_url", "paper_pdf_url"),
         "zotero_item_key": zotero_item_key,
-        "analysis_status": _field(record, "ai_analysis_status") or "complete",
+        "analysis_status": status,
         "analysis_provider": _field(record, "ai_analysis_provider"),
         "analysis_model": _field(record, "ai_analysis_model"),
         "reading_status": _field(record, "user_reading_status") or "inbox",
@@ -123,38 +144,41 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
         # timestamp here would make an unchanged AI Raw look user-modified.
         "updated_at": _field(record, "ai_analyzed_at", "system_last_synced_at"),
     }
-    sections = [f"# {title}", "", "## 一句话概述", "", summary]
-    detail = record.get("sections") if isinstance(record.get("sections"), dict) else {}
-    notes, turns = load_reading(root, record) if root else ([], [])
-    for key, label, fallback in [
-        ("problem", "研究问题", []),
-        ("contributions", "主要贡献", contributions),
-        ("method", "方法与实现", methods),
-        ("experiments", "实验设计", []),
-        ("results", "证据与结果", evidence),
-        ("limitations", "局限与风险", limitations),
+    label = {
+        "complete": "完整精读", "discussion": "仅有追问", "failed": "分析失败", "running": "分析中",
+    }.get(reading["state"], "待精读")
+    sections = [f"# {title}", "", f"> {label} · 本版追问 {len(turns)} 轮"]
+    if summary:
+        sections += ["", "## 一句话概述", "", summary]
+    elif status not in {"complete", "running"}:
+        sections += ["", "可在 Zotero 中选择「准备 GPT Pro 精读」，补充整篇分析。"]
+    chapters = {c["key"]: c for c in reading["chapters"]}
+    for key, label in [
+        ("problem", "研究问题"), ("contributions", "核心贡献"), ("method", "核心方法"),
+        ("experiments", "实验设计"), ("results", "关键结果"), ("limitations", "局限与风险"),
     ]:
-        value = detail.get(key)
-        if isinstance(value, str) and value.strip():
-            content = [value.strip()]
-        elif isinstance(value, list):
-            content = [f"- {item.strip()}" for item in value if isinstance(item, str) and item.strip()]
-        else:
-            content = [f"- {item}" for item in fallback]
-        content += ["\n" + discussion_body(turn) for turn in turns if turn["section"] == key]
+        chapter = chapters.get(key, {})
+        content = chapter.get("body") or "\n".join(f"- {item}" for item in fallback.get(key, []))
+        if not content and not chapter:
+            continue
+        sections += ["", f"## {chapter.get('heading') or label}"]
         if content:
-            sections += ["", f"## {label}", "", *content]
-    for key, label in [("ai_reproducibility_reason", "复现条件"), ("ai_recommendation", "阅读建议")]:
-        value = _field(record, key)
-        if value:
-            sections += ["", f"## {label}", "", value]
+            sections += ["", content]
+        if root:
+            for visual in chapter.get("figures", []):
+                sections += _figure_lines(root, visual, reading["pdf"])
+        for reply in chapter.get("replies", []):
+            sections += ["", reply]
+    if status == "complete" or not record.get("ai_analysis_status"):
+        for key, label in [("ai_reproducibility_reason", "复现条件"), ("ai_recommendation", "阅读建议")]:
+            value = _field(record, key)
+            if value:
+                sections += ["", f"## {label}", "", value]
+    if root and reading["more_figures"]:
+        sections += ["", "## 更多论文原图"]
+        for visual in reading["more_figures"]:
+            sections += _figure_lines(root, visual, reading["pdf"])
     if root:
-        visuals = (record.get("extraction") or {}).get("visual_assets", [])
-        if visuals:
-            sections += ["", "## 论文原图"]
-            for visual in visuals:
-                source = resolve_under(root, *Path(visual["path"]).parts).as_uri()
-                sections += ["", f"![Figure {visual['figure_number']}]({source})", "", f"PDF 第 {visual['page']} 页 · {visual['caption']}"]
         if notes or turns:
             sections += ["", "## 精读与讨论"]
             sections += [f"- [{note.stem}]({note.as_uri()})" for note in notes]

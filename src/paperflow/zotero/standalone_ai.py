@@ -26,7 +26,7 @@ from paperflow.paths.templates import safe_component
 from paperflow.security.artifacts import PermissionGuard
 from paperflow.text_quality import validate_text_quality
 from paperflow.utils import atomic_json, iso_utc
-from paperflow.zotero.store import data_root, runtime_root
+from paperflow.zotero.store import data_root, read_paper_record, runtime_root
 
 
 PROMPT_VERSION = "paper-analysis-v3"
@@ -79,7 +79,7 @@ def _load_pointer(path: Path, root: Path) -> dict[str, Any] | None:
         candidate.relative_to(data_root(root).resolve())
     except ValueError:
         return None
-    if not candidate.is_file():
+    if candidate.parent != path.parent.resolve() or not candidate.is_file():
         return None
     try:
         record = json.loads(candidate.read_text(encoding="utf-8"))
@@ -88,18 +88,21 @@ def _load_pointer(path: Path, root: Path) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
-def load_current_analysis(root: Path, paper_uid: str) -> dict[str, Any] | None:
+def load_current_analysis(
+    root: Path, paper_uid: str, *, version: int | None = None
+) -> dict[str, Any] | None:
     """Read the newest valid standalone AI Raw record, never user Markdown."""
 
     root = root.resolve()
     base = data_root(root) / "ai"
     paper_id = _paper_id(paper_uid)
-    pointers = sorted(base.glob(f"*/{paper_id}/v*/current.json"))
+    revision = f"v{int(version)}" if version else "v*"
+    pointers = sorted(base.glob(f"*/{paper_id}/{revision}/current.json"), key=lambda p: p.stat().st_mtime_ns)
     for pointer in reversed(pointers):
         record = _load_pointer(pointer, root)
         if record and record.get("paper_uid") == paper_uid:
             return record
-    candidates = sorted(base.glob(f"*/{paper_id}/v/*.json"), key=lambda path: path.stat().st_mtime)
+    candidates = sorted(base.glob(f"*/{paper_id}/{revision}/*.json"), key=lambda path: path.stat().st_mtime_ns)
     for candidate in reversed(candidates):
         if candidate.name == "current.json":
             continue
@@ -107,7 +110,7 @@ def load_current_analysis(root: Path, paper_uid: str) -> dict[str, Any] | None:
             record = json.loads(candidate.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if isinstance(record, dict) and record.get("paper_uid") == paper_uid:
+        if isinstance(record, dict) and record.get("paper_uid") == paper_uid and record.get("status") == "complete":
             return record
     return None
 
@@ -245,9 +248,7 @@ def analyze_standalone(
     source_path = _paper_path(root, paper_uid)
     if not source_path.is_file():
         raise FileNotFoundError(f"paper record not found: {paper_uid}")
-    record = json.loads(source_path.read_text(encoding="utf-8"))
-    if not isinstance(record, dict):
-        raise ValueError("paper record must be a JSON object")
+    record = read_paper_record(source_path, paper_uid)
     metadata = PaperMetadata.model_validate({key: record[key] for key in PaperMetadata.model_fields if key in record})
     policy = _config(root).get("analysis") or {}
     provider = str(provider_override or policy.get("provider") or "mock").strip().lower()

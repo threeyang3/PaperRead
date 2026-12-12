@@ -33,10 +33,12 @@ def _cached_visual_assets(
         return None
     if cached.get("identity") != identity or not isinstance(cached.get("assets"), list):
         return None
+    directory = root.resolve() / identity["asset_dir"]
     for asset in cached["assets"]:
         try:
-            candidate = (root / str(asset["path"])).resolve()
-            candidate.relative_to(root.resolve())
+            candidate = root.resolve() / str(asset["path"])
+            if candidate.parent != directory or candidate.is_symlink():
+                return None
         except (KeyError, TypeError, ValueError):
             return None
         if not candidate.is_file() or sha256_file(candidate) != asset.get("sha256"):
@@ -86,12 +88,12 @@ CONTEXT_TERMS = {
     "sensor",
     "task overview",
 }
-GENERATED_IMAGE_RE = re.compile(r"^figure-[0-9a-z-]+-p[0-9]+\.png$")
 REFERENCE_START_RE = re.compile(
     r"^(?:shows?|depicts?|illustrates?|presents?|provides?)\b",
     re.IGNORECASE,
 )
 ARXIV_ID_RE = re.compile(r"^(?:arxiv:)?([0-9]{4}\.[0-9]{4,5})(?:v([0-9]+))?$", re.I)
+MAX_HTML_PAGE_BYTES = 16 * 1024 * 1024
 MAX_HTML_IMAGE_BYTES = 25 * 1024 * 1024
 HTML_VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -178,7 +180,7 @@ def _safe_arxiv_image_url(url: str, paper_ref: str) -> bool:
     parsed = urlparse(url)
     return (
         parsed.scheme == "https"
-        and parsed.hostname == "arxiv.org"
+        and parsed.netloc == "arxiv.org"
         and parsed.path.startswith(f"/html/{paper_ref}/")
     )
 
@@ -197,35 +199,69 @@ def _arxiv_html_figures(
     client = httpx.Client(
         transport=transport,
         timeout=httpx.Timeout(12.0, connect=5.0),
-        follow_redirects=True,
+        # A redirected page or image cannot establish version provenance.
+        # Use the original PDF instead of contacting a different location.
+        follow_redirects=False,
         headers={"User-Agent": "PaperFlow/1.5 (figure extraction)"},
     )
     try:
-        response = client.get(html_url)
-        response.raise_for_status()
-        if "text/html" not in response.headers.get("content-type", ""):
-            client.close()
-            return {}, None
+        with client.stream("GET", html_url) as response:
+            response.raise_for_status()
+            final_url = urlparse(str(response.url))
+            if (
+                final_url.scheme != "https"
+                or final_url.hostname != "arxiv.org"
+                or "text/html" not in response.headers.get("content-type", "")
+            ):
+                client.close()
+                return {}, None
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > MAX_HTML_PAGE_BYTES:
+                    client.close()
+                    return {}, None
+                chunks.append(chunk)
+            html_text = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
         parser = _ArxivFigureParser(html_url)
-        parser.feed(response.text)
+        parser.feed(html_text)
         figures = {
             item.figure_number: item
             for item in parser.figures
             if _safe_arxiv_image_url(item.source_url, paper_ref)
         }
         return figures, client
-    except (httpx.HTTPError, UnicodeError):
+    except (httpx.HTTPError, UnicodeError, ValueError, LookupError):
         client.close()
         return {}, None
 
 
-def _fetch_html_png(client: httpx.Client, figure: HtmlFigure) -> tuple[bytes, int, int] | None:
+def _fetch_html_png(
+    client: httpx.Client,
+    figure: HtmlFigure,
+    paper_ref: str = "",
+) -> tuple[bytes, int, int] | None:
     try:
-        response = client.get(figure.source_url)
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "").split(";", 1)[0]
-        payload = response.content
-        if content_type != "image/png" or not payload or len(payload) > MAX_HTML_IMAGE_BYTES:
+        with client.stream("GET", figure.source_url) as response:
+            response.raise_for_status()
+            final_url = urlparse(str(response.url))
+            if final_url.scheme != "https" or final_url.hostname != "arxiv.org":
+                return None
+            if paper_ref and not _safe_arxiv_image_url(str(response.url), paper_ref):
+                return None
+            content_type = response.headers.get("content-type", "").split(";", 1)[0]
+            if content_type != "image/png":
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > MAX_HTML_IMAGE_BYTES:
+                    return None
+                chunks.append(chunk)
+            payload = b"".join(chunks)
+        if not payload:
             return None
         pixmap = fitz.Pixmap(payload)
         if pixmap.width < 80 or pixmap.height < 60:
@@ -465,12 +501,55 @@ def _crop_rectangle(page: fitz.Page, candidate: CaptionCandidate) -> fitz.Rect:
 
 def _safe_asset_directory(root: Path, asset_dir: Path) -> Path:
     resolved_root = root.resolve()
-    resolved_asset_dir = asset_dir.resolve()
     try:
-        resolved_asset_dir.relative_to(resolved_root)
+        relative = asset_dir.absolute().relative_to(root.absolute())
     except ValueError as exc:
         raise ValueError("Visual asset directory must stay inside the vault") from exc
-    return resolved_asset_dir
+    if (
+        not relative.parts
+        or ".." in relative.parts
+        or relative.suffix != ".assets"
+        or asset_dir.resolve() != resolved_root / relative
+    ):
+        raise ValueError("Expected a dedicated .assets directory without links inside the vault")
+    return resolved_root / relative
+
+
+def _generated_files(root: Path, directory: Path, paper_uid: str) -> set[str]:
+    """Only replace files proven to belong to this manifest. Missing PNGs are repairable."""
+    if not directory.exists():
+        return set()
+    entries = list(directory.iterdir())
+    if not entries:
+        return set()
+    error = f"Refusing to replace unmanaged visual files in {directory}"
+    if any(item.is_symlink() or not item.is_file() for item in entries):
+        raise ValueError(error)
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(error) from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema_version") != 1
+        or manifest.get("paper_uid") != paper_uid
+        or not isinstance(manifest.get("assets"), list)
+    ):
+        raise ValueError(error)
+    digests = {
+        asset.get("path"): asset.get("sha256")
+        for asset in manifest["assets"]
+        if isinstance(asset, dict) and isinstance(asset.get("path"), str)
+    }
+    for item in entries:
+        if item.name == "manifest.json":
+            continue
+        if (
+            not re.fullmatch(r"figure-[0-9a-z-]+-p[0-9]+\.png", item.name)
+            or digests.get(item.relative_to(root.resolve()).as_posix()) != sha256_file(item)
+        ):
+            raise ValueError(error)
+    return {item.name for item in entries}
 
 
 def extract_visual_assets(
@@ -509,17 +588,22 @@ def extract_visual_assets(
     cache_path = root / ".paperflow/cache/visuals" / f"{cache_key}.json"
     cached_assets = _cached_visual_assets(root, cache_path, identity)
     if cached_assets is not None:
-        asset_dir.mkdir(parents=True, exist_ok=True)
-        atomic_json(
-            asset_dir / "manifest.json",
-            {
-                "schema_version": 1,
-                "paper_uid": paper_uid,
-                "pdf_sha256": pdf_sha256,
-                "assets": cached_assets,
-            },
-        )
-        return cached_assets
+        cached_manifest = {
+            "schema_version": 1,
+            "paper_uid": paper_uid,
+            "pdf_sha256": pdf_sha256,
+            "assets": cached_assets,
+        }
+        path = asset_dir / "manifest.json"
+        if path.is_symlink():
+            raise ValueError("Refusing to replace a linked visual manifest")
+        if not path.exists():
+            atomic_json(path, cached_manifest)
+            return cached_assets
+        # Another extraction setting may have generated a superset of the
+        # cached images. Rebuild it rather than orphaning PNGs from its manifest.
+        if json.loads(path.read_text(encoding="utf-8")) == cached_manifest:
+            return cached_assets
     staging_dir = Path(
         tempfile.mkdtemp(
             prefix=f".{asset_dir.name}.staging-",
@@ -527,16 +611,19 @@ def extract_visual_assets(
         )
     )
     assets: list[dict[str, Any]] = []
-    generated_names: set[str] = set()
     html_figures: dict[str, HtmlFigure] = {}
     html_client: httpx.Client | None = None
-    if arxiv_id:
-        html_figures, html_client = _arxiv_html_figures(
-            arxiv_id,
-            arxiv_version,
-            transport=html_transport,
-        )
+    paper_ref = ""
     try:
+        if arxiv_id:
+            match = ARXIV_ID_RE.fullmatch(arxiv_id.strip())
+            if match:
+                paper_ref = f"{match.group(1)}v{arxiv_version}"
+            html_figures, html_client = _arxiv_html_figures(
+                arxiv_id,
+                arxiv_version,
+                transport=html_transport,
+            )
         with fitz.open(pdf_path) as document:
             candidates = _select_candidates(
                 _caption_candidates(document),
@@ -551,7 +638,7 @@ def extract_visual_assets(
                 temporary = target.with_name(f".{target.name}.tmp.png")
                 html_figure = html_figures.get(candidate.figure_number)
                 downloaded = (
-                    _fetch_html_png(html_client, html_figure)
+                    _fetch_html_png(html_client, html_figure, paper_ref)
                     if html_client is not None and html_figure is not None
                     else None
                 )
@@ -574,7 +661,6 @@ def extract_visual_assets(
                     source_type = "pdf-crop"
                     source_url = ""
                 temporary.replace(target)
-                generated_names.add(filename)
                 asset = {
                     "id": f"figure-{safe_number}",
                     "figure_number": candidate.figure_number,
@@ -610,6 +696,8 @@ def extract_visual_assets(
         previous = asset_dir.with_name(
             f".{asset_dir.name}.previous-{uuid.uuid4().hex}"
         )
+        _safe_asset_directory(root.resolve(), asset_dir)
+        generated = _generated_files(root, asset_dir, paper_uid)
         if asset_dir.exists():
             asset_dir.replace(previous)
         try:
@@ -618,7 +706,12 @@ def extract_visual_assets(
             if previous.exists() and not asset_dir.exists():
                 previous.replace(asset_dir)
             raise
-        shutil.rmtree(previous, ignore_errors=True)
+        # Never recursively delete the old directory. A file added during
+        # the handoff must remain intact even if it was absent at preflight.
+        if previous.exists():
+            for name in generated:
+                (previous / name).unlink(missing_ok=True)
+            previous.rmdir()
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
@@ -637,9 +730,9 @@ def refresh_record_visuals(
     pdf_relative = str(record.get("paper_pdf_path") or "")
     if not pdf_relative:
         raise ValueError(f"{record.get('paper_uid', 'paper')} has no local PDF")
-    pdf_path = (root / pdf_relative).resolve()
+    pdf_path = root / pdf_relative
     try:
-        pdf_path.relative_to(root.resolve())
+        pdf_path.resolve().relative_to(root.resolve())
     except ValueError as exc:
         raise ValueError("Paper PDF path must stay inside the vault") from exc
     if not pdf_path.is_file():

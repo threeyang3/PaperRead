@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from paperflow.zotero.core_service import PaperFlowCoreService, read_pairing_token
+from paperflow.zotero.core_service import PaperFlowCoreService, read_pairing_token, read_session
 
 
 UID = "arxiv:2607.40001"
@@ -26,7 +26,6 @@ def _job_path(root: Path, job_id: str) -> Path:
 
 def test_tray_exit_stops_core_and_cleans_up_session(tmp_path: Path, monkeypatch) -> None:
     from paperflow.cli import _serve_windows_core
-    from paperflow.zotero.core_service import read_session
 
     _paper(tmp_path)
     service = PaperFlowCoreService(tmp_path, port=0)
@@ -82,6 +81,75 @@ def test_restart_marks_running_job_interrupted(tmp_path: Path) -> None:
         assert recovered["error"] == "Core stopped while this job was running"
     finally:
         second.stop()
+
+
+def test_recovery_ignores_corrupt_and_misnamed_job_files(tmp_path: Path) -> None:
+    _paper(tmp_path)
+    first = PaperFlowCoreService(tmp_path, port=0)
+    queued = first.enqueue_job("render", {"paper_uid": UID})
+    job_id = queued["job_id"]
+    path = _job_path(tmp_path, job_id)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    _job_path(tmp_path, "conflicted-copy").write_text(
+        json.dumps({**record, "status": "running"}), encoding="utf-8"
+    )
+    _job_path(tmp_path, "empty").write_text("[]", encoding="utf-8")
+    _job_path(tmp_path, "incomplete").write_text('{"status":"queued"}', encoding="utf-8")
+
+    service = PaperFlowCoreService(tmp_path, port=0)
+    service._load_pending_jobs()
+
+    assert service.job(job_id)["status"] == "queued"
+    assert service.jobs.qsize() == 1
+    assert service.list_jobs()["jobs"] == [record]
+    assert service.enqueue_job("render", {"paper_uid": UID})["job_id"] == job_id
+    service.cancel_job(job_id)
+    assert service.retry_job(job_id)["retry_of"] == job_id
+
+
+def test_stopping_old_core_preserves_new_session(tmp_path: Path) -> None:
+    _paper(tmp_path)
+    old = PaperFlowCoreService(tmp_path, port=0)
+    old.start()
+    replacement = PaperFlowCoreService(tmp_path, port=0, token=old.token)
+    replacement._write_session()
+    replacement._write_pairing_token()
+    old.stop()
+    assert (read_session(tmp_path) or {}).get("instance_id") == replacement.instance_id
+    assert read_pairing_token(tmp_path) == replacement.token
+
+
+def test_stopping_before_foreground_loop_does_not_wait_for_shutdown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _paper(tmp_path)
+    service = PaperFlowCoreService(tmp_path, port=0)
+    service.start(background=False)
+    assert service.httpd is not None
+
+    def would_deadlock() -> None:
+        raise AssertionError("shutdown() waits forever before serve_forever() starts")
+
+    monkeypatch.setattr(service.httpd, "shutdown", would_deadlock)
+    assert service.stop()["status"] == "stopped"
+    assert read_session(tmp_path) is None
+    assert read_pairing_token(tmp_path) is None
+
+
+def test_foreground_exit_cleans_up_and_allows_restart(tmp_path: Path, monkeypatch) -> None:
+    _paper(tmp_path)
+    service = PaperFlowCoreService(tmp_path, port=0)
+    service.start(background=False)
+    assert service.httpd is not None
+    monkeypatch.setattr(service.httpd, "serve_forever", lambda: None)
+    service.serve_forever()
+    assert service.health()["status"] == "stopped"
+    assert read_session(tmp_path) is None
+    assert read_pairing_token(tmp_path) is None
+    assert service.worker is None
+    assert not service.pending_jobs_loaded
+    assert service.start()["started"]
+    assert service.stop()["status"] == "stopped"
 
 
 def test_duplicate_job_idempotency(tmp_path: Path) -> None:

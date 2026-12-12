@@ -19,7 +19,7 @@ def index_path(root: Path) -> Path:
     return data_root(root) / "connectors/zotero/mapping-index.json"
 
 
-def _build_mapping_index(root: Path) -> dict[str, Any]:
+def build_mapping_index(root: Path) -> dict[str, Any]:
     by_item_key: dict[str, str] = {}
     by_paper_uid: dict[str, str] = {}
     directory = mapping_root(root)
@@ -54,23 +54,23 @@ def _build_mapping_index(root: Path) -> dict[str, Any]:
 
 
 def rebuild_mapping_index(root: Path) -> dict[str, Any]:
-    value = _build_mapping_index(root)
+    value = build_mapping_index(root)
     atomic_json(index_path(root), value)
     return value
 
 
-def _load_index(root: Path) -> dict[str, Any]:
+def _load_index(root: Path) -> dict[str, Any] | None:
     try:
         value = json.loads(index_path(root).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return rebuild_mapping_index(root)
+        return None
     if (
         not isinstance(value, dict)
         or value.get("schema_version") != INDEX_SCHEMA_VERSION
         or not isinstance(value.get("by_item_key"), dict)
         or not isinstance(value.get("by_paper_uid"), dict)
     ):
-        return rebuild_mapping_index(root)
+        return None
     return value
 
 
@@ -85,17 +85,21 @@ def _mapping_from_name(root: Path, name: object) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def mapping_for_item(root: Path, item_key: str) -> dict[str, Any] | None:
+def mapping_for_item(
+    root: Path, item_key: str, *, read_only: bool = False
+) -> dict[str, Any] | None:
     index = _load_index(root)
+    if index is not None:
+        value = _mapping_from_name(root, index["by_item_key"].get(item_key))
+        if value is not None and (value.get("zotero") or {}).get("item_key") == item_key:
+            return value
+    index = build_mapping_index(root) if read_only else rebuild_mapping_index(root)
     value = _mapping_from_name(root, index["by_item_key"].get(item_key))
-    if value is not None and (value.get("zotero") or {}).get("item_key") == item_key:
-        return value
-    index = rebuild_mapping_index(root)
-    return _mapping_from_name(root, index["by_item_key"].get(item_key))
+    return value if value and (value.get("zotero") or {}).get("item_key") == item_key else None
 
 
 def mapping_for_paper(root: Path, paper_uid: str) -> dict[str, Any] | None:
-    index = _load_index(root)
+    index = _load_index(root) or rebuild_mapping_index(root)
     value = _mapping_from_name(root, index["by_paper_uid"].get(paper_uid))
     if value is not None and value.get("paper_uid") == paper_uid:
         return value
@@ -105,7 +109,7 @@ def mapping_for_paper(root: Path, paper_uid: str) -> dict[str, Any] | None:
 
 def diagnose_mapping_index(root: Path) -> dict[str, Any]:
     try:
-        rebuilt = _build_mapping_index(root)
+        rebuilt = build_mapping_index(root)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     target = index_path(root)
@@ -123,6 +127,7 @@ def diagnose_mapping_index(root: Path) -> dict[str, Any]:
 
 
 __all__ = [
+    "build_mapping_index",
     "index_path",
     "mapping_for_item",
     "mapping_for_paper",
