@@ -1,15 +1,66 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from paperflow.workspace import (
     default_workspace_dict,
+    dump_yaml,
     init_workspace,
     install_workspace_resources,
     load_workspace_settings,
 )
+from paperflow.workspace_ops import create_workspace_backup
+from paperflow.workspace_v3 import rollback_workspace_v3
+
+
+def test_backup_keeps_default_and_custom_user_notes_without_reverting_edits(tmp_path: Path):
+    vault = tmp_path / "vault"
+    init_workspace(vault, overrides={"paths": {"user_note": {"root": "My notes"}}})
+    dump_yaml(vault / ".paperflow/workspace.local.yaml", {
+        "paths": {"user_note": {"root": "10 Papers/Custom Notes"}},
+    })
+    names = ["60 User Notes/paper.md", "My notes/paper.md", "10 Papers/Custom Notes/paper.md"]
+    for name in names:
+        path = vault / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text("private note", encoding="utf-8")
+    backup = create_workspace_backup(vault, label="pre-paperflow-1.5", include_pdfs=True)
+    manifest = json.loads((backup / "manifest.json").read_bytes())
+    for name in names:
+        assert sum(item["path"] == name for item in manifest["files"]) == 1
+        assert (backup / "files" / name).read_text(encoding="utf-8") == "private note"
+        (vault / name).write_text("edited since backup", encoding="utf-8")
+    rollback_workspace_v3(vault, backup)
+    for name in names:
+        assert (vault / name).read_text(encoding="utf-8") == "edited since backup"
+
+
+@pytest.mark.parametrize("folder", [".", ".paperflow", ".paperflow/backups/nested", "../outside"])
+def test_user_note_backup_rejects_recursive_or_external_roots(tmp_path: Path, folder: str):
+    vault = tmp_path / "vault"
+    init_workspace(vault)
+    dump_yaml(vault / ".paperflow/workspace.local.yaml", {
+        "paths": {"user_note": {"root": folder}},
+    })
+    with pytest.raises(ValueError):
+        create_workspace_backup(vault)
+
+
+def test_backup_refuses_note_symlinks_outside_vault(tmp_path: Path):
+    vault = tmp_path / "vault"
+    init_workspace(vault)
+    outside = tmp_path / "external.md"
+    outside.write_text("unrelated", encoding="utf-8")
+    try:
+        (vault / "60 User Notes/paper.md").symlink_to(outside)
+    except OSError:
+        pytest.skip("Symlinks unavailable on this system")
+    with pytest.raises(ValueError):
+        create_workspace_backup(vault)
+    assert not list((vault / ".paperflow/backups").rglob("paper.md"))
 
 
 def test_init_and_load_arbitrary_vault(tmp_path: Path) -> None:

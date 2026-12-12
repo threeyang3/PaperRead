@@ -116,6 +116,14 @@ async function main() {
   sandbox.fetch = async () => ({ ok: false, status: 409, json: async () => ({status: "handoff-mismatch"}) });
   await assert.rejects(() => client.importCopiedReply("doi:paper", "original"), /409/);
   assert.equal(delays.length, 5);
+  sandbox.fetch = async () => ({ ok: false, status: 400, json: async () => ({ error: "Invalid web analysis result" }) });
+  await assert.rejects(() => client.importCopiedReply("doi:paper", "incomplete"), { httpStatus: 400 });
+  for (const json of [async () => { throw new Error("interrupted"); }, async () => null, async () => []]) {
+    sandbox.fetch = async () => ({ ok: true, status: 200, json });
+    await assert.rejects(() => client.jobs(1), /Core.*无效/);
+  }
+  sandbox.fetch = async () => ({ ok: false, status: 503, json: async () => { throw new Error(); } });
+  await assert.rejects(() => client.jobs(1), /Core HTTP 503/);
   sandbox.fetch = originalFetch;
 
   const refreshRequests = [];

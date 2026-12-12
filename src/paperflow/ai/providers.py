@@ -18,6 +18,7 @@ from paperflow.ai.chatgpt_web_adapter import (
     ChatGPTWebAdapter,
     default_edge_path,
 )
+from paperflow.pdf_resolver import ResolvedPdf
 from paperflow.workspace import AIProfile, ProviderConfig
 
 
@@ -261,6 +262,7 @@ class MockProvider(AIProvider):
 
 class ChatGPTWebProvider(AIProvider):
     name = "chatgpt-web"
+    selected_pdf: ResolvedPdf | None = None
 
     def check_available(self) -> CapabilityReport:
         try:
@@ -312,6 +314,7 @@ class ChatGPTWebProvider(AIProvider):
             base_url=self.config.base_url,
             allow_pdf_upload=self.config.allow_pdf_upload,
             model_preference=self.config.model_preference,
+            selected_pdf=self.selected_pdf,
         )
         result = adapter.analyze(metadata, text_path)
         self.actual_model = adapter.actual_model

@@ -15,9 +15,12 @@ from paperflow.cli import app
 from paperflow.data.records import AnalysisIdentity
 from paperflow.data.user_store import merge_and_save_user_record
 from paperflow.models import PaperMetadata
+from paperflow.obsidian.artifacts import hub_links
 from paperflow.obsidian.frontmatter import read_note, write_note
 from paperflow.reading import nested_discussion_answer
+from paperflow.template_sets import TemplateSetManager
 from paperflow.utils import atomic_json, sha256_bytes
+from paperflow.validation import validate_all
 from paperflow.workspace import init_workspace, install_workspace_resources, load_workspace_settings
 from paperflow.zotero.core_service import PaperFlowCoreService
 
@@ -79,11 +82,25 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
 
     native = prepare_zotero_prompt(producer, uid, "chatgpt-web", sha256_bytes(pdf))
     assert native["producer"] == "gpt-pro" and native["pdf_sha256"] in native["prompt"]
+    for marker in (
+        "web exchange instructions v6",
+        "### 全文速览与核心定位",
+        "### 方法核心分析",
+        "### 核心配图导读",
+        "未报告",
+        "like-for-like",
+        "Send the envelope in one fenced `json` code block.",
+    ):
+        assert marker in native["prompt"]
     assert not list((producer / ".paperflow/runtime/staging").rglob("paper.pdf"))
     with pytest.raises(ValueError, match="PDF"):
         prepare_zotero_prompt(producer, uid, "deepseek-web", "0" * 64)
     handoff = json.loads((producer / ".paperflow/runtime/gpt-pro-handoff.json").read_bytes())
-    assert handoff == {"paper_uid": uid, "provider": "chatgpt-web"}
+    assert handoff == {key: value for key, value in native.items() if key != "prompt"}
+    assert (
+        handoff["pdf_sha256"] == sha256_bytes(pdf)
+        and handoff["source_version"] == native["source_version"]
+    )
 
     analysis = MockAdapter().analyze(metadata, tmp_path / "unused").model_dump(mode="json")
     checkout = tmp_path / "checkout"
@@ -235,7 +252,8 @@ def test_portable_web_result_crosses_workspaces_without_any_browser(tmp_path: Pa
     assert all(p.read_bytes() == data for p, data in untouched.items())
 
 
-def test_first_discussions_render_before_full_analysis(tmp_path: Path) -> None:
+@pytest.mark.parametrize("template_set", ["academic-zh", "academic-en"])
+def test_first_discussions_render_before_full_analysis(tmp_path: Path, template_set: str) -> None:
     metadata = PaperMetadata(
         paper_uid="arxiv:2606.00123",
         paper_arxiv_id="2606.00123",
@@ -247,7 +265,58 @@ def test_first_discussions_render_before_full_analysis(tmp_path: Path) -> None:
     with pymupdf.open() as doc:
         doc.new_page().insert_text((50, 50), "Experimental setup")
         pdf = doc.tobytes()
-    core = _vault(tmp_path, metadata, pdf)
+    init_workspace(tmp_path)
+    _, settings = load_workspace_settings(tmp_path)
+    install_workspace_resources(tmp_path, settings)
+    TemplateSetManager(tmp_path).use(template_set)
+    core = PaperFlowCoreService(tmp_path, port=0)
+    snapshot = metadata.model_dump(mode="json", exclude={"paper_categories"})
+    imported = core.import_paper(snapshot)
+    paper = core.paper(metadata.paper_uid)["paper"]
+    hub = tmp_path / paper["note_path"]
+    links = hub_links(tmp_path, settings, paper)
+    user_note = tmp_path / links["user_note"]
+    assert user_note.is_file()
+    user_note.write_text(user_note.read_text() + "\nPrivate observations\n")
+
+    def check_hub(*, has_analysis: bool) -> None:
+        fields, body = read_note(hub)
+        assert validate_all(tmp_path) == []
+        assert fields["paper_categories"] == []
+        assert links["user_note"].removesuffix(".md") in body
+        assert "Private observations" in user_note.read_text()
+        assert links["annotations"].removesuffix(".md") in body
+        assert (tmp_path / links["ai_analysis"]).is_file() == has_analysis
+        assert (links["ai_analysis"].removesuffix(".md") in body) == has_analysis
+        assert "[[]]" not in body
+
+    check_hub(has_analysis=False)
+    assert paper["paper_categories"] == []
+    # Installed 1.7.6 templates can retain an unconditional AI link.
+    folder = tmp_path / "90 System/Templates/sets" / template_set
+    template = folder / "Paper Hub.md"
+    old = template.read_text(encoding="utf-8").splitlines(keepends=True)
+    template.write_text(
+        "".join(
+            line.replace("{% if links.ai_analysis %}", "").replace("{% endif %}", "")
+            if "{% if links.ai_analysis %}" in line
+            else line
+            for line in old
+        ),
+        encoding="utf-8",
+    )
+    # Legacy snapshots may be projected again without another metadata import.
+    del paper["paper_categories"]
+    atomic_json(tmp_path / imported["path"], paper)
+    core.stage_pdf_chunk(
+        metadata.paper_uid,
+        pdf,
+        offset="0",
+        total=str(len(pdf)),
+        expected_sha256=sha256_bytes(pdf),
+        filename="selected.pdf",
+    )
+    check_hub(has_analysis=False)
     analyses = tmp_path / "20 AI Analyses"
     assert not list(analyses.rglob("*.md"))
     for provider in ("chatgpt-web", "gemini-web"):
@@ -267,6 +336,7 @@ def test_first_discussions_render_before_full_analysis(tmp_path: Path) -> None:
         reply = json.dumps(packet).encode()
         result = core.import_gpt_pro_reply(metadata.paper_uid, reply, [])
         assert not result["discussion_reused"]
+        check_hub(has_analysis=True)
         log = tmp_path / result["dialogue_path"]
         expected = log.read_text()
         assert f"#{packet['answer']}" in expected

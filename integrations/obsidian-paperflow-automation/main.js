@@ -12,6 +12,7 @@ const {
   parseYaml
 } = require("obsidian");
 const { spawn } = require("child_process");
+const { StringDecoder } = require("node:string_decoder");
 const fs = require("fs");
 const http = require("node:http");
 const path = require("path");
@@ -117,6 +118,7 @@ function automationLogText(chunk) {
 }
 
 function createAutomationLogRedactor() {
+  const decoder = new StringDecoder("utf8");
   let pending = "";
   let discardingSensitiveLine = false;
   const maximumPending = 8192;
@@ -126,9 +128,10 @@ function createAutomationLogRedactor() {
       const sample = buffer.subarray(0, Math.min(buffer.length, 4096));
       if (sample.includes(0)) {
         pending = "";
+        decoder.end();
         return automationLogText(buffer);
       }
-      let incoming = buffer.toString("utf8");
+      let incoming = decoder.write(buffer);
       if (discardingSensitiveLine) {
         const newline = incoming.indexOf("\n");
         if (newline < 0) return "";
@@ -154,7 +157,7 @@ function createAutomationLogRedactor() {
       return redactAutomationLog(complete);
     },
     flush() {
-      const complete = redactAutomationLog(pending);
+      const complete = redactAutomationLog(pending + decoder.end());
       pending = "";
       return complete;
     }
@@ -800,17 +803,17 @@ function controlCommands(action, payload = {}) {
         ...(payload.repository ? ["--write-to-readpaper", cleanText(payload.repository, "Repository", 4096)] : []), "--", cleanText(payload.resultFile, "Result JSON", 4096)]];
     case "readpaper-retry":
       return [["readpaper", "retry-writebacks", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
-        "--vault", cleanText(payload.vault, "Vault", 4096)]];
+        "--vault", cleanText(payload.vault, "Vault", 4096), "--summary"]];
     case "readpaper-sync":
       return [["readpaper", "sync", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
         "--vault", cleanText(payload.vault, "Vault", 4096)]];
     case "readpaper-auto-enable":
       return [["readpaper", "auto-sync", "enable", "--repository", cleanText(payload.repository, "ReadPaper", 4096),
-        "--provider", webProviderName(payload.provider), "--vault", cleanText(payload.vault, "Vault", 4096)]];
+        "--provider", webProviderName(payload.provider), "--vault", cleanText(payload.vault, "Vault", 4096), "--summary"]];
     case "readpaper-auto-pause":
     case "readpaper-auto-status":
       return [["readpaper", "auto-sync", action === "readpaper-auto-pause" ? "pause" : "status",
-        "--vault", cleanText(payload.vault, "Vault", 4096)]];
+        "--vault", cleanText(payload.vault, "Vault", 4096), "--summary"]];
     case "readpaper-add":
       return [["readpaper", "add-paper", cleanText(payload.paperUid, "Paper UID", 300),
         "--repository", cleanText(payload.repository, "ReadPaper", 4096), "--vault", cleanText(payload.vault, "Vault", 4096)]];
@@ -1393,6 +1396,7 @@ class PaperFlowAutomationPlugin extends Plugin {
     if (this.controlSaveTimer !== null) {
       window.clearTimeout(this.controlSaveTimer);
       this.controlSaveTimer = null;
+      void this.saveSettingsWithNotice();
     }
     if (this.activeChild) {
       void this.cancelActiveJob("unload");
@@ -1453,13 +1457,27 @@ class PaperFlowAutomationPlugin extends Plugin {
     this.propertyLabelStyle = style;
   }
 
-  async saveSettings() {
+  saveSettings() {
     const serialized = this.staticSettingsJson();
-    if (serialized !== this.lastStaticSettings) {
-      await this.saveData(JSON.parse(serialized));
-      this.lastStaticSettings = serialized;
+    // Save in request order even if a previous write is still waiting on the Vault.
+    const write = (this.settingsWrite || Promise.resolve()).then(async () => {
+      if (serialized !== this.lastStaticSettings) {
+        await this.saveData(JSON.parse(serialized));
+        this.lastStaticSettings = serialized;
+      }
+      await this.saveRuntimeState();
+    });
+    // Report the failure to this caller, but let the next save retry.
+    this.settingsWrite = write.catch(() => {});
+    return write;
+  }
+
+  async saveSettingsWithNotice() {
+    try {
+      await this.saveSettings();
+    } catch (error) {
+      new Notice(text(`PaperFlow：保存失败：${error.message}`, `PaperFlow: save failed: ${error.message}`), 12000);
     }
-    await this.saveRuntimeState();
   }
 
   runtimeStatePath() {
@@ -1487,16 +1505,51 @@ class PaperFlowAutomationPlugin extends Plugin {
     }
   }
 
+  async refreshSchedulerMarkers() {
+    // Only the three scheduler tracks are shared with Core. A previous plugin
+    // snapshot must not replace live controls, messages or the active child.
+    let state;
+    try {
+      state = JSON.parse(await fs.promises.readFile(this.runtimeStatePath(), "utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT" || error instanceof SyntaxError) return;
+      throw error;
+    }
+    const runtime = this.settings.runtime;
+    for (const track of ["Daily", "Inbox", "SourceSync"]) {
+      const when = `last${track}At`;
+      const code = `last${track}ExitCode`;
+      const disk = Date.parse(state?.[when]);
+      const local = Date.parse(runtime[when]);
+      if (!Number.isFinite(disk) || (Number.isFinite(local) && local >= disk)) continue;
+      runtime[when] = state[when];
+      runtime[code] = state[code] ?? null;
+      if (track === "Daily") {
+        runtime.lastDailyDate = workspaceClock(new Date(disk), this.settings.timezone).date;
+      }
+    }
+  }
+
   async saveRuntimeState() {
     const target = this.runtimeStatePath();
     await fs.promises.mkdir(path.dirname(target), { recursive: true });
-    const temporary = `${target}.tmp`;
-    await fs.promises.writeFile(
-      temporary,
-      `${JSON.stringify(this.settings.runtime, null, 2)}\n`,
-      "utf8"
-    );
-    await fs.promises.rename(temporary, target);
+    await this.refreshSchedulerMarkers();
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+    try {
+      await fs.promises.writeFile(
+        temporary,
+        `${JSON.stringify(this.settings.runtime, null, 2)}\n`,
+        "utf8"
+      );
+      await fs.promises.rename(temporary, target);
+    } catch (error) {
+      try {
+        await fs.promises.unlink(temporary);
+      } catch {
+        // Ignore cleanup failure for a temporary file that was never created.
+      }
+      throw error;
+    }
   }
 
   scheduleControlSettingsSave() {
@@ -1505,7 +1558,7 @@ class PaperFlowAutomationPlugin extends Plugin {
     }
     this.controlSaveTimer = window.setTimeout(() => {
       this.controlSaveTimer = null;
-      void this.saveSettings();
+      void this.saveSettingsWithNotice();
     }, 250);
   }
 
@@ -1755,10 +1808,8 @@ class PaperFlowAutomationPlugin extends Plugin {
   }
 
   async coreOwnsAutomation() {
-    const root = this.vaultRoot();
     try {
-      const state = JSON.parse(await fs.promises.readFile(path.join(root, ".paperflow/runtime/plugin-state.json"), "utf8"));
-      this.settings.runtime = { ...this.settings.runtime, ...state };
+      await this.refreshSchedulerMarkers();
     } catch (_error) {}
     try {
       const port = await this.coreSessionPort();
@@ -1925,10 +1976,11 @@ class PaperFlowAutomationPlugin extends Plugin {
 
     this.runningJob = kind;
     this.updateStatus(text(`PaperFlow：正在运行 ${kind}`, `PaperFlow: running ${kind}`));
-    await this.saveSettings();
     const started = Date.now();
 
     try {
+      await this.saveSettings();
+      if (this.unloading) return;
       const result = await this.spawnPaperFlow(python, source, root, jobArguments(kind));
       if (this.unloading) return;
       const now = new Date();
@@ -1988,7 +2040,7 @@ class PaperFlowAutomationPlugin extends Plugin {
       if (trigger === "manual") new Notice(message, 12000);
     } finally {
       this.runningJob = null;
-      if (!this.unloading) await this.saveSettings();
+      if (!this.unloading) await this.saveSettingsWithNotice();
     }
   }
 
@@ -2067,7 +2119,8 @@ class PaperFlowAutomationPlugin extends Plugin {
         } else if (Array.isArray(receipt?.pending)) {
           const first = receipt.pending[0];
           const detail = first ? [first.paper_uid || first.id, first.provider, first.error].filter(Boolean).join(" · ") : "";
-          message = text(`已补写 ${receipt.completed} 条，待写回 ${receipt.pending.length} 条。`, `Exported ${receipt.completed}, pending ${receipt.pending.length}. `) + detail;
+          const pending = receipt.pending_count ?? receipt.pending.length;
+          message = text(`已补写 ${receipt.completed} 条，待写回 ${pending} 条。`, `Exported ${receipt.completed}, pending ${pending}. `) + detail;
         } else if (receipt?.paper_uid) {
           message = text(`已保存 ${receipt.paper_uid} 的回复${receipt.readpaper ? "，并已更新 ReadPaper" : ""}。`,
             `Saved the reply for ${receipt.paper_uid}${receipt.readpaper ? " and updated ReadPaper" : ""}.`);
@@ -2075,11 +2128,12 @@ class PaperFlowAutomationPlugin extends Plugin {
       }
       if (action.startsWith("readpaper-auto-") && result.code === 0) {
         const state = JSON.parse(result.stdout);
-        const count = Object.keys(state.papers || {}).length;
+        const count = state.paper_count ?? Object.keys(state.papers || {}).length;
         const checked = state.checked_at && new Date(state.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
-        const problem = Object.values(state.errors || {})[0] || (state.git?.startsWith("local-cache:") ? state.git : "");
+        const problem = state.first_error || Object.values(state.errors || {})[0] || (state.git?.startsWith("local-cache:") ? state.git : "");
+        const issueCount = state.error_count || 1;
         message = !state.enabled ? text("ReadPaper 自动同步已暂停。", "ReadPaper auto-sync paused.")
-          : problem ? text(`上次检查有问题：${problem}`, `Last check reported: ${problem}`)
+          : problem ? text(`已同步 ${count} 篇，发现 ${issueCount} 个问题。首个问题为 ${problem}`, `Synced ${count} papers. ${issueCount} issue(s). First issue: ${problem}`)
           : !state.checked_at ? text("自动同步已开启，等待此 Vault 的 Core 运行。", "Auto-sync enabled, waiting for this vault’s Core.")
           : text(`上次检查 ${checked}，已同步 ${count} 篇归档论文。`, `Checked ${checked} (Beijing), synced ${count} archived papers.`);
         if (state.enabled && state.git === "local-changes") message += text(" 仓库有本地改动，本轮使用本地内容。", " Local changes present, using the local checkout.");
@@ -2104,7 +2158,7 @@ class PaperFlowAutomationPlugin extends Plugin {
     } finally {
       this.runningJob = null;
       if (!this.unloading) {
-        await this.saveSettings();
+        await this.saveSettingsWithNotice();
         this.refreshControlCenter();
       }
     }

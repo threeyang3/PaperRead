@@ -3,11 +3,12 @@ import hashlib
 import json
 from pathlib import Path
 from jsonschema import Draft202012Validator
-from ruamel.yaml import YAML
+from paperflow.config import PATH_KEY_TO_RULE, load_config
 from paperflow.obsidian.bases import validate_bases
-from paperflow.obsidian.artifacts import has_external_user_note
+from paperflow.obsidian.artifacts import ambiguous_user_notes, has_external_user_note
 from paperflow.obsidian.frontmatter import read_note
 from paperflow.clock import parse_aware_datetime
+from paperflow.workspace import ObsidianSettings, WorkspacePaths
 
 READING = {"inbox", "queued", "skimming", "reading", "read", "archived", "rejected"}
 LEARNING = {"none", "understanding", "reviewing", "reproducing", "mastered"}
@@ -31,7 +32,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def validate_visual_assets(root: Path) -> list[str]:
+def validate_visual_assets(root: Path, *, pdf_root: str = "80 Attachments/Papers") -> list[str]:
     errors: list[str] = []
     schema_path = root / ".paperflow/schemas/visual-assets.schema.json"
     if not schema_path.exists():
@@ -42,7 +43,7 @@ def validate_visual_assets(root: Path) -> list[str]:
         )
     except Exception as exc:
         return [f"visual asset schema: {exc}"]
-    for manifest_path in (root / "80 Attachments/Papers").rglob(
+    for manifest_path in (root / pdf_root).rglob(
         "*.assets/manifest.json"
     ):
         try:
@@ -78,20 +79,44 @@ def validate_visual_assets(root: Path) -> list[str]:
 
 def validate_all(root: Path) -> list[str]:
     errors: list[str] = []
-    yaml = YAML(typ="safe")
-    try: yaml.load((root / "paperflow.yaml").read_text(encoding="utf-8"))
-    except Exception as exc: errors.append(f"paperflow.yaml: {exc}")
+    try:
+        config = load_config(root)
+        root = config.root
+        obsidian = config.workspace.obsidian if config.workspace else ObsidianSettings()
+        defaults = WorkspacePaths()
+        vault = config.section("vault")
+        folders = {
+            name: str(vault.get(key) or getattr(defaults, name).root)
+            for key, name in PATH_KEY_TO_RULE.items()
+        }
+        for directory in (*folders.values(), obsidian.bases.root):
+            if not (root / directory).resolve().is_relative_to(root):
+                raise ValueError(f"configured directory escapes Vault: {directory}")
+    except Exception as exc:
+        return [f"Workspace configuration: {exc}"]
     try: json.loads((root / ".paperflow/schemas/paper-analysis.schema.json").read_text(encoding="utf-8"))
     except Exception as exc: errors.append(f"analysis schema: {exc}")
-    errors.extend(validate_visual_assets(root))
-    errors.extend(validate_bases(root))
+    errors.extend(validate_visual_assets(root, pdf_root=folders["pdf"]))
+    if obsidian.create_bases and obsidian.bases.enabled:
+        errors.extend(validate_bases(
+            root,
+            base_root=obsidian.bases.root,
+            paper_root=obsidian.bases.paper_source_folder,
+        ))
     relationship_schema_path = (
         root / ".paperflow/schemas/paper-relationships.schema.json"
     )
     if relationship_schema_path.exists():
-        relationship_validator = Draft202012Validator(
-            json.loads(relationship_schema_path.read_text(encoding="utf-8"))
-        )
+        try:
+            relationship_validator = Draft202012Validator(
+                json.loads(relationship_schema_path.read_text(encoding="utf-8"))
+            )
+        except Exception as exc:
+            errors.append(f"relationship schema: {exc}")
+            relationship_validator = None
+    else:
+        relationship_validator = None
+    if relationship_validator is not None:
         for path in (root / ".paperflow/data/relationships").glob("*.json"):
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
@@ -99,7 +124,7 @@ def validate_all(root: Path) -> list[str]:
                     errors.append(f"{path}: {error.message}")
             except Exception as exc:
                 errors.append(f"{path}: {exc}")
-    for path in (root / "10 Papers").rglob("*.md"):
+    for path in (root / folders["note"]).rglob("*.md"):
         try:
             frontmatter, body = read_note(path)
             # Path migrations leave a small redirect note at the old stable
@@ -127,7 +152,9 @@ def validate_all(root: Path) -> list[str]:
                 "<!-- USER_NOTES_START -->" in body
                 and "<!-- USER_NOTES_END -->" in body
             )
-            if not has_inline_user_notes and not has_external_user_note(root, frontmatter, body):
+            if ambiguous_user_notes(body):
+                errors.append(f"{path}: ambiguous user note markers")
+            elif not has_inline_user_notes and not has_external_user_note(root, frontmatter, body):
                 errors.append(f"{path}: user note markers missing")
             if frontmatter.get("user_reading_status") not in READING: errors.append(f"{path}: invalid user_reading_status")
             if frontmatter.get("user_learning_status") not in LEARNING: errors.append(f"{path}: invalid user_learning_status")
@@ -146,7 +173,7 @@ def validate_all(root: Path) -> list[str]:
                     except ValueError as exc:
                         errors.append(f"{path}: {exc}")
         except Exception as exc: errors.append(f"{path}: {exc}")
-    request_folders = [root / "50 Inbox/Paper Requests", root / "50 Inbox/Processed Requests", root / "50 Inbox/Failed Imports"]
+    request_folders = [root / folders[key] for key in ("inbox", "processed_inbox", "failed_inbox")]
     for folder in request_folders:
         for path in folder.glob("*.md"):
             try:

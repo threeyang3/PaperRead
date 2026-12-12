@@ -58,7 +58,7 @@ def _safe_workspace_path(root: Path, value: str) -> Path:
     return candidate
 
 
-def _validate_pdf(
+def validate_pdf_file(
     root: Path,
     paper_uid: str,
     version: int,
@@ -67,6 +67,9 @@ def _validate_pdf(
     expected_sha256: str = "",
     expected_size: int | None = None,
 ) -> ResolvedPdf:
+    """Validate a specific local PDF, including a version not yet indexed."""
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise PdfResolutionError(f"PDF path escapes Workspace: {path}")
     if path.suffix.casefold() != ".pdf":
         raise PdfResolutionError(f"Resolved file is not a PDF: {path.name}")
     versioned_name = _VERSIONED_PDF_NAME.fullmatch(path.name)
@@ -155,7 +158,7 @@ def _from_index(
         raise PdfResolutionError(f"PDF index current version {version} is missing or duplicated")
     item = matches[0]
     path = _safe_workspace_path(root, str(item.get("path") or ""))
-    return _validate_pdf(
+    return validate_pdf_file(
         root,
         paper_uid,
         version,
@@ -163,6 +166,17 @@ def _from_index(
         expected_sha256=str(item.get("sha256") or ""),
         expected_size=(int(item["size"]) if item.get("size") is not None else None),
     )
+
+
+def resolve_indexed_versions(root: Path, paper_uid: str) -> dict[int, ResolvedPdf]:
+    """Retain already indexed versions even when the PDF template has moved."""
+    index = _read_index(root, paper_uid)
+    if index is None:
+        return {}
+    return {
+        int(item["version"]): _from_index(root, paper_uid, index, int(item["version"]))
+        for item in index["versions"]
+    }
 
 
 def _modeled_derived_paths(value: Any) -> list[str]:
@@ -249,7 +263,7 @@ def resolve_pdf_version(
         raise PdfResolutionError(
             f"Expected exactly one modeled PDF for {paper_uid} v{version}; found {len(candidates)}"
         )
-    return _validate_pdf(root, paper_uid, version, candidates[0])
+    return validate_pdf_file(root, paper_uid, version, candidates[0])
 
 
 def resolve_current_pdf(

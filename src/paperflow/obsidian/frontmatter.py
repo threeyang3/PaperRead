@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Any
 from ruamel.yaml import YAML
+from paperflow.data.user_store import tag_list
 from paperflow.utils import atomic_write
 
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.S)
@@ -34,9 +35,11 @@ def write_note(path: Path, data: dict[str, Any], body: str) -> None:
 def preserve_user_fields(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     merged = dict(new)
     for key, value in old.items():
-        if key.startswith("user_"):
+        # merge_user_data already combined note and sidecar tags. Replacing
+        # the union with the old Hub list would drop sidecar-only additions.
+        if key.startswith("user_") and key != "user_added_tags":
             merged[key] = value
-    old_tags = list(old.get("tags", []))
-    merged["tags"] = list(dict.fromkeys(list(new.get("tags", [])) + old_tags))
+    for key in ("tags", "user_added_tags"):
+        merged[key] = list(dict.fromkeys(tag_list(new.get(key)) + tag_list(old.get(key))))
     return merged
 

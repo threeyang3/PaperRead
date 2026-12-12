@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import plistlib
@@ -22,7 +23,11 @@ EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
 
 
 def excluded_path(path: Path) -> bool:
-    return any(part in EXCLUDED_DIRS for part in path.parts) or path.suffix.lower() in EXCLUDED_SUFFIXES
+    return (
+        path.name == ".DS_Store"
+        or any(part in EXCLUDED_DIRS for part in path.parts)
+        or path.suffix.lower() in EXCLUDED_SUFFIXES
+    )
 
 
 def copy_ignore(_directory: str, names: list[str]) -> set[str]:
@@ -79,9 +84,11 @@ def audit_archive(path: Path, *, template_vault: bool = False) -> None:
         "/50 Inbox/",
         "/60 Annotations/",
         "/60 Reviews/",
+        "/60 User Notes/",
         "/70 Community/",
         "/80 Attachments/",
         "/.paperflow/data/",
+        "/.paperflow/backups/",
         "/.paperflow/runtime/",
         "/.paperflow/logs/",
         "/.paperflow/cache/",
@@ -366,4 +373,13 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Build PaperFlow release archives")
+    parser.add_argument(
+        "--output-dir", type=Path, help="Build in a new directory and leave dist/ untouched"
+    )
+    output_dir = parser.parse_args().output_dir
+    if output_dir is not None:
+        DIST = output_dir.resolve()
+        # Never apply the release cleanup patterns to an existing custom directory.
+        DIST.mkdir(parents=True, exist_ok=False)
     main()

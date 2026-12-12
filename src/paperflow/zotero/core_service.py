@@ -12,9 +12,11 @@ import hmac
 import json
 import os
 import queue
+import re
 import secrets
 import socket
 import threading
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,7 +30,8 @@ from paperflow.paths.templates import safe_component
 from paperflow.utils import atomic_json, iso_utc, sha256_file
 from paperflow.utils import atomic_write
 from paperflow.zotero.store import (
-    checked_paper_path, data_root, paper_component, paper_record_path, runtime_root, state_root, standalone,
+    checked_paper_path, data_root, paper_component, paper_record_path, read_paper_record,
+    runtime_root, state_root, standalone,
 )
 from paperflow.zotero.paper_import import (
     MAX_PDF_BYTES, merge_paper_snapshot, store_verified_pdf,
@@ -152,7 +155,7 @@ def _job_root(root: Path) -> Path:
     return state_root(root) / "jobs"
 
 
-def _job_path(root: Path, job_id: str) -> Path:
+def _job_filename(job_id: str) -> str:
     value = str(job_id or "").strip()
     if (
         not value
@@ -161,7 +164,11 @@ def _job_path(root: Path, job_id: str) -> Path:
         or not all(char.isalnum() or char in "-_." for char in value)
     ):
         raise ValueError("invalid job_id")
-    return _job_root(root) / f"{safe_component(value)}.json"
+    return f"{safe_component(value)}.json"
+
+
+def _job_path(root: Path, job_id: str) -> Path:
+    return _job_root(root) / _job_filename(job_id)
 
 
 def _write_job_state(root: Path, value: dict[str, Any]) -> Path:
@@ -479,6 +486,7 @@ class PaperFlowCoreService:
         self.active_cancellation_token = CancellationToken(self.active_job_cancel)
         self.jobs: queue.Queue[dict[str, Any]] = queue.Queue()
         self.job_state_lock = threading.RLock()
+        self.pairing_lock = threading.RLock()
         self.stage_lock = threading.RLock()
         self.pending_jobs_loaded = False
         self.active_job_id: str | None = None
@@ -541,8 +549,15 @@ class PaperFlowCoreService:
         atomic_write(path, self.token + "\n")
         return path
 
-    def _remove_pairing_token(self) -> None:
-        runtime_root(self.root).joinpath(PAIRING_TOKEN_FILE).unlink(missing_ok=True)
+    def _remove_session(self) -> None:
+        # An overlapping restart can already have published a new session.
+        session = read_session(self.root)
+        if session and session.get("instance_id") != self.instance_id:
+            return
+        if read_pairing_token(self.root) == self.token:
+            (runtime_root(self.root) / PAIRING_TOKEN_FILE).unlink(missing_ok=True)
+        if (read_session(self.root) or {}).get("instance_id") == self.instance_id:
+            (state_root(self.root) / SESSION_FILE).unlink(missing_ok=True)
 
     @property
     def pairings_path(self) -> Path:
@@ -571,23 +586,24 @@ class PaperFlowCoreService:
             raise ValueError("invalid pairing client name")
         pairing_id = secrets.token_hex(12)
         pairing_secret = secrets.token_urlsafe(32)
-        value = self._read_pairings()
-        pairings = value.setdefault("pairings", {})
-        if len(pairings) >= 16:
-            oldest = min(
-                pairings,
-                key=lambda key: str(pairings[key].get("created_at") or ""),
-            )
-            pairings.pop(oldest, None)
-        now = iso_utc()
-        pairings[pairing_id] = {
-            "client_name": client_name,
-            "secret_sha256": hashlib.sha256(pairing_secret.encode("utf-8")).hexdigest(),
-            "created_at": now,
-            "last_used_at": now,
-        }
-        value["updated_at"] = now
-        self._write_pairings(value)
+        with self.pairing_lock:
+            value = self._read_pairings()
+            pairings = value.setdefault("pairings", {})
+            if len(pairings) >= 16:
+                oldest = min(
+                    pairings,
+                    key=lambda key: str(pairings[key].get("created_at") or ""),
+                )
+                pairings.pop(oldest, None)
+            now = iso_utc()
+            pairings[pairing_id] = {
+                "client_name": client_name,
+                "secret_sha256": hashlib.sha256(pairing_secret.encode("utf-8")).hexdigest(),
+                "created_at": now,
+                "last_used_at": now,
+            }
+            value["updated_at"] = now
+            self._write_pairings(value)
         return {
             "ok": True,
             "pairing_id": pairing_id,
@@ -604,18 +620,19 @@ class PaperFlowCoreService:
         pairing_secret = str(body.get("pairing_secret") or "").strip()
         if not pairing_id or not pairing_secret:
             raise ValueError("pairing credentials are required")
-        value = self._read_pairings()
-        record = value.get("pairings", {}).get(pairing_id)
-        if not isinstance(record, dict):
-            raise ValueError("invalid pairing credentials")
-        actual = hashlib.sha256(pairing_secret.encode("utf-8")).hexdigest()
-        expected = str(record.get("secret_sha256") or "")
-        if not expected or not hmac.compare_digest(actual, expected):
-            raise ValueError("invalid pairing credentials")
-        now = iso_utc()
-        record["last_used_at"] = now
-        value["updated_at"] = now
-        self._write_pairings(value)
+        with self.pairing_lock:
+            value = self._read_pairings()
+            record = value.get("pairings", {}).get(pairing_id)
+            if not isinstance(record, dict):
+                raise ValueError("invalid pairing credentials")
+            actual = hashlib.sha256(pairing_secret.encode("utf-8")).hexdigest()
+            expected = str(record.get("secret_sha256") or "")
+            if not expected or not hmac.compare_digest(actual, expected):
+                raise ValueError("invalid pairing credentials")
+            now = iso_utc()
+            record["last_used_at"] = now
+            value["updated_at"] = now
+            self._write_pairings(value)
         return {
             "ok": True,
             "session_token": self.token,
@@ -635,6 +652,29 @@ class PaperFlowCoreService:
         )
         self.worker.start()
 
+    def iter_job_states(
+        self, kind: str | None = None, *, include_legacy: bool = False
+    ) -> Iterator[dict[str, Any]]:
+        """Ignore damaged files and sync copies that would alias another job."""
+        pattern = f"zotero-{kind}-*.json" if kind else "*.json"
+        for path in sorted(_job_root(self.root).glob(pattern)):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(value, dict) or not isinstance(value.get("status"), str):
+                    continue
+                if not isinstance(value.get("kind"), str) or (kind and value["kind"] != kind):
+                    continue
+                # A completed legacy entry may still determine the next scheduled run.
+                job_id = value.get("job_id")
+                if isinstance(job_id, str):
+                    if _job_filename(job_id) != path.name:
+                        continue
+                elif not (include_legacy and job_id is None and value["status"] in JOB_TERMINAL_STATES):
+                    continue
+            except (OSError, ValueError):
+                continue
+            yield value
+
     def _load_pending_jobs(self) -> None:
         """Recover queued jobs exactly once after a service restart."""
 
@@ -642,13 +682,7 @@ class PaperFlowCoreService:
             if self.pending_jobs_loaded:
                 return
             self.pending_jobs_loaded = True
-            for path in sorted(_job_root(self.root).glob("*.json")):
-                try:
-                    value = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError, json.JSONDecodeError):
-                    continue
-                if not isinstance(value, dict):
-                    continue
+            for value in self.iter_job_states():
                 if value.get("status") in {"running", "cancellation-requested"}:
                     value.update(
                         {
@@ -726,12 +760,15 @@ class PaperFlowCoreService:
                     state = _read_job_state(
                         self.root, str(job.get("job_id") or "")
                     )
-                except FileNotFoundError:
+                except (OSError, ValueError):
                     continue
                 if state.get("status") != "queued":
                     continue
-                self.active_job_id = str(job.get("job_id") or "")
-                self.active_job_cancel.clear()
+                with self.job_state_lock:
+                    self.active_job_cancel.clear()
+                    self.active_job_id = str(job.get("job_id") or "")
+                    if self.worker_stop.is_set():
+                        self.active_job_cancel.set()
                 try:
                     try:
                         self._run_job(job)
@@ -762,7 +799,6 @@ class PaperFlowCoreService:
         kind = str(job.get("kind") or "")
         paper_uid = str(job.get("paper_uid") or "")
         self.active_job_id = job_id
-        self.active_job_cancel.clear()
         token = self.active_cancellation_token
         self._update_job_state(
             job_id,
@@ -851,7 +887,7 @@ class PaperFlowCoreService:
                                 dry_run=False,
                                 auto_download_pdf=bool(source.get("auto_download_pdf", False)),
                                 auto_render_notes=bool(source.get("auto_render_notes", False)),
-                                capabilities=list(source.get("capabilities") or ["raw", "ai"]),
+                                capabilities=list(source.get("capabilities", ["raw", "ai"]) or []),
                                 cancellation_token=token,
                             )
                         )
@@ -1024,30 +1060,17 @@ class PaperFlowCoreService:
 
     def serve_forever(self) -> None:
         if self.httpd is None:
-            self.httpd = _CoreHTTPServer((self.host, self.requested_port), _Handler)
-            self.httpd.core = self  # type: ignore[attr-defined]
-            self._write_session()
-            self._write_pairing_token()
-            self._start_worker()
-            self.lifecycle_state = "ready"
-            self._start_scheduler()
+            self.start(background=False)
+        assert self.httpd is not None
+        if self.thread and self.thread.is_alive():
+            raise RuntimeError("Core HTTP loop is already running")
+        self.thread = threading.current_thread()
         try:
             self.httpd.serve_forever()
         finally:
-            # `shutdown()` must be called from another thread.  Foreground
-            # shutdown therefore closes the socket directly and removes only
-            # this process's session marker.
-            self.httpd.server_close()
-            self.httpd = None
-            self._remove_pairing_token()
-            session = state_root(self.root) / SESSION_FILE
-            if session.exists():
-                try:
-                    value = json.loads(session.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    value = {}
-                if value.get("pid") == os.getpid():
-                    session.unlink(missing_ok=True)
+            # A concurrent stop() already owns cleanup if it ended the loop.
+            if self.lifecycle_state != "stopping" and self.thread is threading.current_thread():
+                self.stop(timeout_seconds=5)
 
     def stop(
         self,
@@ -1081,18 +1104,14 @@ class PaperFlowCoreService:
                 process_exit_required=True,
             ).as_dict()
         self.worker = None
-        self.httpd.shutdown()
+        # BaseServer.shutdown() blocks until a running loop exits. A foreground
+        # Core can be stopped before entering that loop or just after leaving it.
+        if self.thread and self.thread is not threading.current_thread() and self.thread.is_alive():
+            self.httpd.shutdown()
         self.httpd.server_close()
         self.httpd = None
-        self._remove_pairing_token()
-        session = state_root(self.root) / SESSION_FILE
-        if session.exists():
-            try:
-                value = json.loads(session.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                value = {}
-            if value.get("pid") == os.getpid():
-                session.unlink(missing_ok=True)
+        self.thread = None
+        self._remove_session()
         self.jobs = queue.Queue()
         self.pending_jobs_loaded = False
         self.lifecycle_state = "stopped"
@@ -1102,7 +1121,7 @@ class PaperFlowCoreService:
         path = checked_paper_path(self.root, paper_uid)
         if not path.is_file():
             return {"ok": False, "paper_uid": paper_uid, "status": "not-found"}
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = read_paper_record(path, paper_uid)
         return {"ok": True, "paper_uid": paper_uid, "paper": value}
 
     def paper_pdf(self, paper_uid: str) -> ServedPdf:
@@ -1261,7 +1280,7 @@ class PaperFlowCoreService:
     def item_status(self, item_key: str) -> dict[str, Any]:
         if not item_key or len(item_key) > 80 or not item_key.replace("-", "").isalnum():
             raise ValueError("invalid Zotero item key")
-        value = mapping_for_item(self.root, item_key)
+        value = self._mapping_for_item(item_key)
         if value is not None:
             analysis = self._analysis_summary(str(value["paper_uid"])) if value.get("paper_uid") else {}
             return {"ok": True, "item_key": item_key, "linked": True, "mapping": value,
@@ -1271,34 +1290,46 @@ class PaperFlowCoreService:
         return {"ok": True, "item_key": item_key, "linked": False, "status": "unlinked"}
 
     def _mapping_for_item(self, item_key: str) -> dict[str, Any] | None:
-        return mapping_for_item(self.root, item_key)
+        return mapping_for_item(self.root, item_key, read_only=True)
 
-    def _analysis_summary(self, paper_uid: str) -> dict[str, Any]:
+    def _analysis_summary(
+        self, paper_uid: str, *, aggregate: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Return a bounded analysis summary without exposing raw prompts or paths."""
         record: dict[str, Any] | None = None
-        if not standalone(self.root):
+        if aggregate is None:
             aggregate_path = paper_record_path(self.root, paper_uid)
             if aggregate_path.is_file():
-                aggregate = json.loads(aggregate_path.read_text(encoding="utf-8"))
-                selected = (aggregate.get("layer_paths") or {}).get("ai")
+                aggregate = read_paper_record(aggregate_path, paper_uid)
+        version = int((aggregate or {}).get("paper_arxiv_version") or 0)
+        digest = (aggregate or {}).get("system_content_hash")
+        if not standalone(self.root):
+            if aggregate:
+                layers = aggregate.get("layer_paths")
+                selected = layers.get("ai") if isinstance(layers, dict) else None
                 if selected:
                     base = data_root(self.root) / "ai"
-                    path = resolve_under(self.root, *Path(selected).parts)
-                    if not path.is_relative_to(base) or not path.is_file() or path.suffix != ".json":
+                    try:
+                        path = resolve_under(self.root, *Path(selected).parts)
+                        if not path.is_relative_to(base) or not path.is_file() or path.suffix != ".json":
+                            return {"status": "analysis-unavailable"}
+                        if version and re.fullmatch(r"v\d+", path.parent.name) and path.parent.name != f"v{version}":
+                            return {"status": "analysis-unavailable"}
+                        record = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, TypeError, ValueError, RuntimeError):
                         return {"status": "analysis-unavailable"}
-                    record = json.loads(path.read_text(encoding="utf-8"))
                     if not isinstance(record, dict) or record.get("paper_uid") != paper_uid:
                         return {"status": "analysis-unavailable"}
                 elif aggregate.get("ai_analysis_status") in {"pending", "failed", "skipped"}:
                     return {"status": str(aggregate["ai_analysis_status"])}
-        if record is None:
+        else:
             try:
                 from paperflow.zotero.standalone_ai import load_current_analysis
 
-                record = load_current_analysis(self.root, paper_uid)
+                record = load_current_analysis(self.root, paper_uid, version=version or None)
             except (OSError, ValueError, ImportError):
                 record = None
-        if record is None:
+        if record is None and not standalone(self.root):
             base = data_root(self.root) / "ai"
             # The versioned store uses the *bare* arXiv ID as its path
             # component, while standalone and legacy stores use arxiv_<id>.
@@ -1315,10 +1346,11 @@ class PaperFlowCoreService:
                     for component in dict.fromkeys(components):
                         folder = profile_dir / component
                         if folder.is_dir():
-                            candidates.extend(path for path in folder.glob("v*/*.json") if path.is_file())
+                            pattern = f"v{version}/*.json" if version else "v*/*.json"
+                            candidates.extend(path for path in folder.glob(pattern) if path.is_file())
             candidates.sort(key=lambda path: path.stat().st_mtime)
             for candidate in reversed(candidates):
-                if candidate.name == "current.json":
+                if candidate.name == "current.json" or not candidate.resolve().is_relative_to(base):
                     continue
                 try:
                     value = json.loads(candidate.read_text(encoding="utf-8"))
@@ -1329,12 +1361,26 @@ class PaperFlowCoreService:
                     and value.get("paper_uid") == paper_uid
                     and value.get("status") == "complete"
                 ):
+                    source = value.get("identity")
+                    if digest and (not isinstance(source, dict) or source.get("source_content_hash") != digest):
+                        continue
                     record = value
                     break
         if not isinstance(record, dict):
+            # Legacy single-record workspaces predate a separate analysis store.
+            if aggregate and not aggregate.get("ai_analysis_status") and aggregate.get("sections"):
+                from paperflow.obsidian.view_model import section_bodies
+
+                if all(section_bodies(aggregate).values()):
+                    return {"status": "complete"}
             return {"status": "not-analyzed"}
         identity_value = record.get("identity")
         identity: dict[str, Any] = identity_value if isinstance(identity_value, dict) else {}
+        if (
+            not standalone(self.root) and digest
+            and identity.get("source_content_hash") != digest
+        ):
+            return {"status": "analysis-unavailable"}
         analysis_value = record.get("analysis")
         analysis: dict[str, Any] = analysis_value if isinstance(analysis_value, dict) else {}
         summary_keys = (
@@ -1355,6 +1401,8 @@ class PaperFlowCoreService:
         }
 
     def item_workspace(self, item_key: str) -> dict[str, Any]:
+        from paperflow.zotero.reading_status import reading_status
+
         if not item_key or len(item_key) > 80 or not item_key.replace("-", "").isalnum():
             raise ValueError("invalid Zotero item key")
         mapping = self._mapping_for_item(item_key)
@@ -1374,11 +1422,18 @@ class PaperFlowCoreService:
                 feynman = {"question_count": len(questions), "answered_count": len(answer_map)}
             except (OSError, ValueError, ImportError):
                 pass
-        jobs = self.list_jobs(limit=200).get("jobs", [])
+        jobs = (
+            [job for job in self.iter_job_states() if job.get("paper_uid") == paper_uid]
+            if paper_uid else []
+        )
+        jobs.sort(key=lambda job: str(job.get("updated_at") or ""), reverse=True)
         recent_jobs = [
             {key: job.get(key) for key in ("job_id", "kind", "status", "provider", "analysis_profile", "created_at", "updated_at", "error") if key in job}
-            for job in jobs if paper_uid and job.get("paper_uid") == paper_uid
-        ][:10]
+            for job in jobs[:10]
+        ]
+        analysis = (
+            self._analysis_summary(paper_uid, aggregate=paper) if paper_uid else {"status": "not-linked"}
+        )
         subscription = self.subscription_inbox_item(paper_uid) if paper_uid else {"status": "not-linked"}
         community = self.community_paper(paper_uid) if paper_uid else {"count": 0, "items": []}
         return {
@@ -1388,7 +1443,8 @@ class PaperFlowCoreService:
             "paper_uid": paper_uid,
             "paper": paper,
             "mapping": mapping,
-            "analysis": self._analysis_summary(paper_uid) if paper_uid else {"status": "not-linked"},
+            "analysis": analysis,
+            "reading_status": reading_status(self.root, paper_uid, paper or {}, analysis, jobs),
             "annotations": {"count": annotations.get("count", 0), "active_count": annotations.get("active_count", 0)},
             "feynman": feynman,
             "subscription": {key: subscription.get(key) for key in ("status", "source", "feed_id", "updated_at") if key in subscription},
@@ -1506,9 +1562,7 @@ class PaperFlowCoreService:
         target = self._subscription_inbox_root() / f"{component}.json"
         if not target.is_file():
             return {"ok": False, "paper_uid": paper_uid, "status": "not-found"}
-        value = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(value, dict):
-            raise ValueError("subscription inbox record must be an object")
+        value = read_paper_record(target, paper_uid)
         return {"ok": True, **self._public_subscription_record(value)}
 
     def subscription_status(self) -> dict[str, Any]:
@@ -1625,7 +1679,8 @@ class PaperFlowCoreService:
         """
         from paperflow.zotero.migration import ingest_plugin_results
 
-        result = ingest_plugin_results(self.root, body)
+        with self.stage_lock:
+            result = ingest_plugin_results(self.root, body)
         return {"ok": True, **result}
 
     def mirror_annotation(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -1752,10 +1807,8 @@ class PaperFlowCoreService:
             return False
         target = checked_paper_path(self.root, paper_uid)
         try:
-            record = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(record, dict):
+            record = read_paper_record(target, paper_uid)
+        except (OSError, ValueError):
             return False
         if str(record.get("ai_analysis_status") or "").casefold() != "complete":
             return False
@@ -1894,11 +1947,9 @@ class PaperFlowCoreService:
             ).encode("utf-8")
         ).hexdigest()
         with self.job_state_lock:
-            for path in _job_root(self.root).glob("*.json"):
-                try:
-                    existing = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError, json.JSONDecodeError):
-                    continue
+            if not self.accepting_jobs:
+                raise ValueError("Core is stopping and does not accept new jobs")
+            for existing in self.iter_job_states():
                 if (
                     existing.get("idempotency_key") == idempotency_key
                     and existing.get("status") in {"queued", "running", "cancellation-requested"}
@@ -1909,35 +1960,35 @@ class PaperFlowCoreService:
                         "status": existing["status"],
                         "reused": True,
                     }
-        job_id = f"zotero-{kind}-{secrets.token_hex(8)}"
-        job = {
-            "schema_version": JOB_SCHEMA_VERSION,
-            "job_id": job_id,
-            "kind": kind,
-            "paper_uid": paper_uid,
-            "provider": provider,
-            "model": model,
-            "analysis_profile": analysis_profile,
-            "zotero_item_key": body.get("zotero_item_key"),
-            "target": target,
-            "source_content_hash": source_content_hash,
-            "idempotency_key": idempotency_key,
-            "created_at": iso_utc(),
-            "updated_at": iso_utc(),
-            "status": "queued",
-            "trigger": body.get("trigger", ""),
-            "attempt": 0,
-            "started_at": None,
-            "finished_at": None,
-            "error": None,
-        }
-        _write_job_state(self.root, job)
-        _append_event(self.root, "jobs", {**job, "status": "queued", "trigger": body.get("trigger", "")})
-        # Before the HTTP service starts, durable state is enough; startup
-        # recovery will enqueue it exactly once.  Once recovery has run, new
-        # requests can be placed directly on the live queue.
-        if self.pending_jobs_loaded:
-            self.jobs.put(job)
+            job_id = f"zotero-{kind}-{secrets.token_hex(8)}"
+            job = {
+                "schema_version": JOB_SCHEMA_VERSION,
+                "job_id": job_id,
+                "kind": kind,
+                "paper_uid": paper_uid,
+                "provider": provider,
+                "model": model,
+                "analysis_profile": analysis_profile,
+                "zotero_item_key": body.get("zotero_item_key"),
+                "target": target,
+                "source_content_hash": source_content_hash,
+                "idempotency_key": idempotency_key,
+                "created_at": iso_utc(),
+                "updated_at": iso_utc(),
+                "status": "queued",
+                "trigger": body.get("trigger", ""),
+                "attempt": 0,
+                "started_at": None,
+                "finished_at": None,
+                "error": None,
+            }
+            _write_job_state(self.root, job)
+            _append_event(self.root, "jobs", {**job, "status": "queued", "trigger": body.get("trigger", "")})
+            # Before the HTTP service starts, durable state is enough; startup
+            # recovery will enqueue it exactly once.  Once recovery has run, new
+            # requests can be placed directly on the live queue.
+            if self.pending_jobs_loaded:
+                self.jobs.put(job)
         return {
             "ok": True,
             "job_id": job_id,
@@ -2030,11 +2081,7 @@ class PaperFlowCoreService:
             previous = self.job(job_id)
             if previous.get("status") not in {"failed", "interrupted", "cancelled", "skipped"}:
                 raise ValueError("only failed, interrupted, cancelled or skipped jobs can be retried")
-            for path in _job_root(self.root).glob("*.json"):
-                try:
-                    pending = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
+            for pending in self.iter_job_states():
                 if pending.get("retry_of") == job_id and pending.get("status") in {"queued", "running", "cancellation-requested"}:
                     return {"ok": True, "job_id": pending["job_id"], "status": pending["status"], "reused": True}
             kind = previous.get("kind")
@@ -2066,32 +2113,28 @@ class PaperFlowCoreService:
             return {**queued, "retry_of": job_id}
 
     def enqueue_scheduled(self, kind: str, *, trigger: str) -> dict[str, Any]:
-        if not self.accepting_jobs:
-            raise ValueError("Core is stopping and does not accept new jobs")
         if kind not in {"daily", "inbox", "subscription-sync"}:
             raise ValueError("unsupported scheduled job")
         if kind == "subscription-sync":
+            if not self.accepting_jobs:
+                raise ValueError("Core is stopping and does not accept new jobs")
             return self.subscription_sync({"trigger": trigger})
-        job_id = f"zotero-{kind}-{secrets.token_hex(8)}"
-        job = {"schema_version": JOB_SCHEMA_VERSION, "job_id": job_id, "kind": kind,
-               "paper_uid": "", "status": "queued", "trigger": trigger,
-               "created_at": iso_utc(), "updated_at": iso_utc(), "attempt": 0, "error": None}
-        _write_job_state(self.root, job)
-        if self.pending_jobs_loaded:
-            self.jobs.put(job)
+        with self.job_state_lock:
+            if not self.accepting_jobs:
+                raise ValueError("Core is stopping and does not accept new jobs")
+            job_id = f"zotero-{kind}-{secrets.token_hex(8)}"
+            job = {"schema_version": JOB_SCHEMA_VERSION, "job_id": job_id, "kind": kind,
+                   "paper_uid": "", "status": "queued", "trigger": trigger,
+                   "created_at": iso_utc(), "updated_at": iso_utc(), "attempt": 0, "error": None}
+            _write_job_state(self.root, job)
+            if self.pending_jobs_loaded:
+                self.jobs.put(job)
         return {"ok": True, "job_id": job_id, "status": "queued"}
 
     def list_jobs(self, *, limit: int = 50) -> dict[str, Any]:
         """Return recent durable jobs without exposing raw paths or prompts."""
 
-        records: list[dict[str, Any]] = []
-        for path in _job_root(self.root).glob("*.json"):
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, json.JSONDecodeError):
-                continue
-            if isinstance(value, dict) and value.get("job_id"):
-                records.append(value)
+        records = list(self.iter_job_states())
         records.sort(key=lambda value: str(value.get("updated_at") or ""), reverse=True)
         return {"ok": True, "jobs": records[: max(1, min(200, int(limit)))]}
 
@@ -2241,7 +2284,7 @@ def read_session(root: Path) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -2250,7 +2293,7 @@ def read_pairing_token(root: Path) -> str | None:
     path = runtime_root(root) / PAIRING_TOKEN_FILE
     try:
         value = path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     return value or None
 

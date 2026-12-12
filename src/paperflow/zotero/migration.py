@@ -15,7 +15,7 @@ from typing import Any, Iterable
 from paperflow.paths.templates import safe_component
 from paperflow.sources.url_parser import DOI_RE
 from paperflow.utils import atomic_json, iso_beijing
-from paperflow.zotero.mapping_index import rebuild_mapping_index
+from paperflow.zotero.mapping_index import build_mapping_index, index_path, mapping_root
 from paperflow.zotero.mapping import match_record
 from paperflow.zotero.store import data_root
 
@@ -109,6 +109,10 @@ def ingest_plugin_results(root: Path, results: dict[str, Any]) -> dict[str, Any]
         raise ValueError("plugin results must contain an items list")
     written: list[str] = []
     rejected: list[dict[str, Any]] = []
+    # Validate both directions before touching a mapping, including collisions
+    # within a batch. A stale cached index cannot authorize a reassignment.
+    index = build_mapping_index(root)
+    directory = mapping_root(root)
     for item in results["items"]:
         if not isinstance(item, dict):
             rejected.append({"reason": "item-not-object"})
@@ -154,15 +158,31 @@ def ingest_plugin_results(root: Path, results: dict[str, Any]) -> dict[str, Any]
                 "updated_at": iso_beijing(),
             },
         }
-        mapping_root = root / "data/connectors/zotero/mappings" if (root / "data").is_dir() and not (root / ".paperflow").exists() else root / ".paperflow/data/connectors/zotero/mappings"
-        path = mapping_root / f"{safe_component(paper_uid.replace(':', '_'))}.json"
-        if path.is_file() and json.loads(path.read_bytes()).get("paper_uid") != paper_uid:
-            rejected.append({"paper_uid": paper_uid, "reason": "mapping-filename-conflict"})
+        filename = index["by_paper_uid"].get(paper_uid) or f"{safe_component(paper_uid.replace(':', '_'))}.json"
+        path = directory / filename
+        if index["by_item_key"].get(zotero_key, filename) != filename:
+            rejected.append({"paper_uid": paper_uid, "reason": "mapping-identity-conflict"})
             continue
+        if path.is_file():
+            existing = json.loads(path.read_bytes())
+            if existing.get("paper_uid") != paper_uid:
+                rejected.append({"paper_uid": paper_uid, "reason": "mapping-filename-conflict"})
+                continue
+            previous = existing.get("zotero") or {}
+            library = previous.get("library_id")
+            if previous.get("item_key") not in (None, "", zotero_key) or (
+                library is not None and str(library) != str(item.get("library_id", library))
+            ):
+                rejected.append({"paper_uid": paper_uid, "reason": "mapping-identity-conflict"})
+                continue
+            if "library_id" not in item:
+                mapping["zotero"]["library_id"] = library
         atomic_json(path, mapping)
+        index["by_item_key"][zotero_key] = filename
+        index["by_paper_uid"][paper_uid] = filename
         written.append(path.relative_to(root).as_posix())
     if written:
-        rebuild_mapping_index(root)
+        atomic_json(index_path(root), index)
     return {
         "schema_version": 1,
         "dry_run": False,

@@ -5,7 +5,7 @@
 
 ## Workspace
 
-- AI analysis: [[{{ links.ai_analysis | replace('.md', '') }}]]
+{% if links.ai_analysis %}- AI analysis: [[{{ links.ai_analysis | replace('.md', '') }}]]{% endif %}
 - My notes: [[{{ links.user_note | replace('.md', '') }}]]
 {% if paper.pdf_path %}- PDF: [[{{ paper.pdf_path }}]]
 {% endif %}{% if links.annotations %}- Annotations: [[{{ links.annotations | replace('.md', '') }}|Annotations]]

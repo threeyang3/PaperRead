@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,12 @@ def _git(
     if not git:
         raise RuntimeError("Git is not installed or is not on PATH")
     result = subprocess.run(
-        [git, "-C", str(feed_root), *arguments],
+        [
+            git, "-C", str(feed_root),
+            "-c", f"core.hooksPath={os.devnull}",
+            "-c", "core.fsmonitor=false",
+            *arguments,
+        ],
         env=env,
         capture_output=True,
         text=True,

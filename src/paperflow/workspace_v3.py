@@ -383,12 +383,20 @@ def plan_workspace_v3_rollback(
 ) -> dict[str, Any]:
     selected = _backup_path(root, backup)
     files = _validated_backup_files(root, selected)
+    # Independent notes are backed up for recovery, but migration does not
+    # own their contents. An existing note may have been edited since backup.
+    preserved = {
+        item["path"] for item in files
+        if item.get("preserve_existing") and (root / item["path"]).exists()
+    }
+    restore_files = [item["path"] for item in files if item["path"] not in preserved]
     return {
         "migration_id": MIGRATION_ID,
         "dry_run": True,
         "backup": selected.relative_to(root).as_posix(),
-        "restore_files": [item["path"] for item in files],
-        "restore_count": len(files),
+        "restore_files": restore_files,
+        "restore_count": len(restore_files),
+        "preserved_files": sorted(preserved),
         "delete_files": [],
         "deletes_user_files": False,
         "policy": (

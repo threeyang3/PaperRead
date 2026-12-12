@@ -45,6 +45,22 @@ const completedReaderRequest = `SELECT a.content != '' AS answered, json_extract
 class PaperFlowMacReaderRouter {
   constructor(options) { Object.assign(this, options); this.busy = false; }
 
+  pendingFor(uid) {
+    const saved = this.pending();
+    return saved?.uid === uid ? saved : saved?.byPaper?.[uid] || null;
+  }
+
+  savePending(uid, request) {
+    // Keep the original single-request preference readable across upgrades.
+    // A failed verification must not be cleared by another paper's success.
+    const saved = this.pending();
+    const byPaper = saved?.uid ? { [saved.uid]: saved } : { ...saved?.byPaper };
+    if (request) byPaper[uid] = request;
+    else delete byPaper[uid];
+    const records = Object.values(byPaper);
+    this.setPending(records.length > 1 ? { byPaper } : records[0] || null);
+  }
+
   attach(win) {
     const capture = event => {
       if (!this.enabled()) return;
@@ -105,7 +121,7 @@ class PaperFlowMacReaderRouter {
   async prepare(win, attachmentID, question, current, send, status = () => {}) {
     const paper = await this.paper(attachmentID);
     if (!paper || !current()) return;
-    const previous = this.pending();
+    const previous = this.pendingFor(paper.uid);
     if (previous) await this.finish(win, previous);
     if (!current()) return;
     const index = await this.history(db => this.threads.read(db));
@@ -155,7 +171,7 @@ class PaperFlowMacReaderRouter {
         throw Error("GPT Pro 尚未确认发送，请核对侧栏草稿和网页。");
       await this.delay(win);
     }
-    this.setPending(request);
+    this.savePending(request.uid, request);
     status("");
     await this.finish(win, request);
   }
@@ -184,7 +200,7 @@ class PaperFlowMacReaderRouter {
           throw Error("等待首轮回复时网页切换了对话，已暂停绑定。");
         if (url !== chatHome && !request.observed) {
           request = { ...request, observed: url };
-          this.setPending(request);
+          this.savePending(request.uid, request);
         }
         nextObservation = Date.now() + 2500;
       }
@@ -193,9 +209,9 @@ class PaperFlowMacReaderRouter {
       }));
       if (rows.length > 1) throw Error("发现重复提问，请先核对 GPT Pro 的回复。");
       const get = key => rows[0]?.getResultByName(key);
-      if (get("failed")) { this.setPending(null); throw Error("GPT Pro 本轮回复失败。"); }
+      if (get("failed")) { this.savePending(request.uid, null); throw Error("GPT Pro 本轮回复失败。"); }
       if (get("repeated") && !connectorBusy(win.Meet?.Connector)) {
-        this.setPending(null);
+        this.savePending(request.uid, null);
         throw Error("GPT Pro 返回了这篇论文已有的答复，已暂停归档，请核对网页本轮回答。");
       }
       if (!get("repeated") && get("answered") && String(get("model")).toLowerCase() === "chatgpt" && get("url")) {
@@ -226,7 +242,7 @@ class PaperFlowMacReaderRouter {
           }
         }
         this.setBindings({ ...bindings, [request.uid]: actual });
-        this.setPending(null);
+        this.savePending(request.uid, null);
         return;
       }
       await this.delay(win);

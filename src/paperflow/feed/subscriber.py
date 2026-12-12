@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -10,7 +11,7 @@ from urllib.parse import unquote, urlparse
 from ruamel.yaml import YAML
 
 from paperflow.git_runtime import git_runtime
-from paperflow.feed.publisher import resolve_feed_file, validate_feed
+from paperflow.feed.publisher import _manifest_lines, resolve_feed_file, validate_feed
 from paperflow.feed.conflicts import copy_preserving_conflicts
 from paperflow.net.pdf_download import download_pdf_safely
 from paperflow.security.paths import (
@@ -84,6 +85,29 @@ def inspect_feed(url: str, branch: str = "main") -> dict[str, Any]:
         return {"feed": metadata, "validation": validation}
 
 
+def _subscription_manifests(
+    feed_root: Path, feed: dict[str, Any], trust: str, capabilities: list[str] | None
+) -> tuple[set[str], list[dict[str, Any]]]:
+    """Apply the same trust and capability limits to both subscription layouts."""
+    allowed = {"raw"} if trust == "metadata-only" else {"raw", "ai", "community"}
+    requested = set(capabilities) if capabilities is not None else {"raw", "ai"}
+    advertised = (
+        {"raw": True, "ai": True}
+        if int(feed.get("feed_schema_version", 1)) == 1
+        else feed["capabilities"]
+    )
+    enabled = {key for key in requested & allowed if advertised.get(key) is True}
+    manifests = []
+    for kind, filename in (("raw", "papers.jsonl"), ("ai", "analyses.jsonl")):
+        if kind not in enabled:
+            continue
+        entries = _manifest_lines(feed_root / "manifests" / filename)
+        if any(("analysis_id" in item) != (kind == "ai") for item in entries):
+            raise ValueError(f"Unexpected record type in {filename}")
+        manifests.extend(entries)
+    return enabled, manifests
+
+
 def sync_feed(
     workspace: Path,
     *,
@@ -100,6 +124,7 @@ def sync_feed(
 ) -> dict[str, Any]:
     if cancellation_token is not None:
         cancellation_token.raise_if_cancelled()
+    workspace = workspace.resolve()
     assert_no_sync_conflicts(workspace)
     if trust not in {"metadata-only", "metadata-and-ai", "disabled"}:
         raise ValueError(f"Unsupported trust mode: {trust}")
@@ -112,30 +137,9 @@ def sync_feed(
         validation = validate_feed(feed_root)
         feed = YAML(typ="safe").load((feed_root / "feed.yaml").read_text(encoding="utf-8"))
         feed_version = int(feed.get("feed_schema_version", 1))
-        requested_capabilities = set(capabilities or ["raw", "ai"])
-        advertised = feed.get("capabilities") or {
-            "raw": True,
-            "ai": True,
-            "community": False,
-        }
-        enabled_capabilities = {
-            name for name in requested_capabilities if advertised.get(name, False)
-        }
-        manifests = [
-            json.loads(line)
-            for line in (feed_root / "manifests/papers.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line
-        ]
-        if trust == "metadata-and-ai" and "ai" in enabled_capabilities:
-            manifests.extend(
-                json.loads(line)
-                for line in (feed_root / "manifests/analyses.jsonl")
-                .read_text(encoding="utf-8")
-                .splitlines()
-                if line
-            )
+        enabled_capabilities, manifests = _subscription_manifests(
+            feed_root, feed, trust, capabilities
+        )
         feed_component = safe_storage_component(feed["feed_id"], label="feed_id")
         paper_components = assert_distinct_storage_components(
             [item["paper_uid"] for item in manifests], label="paper_uid"
@@ -149,6 +153,9 @@ def sync_feed(
         downloaded_pdfs = 0
         rendered_notes = 0
         conflicts: list[dict[str, str]] = []
+        paper_items = [item for item in manifests if "analysis_id" not in item]
+        raw_paths: list[Path] = []
+        analyses: dict[str, dict[str, Path]] = {}
         for item in manifests:
             if cancellation_token is not None:
                 cancellation_token.raise_if_cancelled()
@@ -185,6 +192,14 @@ def sync_feed(
                 expected_sha256=str(item["sha256"]),
                 dry_run=dry_run,
             )
+            if auto_render_notes and not dry_run:
+                if is_ai:
+                    analysis = json.loads(outcome.path.read_text(encoding="utf-8"))
+                    if analysis.get("status") == "complete":
+                        digest = str(analysis["identity"].get("source_content_hash") or "")
+                        analyses.setdefault(item["paper_uid"], {})[digest] = outcome.path
+                else:
+                    raw_paths.append(outcome.path)
             if outcome.status in {"created", "conflict-created"}:
                 created += 1
             else:
@@ -200,18 +215,20 @@ def sync_feed(
                     }
                 )
         if not dry_run:
-            paper_items = [item for item in manifests if "analysis_id" not in item]
-            if auto_download_pdf:
+            if auto_download_pdf and trust != "metadata-only":
                 for item in paper_items:
                     if _download_linked_pdf(workspace, item, cancellation_token=cancellation_token):
                         downloaded_pdfs += 1
             if auto_render_notes:
-                for item in paper_items:
+                versions = Counter(item["paper_uid"] for item in paper_items)
+                for item, raw_path in zip(paper_items, raw_paths, strict=True):
+                    uid = item["paper_uid"]
                     _render_local_note(
                         workspace,
-                        feed_root,
-                        item,
+                        raw_path,
                         feed_id=str(feed["feed_id"]),
+                        analyses=analyses.get(uid, {}),
+                        single_version=versions[uid] == 1,
                     )
                     rendered_notes += 1
         community = {
@@ -284,35 +301,43 @@ def _download_linked_pdf(
 
 def _render_local_note(
     workspace: Path,
-    feed_root: Path,
-    item: dict[str, Any],
+    raw_path: Path,
     *,
     feed_id: str,
+    analyses: dict[str, Path],
+    single_version: bool,
 ) -> Path:
     from paperflow.config import load_config
     from paperflow.data.compose import compose_record
+    from paperflow.data.records import AI_SPECIAL, PublicPaperMetadata
     from paperflow.obsidian.note_renderer import render_paper
     from paperflow.paths.service import preview_record_paths
     from paperflow.pipeline.import_paper import pending_analysis
     from paperflow.workspace import load_workspace_settings
 
-    raw = json.loads(resolve_feed_file(feed_root, item["path"]).read_text(encoding="utf-8"))
-    record = {**raw["metadata"], **pending_analysis()}
-    record["paper_uid"] = raw["paper_uid"]
-    analyses = [
-        json.loads(line)
-        for line in (feed_root / "manifests/analyses.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-        if line and json.loads(line).get("paper_uid") == raw["paper_uid"]
-    ]
-    selected_analysis = None
-    if analyses:
-        selected = analyses[-1]
-        selected_analysis = json.loads(
-            resolve_feed_file(feed_root, selected["path"]).read_text(encoding="utf-8")
-        )
-        record.update(selected_analysis["analysis"])
+    raw = json.loads(raw_path.read_text(encoding="utf-8"))
+    paper_id = encode_storage_component_v2(
+        raw.get("source_id") or raw["paper_uid"], label="source_id"
+    )
+    version = int(raw.get("source_version") or raw.get("version") or 1)
+    # A Feed provides bibliographic fields and analysis, never local User or Derived data.
+    raw["metadata"] = {
+        key: value for key, value in raw["metadata"].items() if key in PublicPaperMetadata.model_fields
+    }
+    raw["metadata"]["paper_arxiv_id"] = paper_id.removeprefix("arxiv_")
+    raw["metadata"]["paper_arxiv_version"] = version
+    record = {**raw["metadata"], **pending_analysis(), "paper_uid": raw["paper_uid"]}
+    digest = str(raw.get("pdf_sha256") or "")
+    analysis_path = analyses.get(digest) if digest else None
+    # Legacy feeds can lack a PDF digest. Do not guess across versions or source hashes.
+    if not digest and single_version and len(analyses) == 1:
+        analysis_path = next(iter(analyses.values()))
+    if analysis_path is not None:
+        selected_analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
+        record.update({
+            key: value for key, value in selected_analysis["analysis"].items()
+            if key.startswith("ai_") or key in AI_SPECIAL
+        })
         record["system_selected_analysis_id"] = selected_analysis["analysis_id"]
         record["system_selected_analysis_publisher"] = feed_id
         record["ai_analysis_provider"] = selected_analysis["identity"].get("provider", "")
@@ -322,16 +347,7 @@ def _render_local_note(
         )
         record["ai_analyzed_at"] = selected_analysis.get("created_at", "")
     cfg = load_config(workspace)
-    record = compose_record(
-        workspace,
-        raw,
-        analysis=selected_analysis,
-        overlay=record,
-    )
-    paper_id = encode_storage_component_v2(
-        raw.get("source_id") or raw["paper_uid"], label="source_id"
-    )
-    record.setdefault("paper_arxiv_id", paper_id.removeprefix("arxiv_"))
+    record = compose_record(workspace, raw, overlay=record)
     record.setdefault("paper_title", paper_id)
     record.setdefault("paper_authors", [])
     record.setdefault("paper_first_author", "")
@@ -356,7 +372,6 @@ def _render_local_note(
             raw.get("year") or raw.get("metadata", {}).get("paper_year") or "Unclassified",
             label="paper year",
         )
-        version = int(raw.get("source_version") or raw.get("version") or 1)
         pdf = resolve_under(
             workspace / "80 Attachments/Papers",
             year,

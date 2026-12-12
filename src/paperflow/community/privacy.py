@@ -6,8 +6,9 @@ from typing import Any
 
 SECRET_PATTERNS = [
     re.compile(r"(?i)(?:api[_-]?key|token|password|cookie|authorization)\s*[:=]\s*\S+"),
-    re.compile(r"(?i)\b(?:sk|ghp|github_pat)_[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"(?i)\b(?:sk[-_]|ghp_|github_pat_)[A-Za-z0-9_-]{12,}\b"),
 ]
+SECRET_KEY = re.compile(r"(?i)(?:api[_-]?key|(?:access[_-]?)?token|password|cookie|authorization)")
 PATH_PATTERN = re.compile(
     r"(?i)(?:[A-Z]:[\\/](?:Users[\\/])?|/home/|/Users/|\\\\[^\\]+\\)"
 )
@@ -17,7 +18,8 @@ ACTIVE_CONTENT = re.compile(
     r"(?:javascript|data|vbscript)\s*:|on\w+\s*="
 )
 IMAGE_OR_PDF = re.compile(
-    r"(?i)!\[\[|!\[[^\]]*\]\(|\[\[[^\]]+\.(?:png|jpe?g|gif|svg|webp|pdf)"
+    r"(?i)<\s*(?:img|picture|svg)\b|!\[\[|!\[[^\]]*\][(\[]|"
+    r"\[\[[^\]]+\.(?:png|jpe?g|gif|svg|webp|pdf)"
 )
 
 
@@ -28,8 +30,10 @@ def scan_community_contribution(value: dict[str, Any]) -> list[str]:
     def strings(item):
         if isinstance(item, dict):
             for key, content in item.items():
-                if str(key).startswith("user_"):
+                if str(key).casefold().startswith("user_"):
                     findings.append("private user_* property")
+                if SECRET_KEY.fullmatch(str(key)):
+                    findings.append("credential-like value")
                 yield str(key)
                 yield from strings(content)
         elif isinstance(item, list):
@@ -38,6 +42,8 @@ def scan_community_contribution(value: dict[str, Any]) -> list[str]:
         elif isinstance(item, str):
             yield item
     text = "\n".join(strings(value))
+    if "USER_NOTES_START" in text or "USER_NOTES_END" in text:
+        findings.append("user notes marker")
     if PATH_PATTERN.search(text):
         findings.append("absolute/local path")
     if MAIL_PATTERN.search(text):
@@ -53,6 +59,4 @@ def scan_community_contribution(value: dict[str, Any]) -> list[str]:
         findings.append("quoted passage exceeds 500 characters")
     if len(text.encode("utf-8")) > 64 * 1024:
         findings.append("contribution exceeds 64 KiB")
-    if any(key.startswith("user_") for key in value):
-        findings.append("private user_* property")
     return sorted(set(findings))

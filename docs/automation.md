@@ -60,6 +60,11 @@ Center. Once authorized, each scheduled run:
 Any failed gate stops the run. Git hooks stay disabled. User Data, PDFs,
 rendered notes, paths, logs, databases, and subscription caches are excluded.
 
+The development build checks the active branch and all push URLs before
+building. Unattended publication pauses on any staged, modified, untracked
+or ignored files in the Feed checkout. Review local work before retrying.
+PaperFlow stages only the changed paths it manages.
+
 ## Version discovery and safe upgrades
 
 The update track reads the latest non-draft, non-prerelease GitHub Release from

@@ -41,7 +41,10 @@ FORBIDDEN_NAMES = {
     "auth.json",
     ".env",
 }
-FORBIDDEN_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".log", ".pdf"}
+FORBIDDEN_SUFFIXES = {
+    ".db", ".sqlite", ".sqlite3", ".log", ".pdf",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".tif", ".tiff", ".bmp", ".avif",
+}
 FEED_TEXT_SUFFIXES = {".json", ".jsonl", ".yaml", ".yml", ".txt", ".md"}
 MANAGED_FEED_PATHS = (
     ".gitattributes",
@@ -364,8 +367,7 @@ def _publish_community(
         for path in destination.glob("papers/*/community"):
             shutil.rmtree(path, ignore_errors=True)
         return 0, 0, 0
-    from paperflow.community.models import CommunityContribution
-    from paperflow.community.privacy import scan_community_contribution
+    from paperflow.community.publisher import read_snapshot
 
     records = _community_records(root)
     by_paper: dict[str, list[dict[str, Any]]] = {}
@@ -374,13 +376,12 @@ def _publish_community(
     manifest_root = destination / "manifests/community"
     manifest_root.mkdir(parents=True, exist_ok=True)
     for source in records:
-        value = CommunityContribution.model_validate_json(source.read_text(encoding="utf-8"))
-        findings = scan_community_contribution(value.model_dump(mode="json"))
-        if findings:
-            raise RuntimeError(f"{source}: {', '.join(findings)}")
         relative = source.relative_to(root / ".paperflow/data/community/outbox")
+        raw = source.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        value = read_snapshot(raw, relative)
         target = resolve_under(destination, *relative.parts, label="Community Feed staging path")
-        _copy_if_changed(source, target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
         entry = {
             "paper_uid": value.paper_uid,
             "contribution_id": value.contribution_id,
@@ -879,7 +880,9 @@ def validate_feed(feed_root: Path) -> dict[str, Any]:
     community_count = 0
     if found_version >= 2 and feed.get("capabilities", {}).get("community"):
         from paperflow.community.manifest import load_community_manifest
+        from paperflow.community.models import CommunityContribution
         from paperflow.community.privacy import scan_community_contribution
+        from paperflow.community.publisher import verify_content_sha256
 
         load_community_manifest(feed_root)
 
@@ -925,9 +928,13 @@ def validate_feed(feed_root: Path) -> dict[str, Any]:
                 if (
                     value.get("paper_uid") != item.get("paper_uid")
                     or value.get("contribution_id") != item.get("contribution_id")
+                    or value.get("creator") != item.get("creator")
                     or int(value.get("revision") or 0) != int(item.get("revision") or 0)
                 ):
                     raise ValueError(f"Community manifest identity mismatch: {relative}")
+                normalized = CommunityContribution.model_validate(value).model_dump(mode="json")
+                if not verify_content_sha256(normalized):
+                    raise ValueError(f"Community content_sha256 mismatch: {relative}")
                 findings = scan_community_contribution(value)
                 if findings:
                     raise ValueError(f"Unsafe Community contribution {item['path']}: {findings}")
@@ -955,6 +962,8 @@ def scan_feed(feed_root: Path) -> list[str]:
         text = path.read_text(encoding="utf-8", errors="replace")
         if "USER_NOTES_START" in text or "USER_NOTES_END" in text:
             findings.append(f"user notes marker: {relative}")
+        if re.search(r'(?i)data:\s*(?:image/|application/pdf)|"visual_assets"\s*:', text):
+            findings.append(f"embedded or derived media: {relative}")
         if re.search(r'(?i)"?user_[A-Za-z0-9_]*"?\s*[:=]', text):
             findings.append(f"user field: {relative}")
         if ABSOLUTE_PATH_RE.search(text):

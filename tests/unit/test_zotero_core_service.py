@@ -332,6 +332,30 @@ def test_reader_workspace_is_read_only_aggregate(tmp_path: Path) -> None:
     service.stop()
 
 
+@pytest.mark.parametrize("data_dir", ["data", ".paperflow/data"])
+def test_paper_lookup_checks_identity_after_legacy_filename_resolution(
+    tmp_path: Path, data_dir: str
+) -> None:
+    from paperflow.zotero.standalone_ai import analyze_standalone
+
+    papers = tmp_path / data_dir / "papers"
+    papers.mkdir(parents=True)
+    record = {"paper_uid": "arxiv:1", "paper_title": "Original paper"}
+    (papers / "arxiv_1.json").write_text(json.dumps(record), encoding="utf-8")
+    inbox = papers.parent / "subscriptions/inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "arxiv_1.json").write_text(json.dumps(record), encoding="utf-8")
+    service = PaperFlowCoreService(tmp_path, port=0)
+    assert service.paper("arxiv:1")["paper"] == record
+    for read in (service.paper, service.paper_pdf, service.ai_markdown, service.subscription_inbox_item):
+        with pytest.raises(ValueError, match="identity"):
+            read("arxiv_1")
+    if data_dir == "data":
+        with pytest.raises(ValueError, match="identity"):
+            analyze_standalone(tmp_path, "arxiv_1", provider_override="mock")
+        assert not (papers.parent / "ai").exists()
+
+
 def test_enqueue_analysis_resolves_profile_to_provider(tmp_path: Path) -> None:
     papers = tmp_path / "data/papers"
     papers.mkdir(parents=True)

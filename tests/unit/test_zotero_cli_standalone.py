@@ -42,6 +42,28 @@ def test_standalone_compatibility_commands_are_safe(tmp_path: Path) -> None:
         assert value["database_access"] is False
 
 
+def test_standalone_sync_respects_empty_capabilities(tmp_path: Path, monkeypatch) -> None:
+    root = _core_root(tmp_path)
+    (root / "config.yaml").write_text(
+        "subscriptions:\n  sources:\n"
+        "    - url: https://default.invalid/feed\n"
+        "    - url: https://empty.invalid/feed\n      capabilities: []\n"
+        "    - url: https://paused.invalid/feed\n      enabled: false\n"
+        "    - url: https://disabled.invalid/feed\n      trust: disabled\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "paperflow.zotero.standalone_sync.sync_core_feed",
+        lambda root, **kwargs: kwargs["capabilities"],
+    )
+    args = ["zotero", "sync-subscriptions", "--data-root", str(root)]
+    preview = CliRunner().invoke(app, args)
+    assert json.loads(preview.stdout)["source_count"] == 2
+    result = CliRunner().invoke(app, [*args, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["results"] == [["raw", "ai"], []]
+
+
 def test_standalone_conflicts_reports_only_marked_files(tmp_path: Path) -> None:
     root = _core_root(tmp_path)
     marked = root / "data" / "raw" / "paper-NSConflict.json"

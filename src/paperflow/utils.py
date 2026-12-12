@@ -65,5 +65,8 @@ def sha256_file(path: Path, block_size: int = 1024 * 1024) -> str:
 
 
 def safe_slug(value: str) -> str:
-    return "".join(c if c.isalnum() or c in "-_." else "_" for c in value)
+    slug = "".join(c if c.isalnum() or c in "-_." else "_" for c in value)
+    if slug in {"", ".", ".."}:
+        return "_"
+    return slug
 

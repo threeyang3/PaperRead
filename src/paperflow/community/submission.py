@@ -12,9 +12,7 @@ from urllib.parse import quote
 
 import httpx
 
-from paperflow.community.models import CommunityContribution
-from paperflow.community.privacy import scan_community_contribution
-from paperflow.community.publisher import canonical_content_sha256
+from paperflow.community.publisher import read_snapshot
 from paperflow.feed.git_ops import normalize_github_repository_url
 from paperflow.security.paths import safe_storage_component
 
@@ -30,23 +28,10 @@ def submission_plan(root: Path, repository_url: str) -> dict[str, Any]:
         if path.is_symlink() or not path.resolve().is_relative_to(outbox.resolve()):
             raise ValueError("outbox snapshot must be a local regular file")
         raw = path.read_bytes()
-        if len(raw) > 64 * 1024:
-            raise ValueError("snapshot exceeds 64 KiB")
-        value = json.loads(raw)
-        model = CommunityContribution.model_validate(value)
+        relative = path.relative_to(outbox).as_posix()
+        model = read_snapshot(raw, Path(relative))
         if model.creator.casefold() != owner.casefold():
             raise ValueError("owner-only submission requires creator to match repository owner")
-        if not hmac.compare_digest(canonical_content_sha256(value), str(value.get("content_sha256") or "")):
-            raise ValueError("snapshot content hash mismatch")
-        if canonical_content_sha256(model.model_dump(mode="json")) != value["content_sha256"]:
-            raise ValueError("snapshot must include normalized schema defaults")
-        findings = scan_community_contribution(value)
-        if findings:
-            raise ValueError("snapshot privacy validation failed: " + ", ".join(findings))
-        expected = Path("papers") / safe_storage_component(model.paper_uid, label="paper_uid") / "community" / model.creator / safe_storage_component(model.contribution_id, label="contribution_id") / f"r{model.revision}.json"
-        relative = path.relative_to(outbox).as_posix()
-        if relative != expected.as_posix():
-            raise ValueError("snapshot path does not match its identity")
         entries.append({"path": relative, "sha256": hashlib.sha256(raw).hexdigest(),
                         "bytes": len(raw), "paper_uid": model.paper_uid, "kind": model.kind,
                         "creator": model.creator, "revision": model.revision, "license": model.license})
@@ -140,9 +125,11 @@ class GitHubSubmission:
             lines = base64.b64decode(checksum.get("content", "")).decode("utf-8").splitlines()
             checksums = {}
             for line in lines:
-                if not line.strip(): continue
+                if not line.strip():
+                    continue
                 digest, path = line.split("  ", 1)
-                if path in checksums: raise ValueError("remote checksum index has duplicate paths")
+                if path in checksums:
+                    raise ValueError("remote checksum index has duplicate paths")
                 checksums[path] = digest
             for path, data in changed:
                 checksums[path] = hashlib.sha256(data).hexdigest()

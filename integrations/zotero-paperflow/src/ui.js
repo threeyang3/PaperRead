@@ -9,6 +9,7 @@ class PaperFlowZoteroUi {
     this.rootURI = String(options.rootURI || "");
     this.notify = options.notify || (() => {});
     this.openControlCenter = options.openControlCenter || null;
+    this.prepareReading = options.prepareReading || null;
     this.statusProvider = options.statusProvider || null;
     this.eventPublisher = options.eventPublisher || null;
     this.isArchiveWrite = options.isArchiveWrite || (() => false);
@@ -17,6 +18,8 @@ class PaperFlowZoteroUi {
     this.analysisProfile = options.analysisProfile || "";
     this.debounceMs = Math.max(250, Number(options.debounceMs || 10000));
     this.status = new Map();
+    this._statusRequests = new Map();
+    this._paneRenders = new WeakMap();
     this.pending = new Map();
     this.timer = null;
     this.observerID = null;
@@ -74,7 +77,7 @@ class PaperFlowZoteroUi {
       .paperflow-pane-row-label{opacity:.55}
       .paperflow-pane-row-value{text-align:right;font-weight:600}
       .paperflow-pane-empty{padding:9px 10px;font-size:11px;opacity:.5}
-      .paperflow-pane-actions{display:flex;align-items:center;gap:8px}
+      .paperflow-pane-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
       .paperflow-pane-primary{appearance:none;border:0;border-radius:7px;padding:7px 11px;background:var(--pf-accent);color:#071426;font:inherit;font-size:11px;font-weight:750;cursor:pointer}
       .paperflow-pane-primary:hover{filter:brightness(1.08)}
       .paperflow-pane-hint{font-size:10px;line-height:1.4;opacity:.5}
@@ -128,10 +131,17 @@ class PaperFlowZoteroUi {
           icon,
         },
         onRender: ({ body, item }) => {
+          if (!body) return;
+          const renderToken = Symbol();
+          this._paneRenders.set(body, renderToken);
           this.renderPane(body, item);
           const key = item && (item.key || item.id);
           if (key) {
-            this.refreshItem(key).then(() => this.renderPane(body, item));
+            this.refreshItem(key).then(() => {
+              if (this._paneRenders.get(body) === renderToken) {
+                this.renderPane(body, item);
+              }
+            });
           }
         },
       });
@@ -218,25 +228,27 @@ class PaperFlowZoteroUi {
       }
       sections.appendChild(details);
     }
-    shell.appendChild(sections);
-
     const actions = this._html(doc, "div");
     actions.className = "paperflow-pane-actions";
-    if (this.openControlCenter) {
+    const addAction = (label, handler) => {
       const button = this._html(doc, "button");
       button.type = "button";
       button.className = "paperflow-pane-primary";
-      button.textContent = "打开控制中心";
-      button.addEventListener("click", () => this.openControlCenter());
+      button.textContent = label;
+      button.addEventListener("click", handler);
       actions.appendChild(button);
+    };
+    if (this.prepareReading && !item?.deleted && (item?.isRegularItem?.() || item?.isPDFAttachment?.())) {
+      addAction("准备 GPT Pro 精读", () => this.prepareReading(item));
     }
+    if (this.openControlCenter) addAction("打开控制中心", () => this.openControlCenter());
     const hint = this._html(doc, "small");
     hint.className = "paperflow-pane-hint";
     hint.textContent = value.updated_at
       ? `最近更新 ${value.updated_at}`
       : `标注镜像 ${value.annotation_count ?? 0} · 等待 Core 返回条目状态`;
     actions.appendChild(hint);
-    shell.appendChild(actions);
+    shell.append(actions, sections);
     body.appendChild(shell);
   }
 
@@ -249,8 +261,12 @@ class PaperFlowZoteroUi {
   async refreshItem(itemKey) {
     const key = String(itemKey || "");
     if (!key || !this.statusProvider) return;
+    // Item-pane and notifier refreshes may complete in a different order.
+    const request = Symbol();
+    this._statusRequests.set(key, request);
     try {
       const value = await this.statusProvider(key);
+      if (this._statusRequests.get(key) !== request) return;
       if (value && typeof value === "object") {
         const mapping = value.mapping && typeof value.mapping === "object" ? value.mapping : {};
         const analysisStatus = value.analysis_status || mapping.analysis_status;
@@ -267,6 +283,7 @@ class PaperFlowZoteroUi {
         if (paperUid && this.annotationProvider) {
           try {
             const annotations = await this.annotationProvider(paperUid);
+            if (this._statusRequests.get(key) !== request) return;
             const current = this.status.get(key) || {};
             this.status.set(key, { ...current, annotation_count: annotations?.active_count ?? annotations?.count ?? 0 });
           } catch (error) {
@@ -277,6 +294,8 @@ class PaperFlowZoteroUi {
       this.Zotero.ItemTreeManager?.refresh?.();
     } catch (error) {
       this.Zotero.debug?.(`PaperFlow status refresh failed: ${error}`);
+    } finally {
+      if (this._statusRequests.get(key) === request) this._statusRequests.delete(key);
     }
   }
 
@@ -336,6 +355,8 @@ class PaperFlowZoteroUi {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.pending.clear();
+    this._statusRequests.clear();
+    this._paneRenders = new WeakMap();
     if (this.observerID !== null && this.Zotero?.Notifier?.unregisterObserver) {
       this.Zotero.Notifier.unregisterObserver(this.observerID);
     }

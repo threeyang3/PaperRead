@@ -17,9 +17,12 @@ from typer.testing import CliRunner
 from paperflow.cli import app
 from paperflow.config import load_config
 from paperflow.data.user_store import load_user_record, merge_and_save_user_record
+from paperflow.database import Database
 from paperflow.models import PaperMetadata
 from paperflow.obsidian.frontmatter import read_note, write_note
 from paperflow.paths.service import preview_record_paths, vault_paper_record_path
+from paperflow.pdf_resolver import resolve_current_pdf, resolve_pdf_version
+from paperflow.pipeline.daily import run_daily
 from paperflow.pipeline.inbox import process_inbox
 from paperflow.scheduler.core import BEIJING
 from paperflow.workspace import (
@@ -201,6 +204,33 @@ def test_zotero_reconciles_legacy_pdf_only_with_matching_attachment(tmp_path: Pa
     assert cached_hash() == digest
 
 
+def test_arxiv_fetch_respects_explicit_versions_and_checks_the_response():
+    from paperflow.sources.arxiv import ArxivSource
+
+    queries = []
+
+    def respond(request):
+        queries.append(request.url.params["id_list"])
+        return httpx.Response(200, text="""<feed xmlns="http://www.w3.org/2005/Atom">
+          <entry><id>https://arxiv.org/abs/2610.00042v2</id>
+            <published>2026-10-11T10:00:00Z</published><updated>2026-10-12T10:00:00Z</updated>
+            <title>Test release</title><summary>Test abstract</summary>
+            <author><name>Test Author</name></author><category term="cs.RO" />
+            <link href="http://arxiv.org/pdf/2610.00042" type="application/pdf" />
+          </entry>
+        </feed>""")
+
+    source = ArxivSource(transport=httpx.MockTransport(respond), retries=1)
+    current = source.fetch("2610.00042")
+    assert current.paper_pdf_url == "https://arxiv.org/pdf/2610.00042v2"
+    assert source.fetch("https://arxiv.org/pdf/2610.00042v2.pdf") == current
+    with pytest.raises(ValueError, match="version"):
+        source.fetch("arxiv:2610.00042v1")
+    with pytest.raises(ValueError, match="identity"):
+        source.fetch("2610.00043")
+    assert queries == ["2610.00042", "2610.00042v2", "2610.00042v1", "2610.00043"]
+
+
 @pytest.mark.parametrize("discovery_enabled", [True, False], ids=["discovery", "inbox-only"])
 def test_core_runs_daily_once_across_same_day_restart(tmp_path, monkeypatch, discovery_enabled):
     scheduled_at = datetime(2026, 10, 12, 8, 30, tzinfo=BEIJING)
@@ -272,7 +302,8 @@ def test_core_runs_daily_once_across_same_day_restart(tmp_path, monkeypatch, dis
             paper_id = arxiv_id
             calls.append(("discovery", paper_id))
         else:
-            paper_id = params["id_list"]
+            assert params["id_list"].endswith("v1")
+            paper_id = params["id_list"].removesuffix("v1")
             calls.append(("metadata", paper_id))
         return httpx.Response(
             200, text=atom_template.format(paper_id=paper_id, title=titles[paper_id]),
@@ -491,6 +522,90 @@ def test_import_without_unmatched_topics_completes(golden: dict) -> None:
     assert inspected["user_note"]["exists"] is True
     assert inspected["ai"]["exists"] is False
     assert inspected["ai"]["markdown_exists"] is False
+
+
+def test_pdf_update_selects_new_bytes_and_keeps_previous_version(golden: dict, monkeypatch) -> None:
+    from paperflow.ai.chatgpt_web_adapter import ChatGPTWebAdapter
+    from paperflow.ai.mock_adapter import MockAdapter
+    from paperflow.pipeline.download import download_pdf
+
+    vault = golden["vault"]
+    cfg = load_config(vault)
+    importer = golden["importer"]
+    source = "https://arxiv.org/abs/2601.11111"
+    original = golden["metadata"](cfg, source)
+    uid = original.paper_uid
+    monkeypatch.setattr(importer, "download_pdf", download_pdf)
+    pdfs = {v: PDF_BYTES + f"% fixture v{v}\n".encode() for v in (1, 2)}
+    observed = []
+
+    def analyze(adapter, metadata, text_path):
+        observed.append(adapter._paper_pdf(metadata).read_bytes())
+        adapter.actual_model = "web-fixture"
+        return MockAdapter().analyze(metadata, text_path)
+
+    monkeypatch.setattr(ChatGPTWebAdapter, "analyze", analyze)
+    with respx.mock(assert_all_mocked=True) as router:
+        for v in (1, 2):
+            url = f"https://fixtures.invalid/paper-v{v}.pdf"
+            router.get(url).mock(return_value=httpx.Response(
+                200, content=pdfs[v], headers={"content-type": "application/pdf"},
+            ))
+            metadata = original.model_copy(update={
+                "paper_arxiv_version": v, "paper_pdf_url": url,
+                "paper_title": f"Title for version {v}",
+            })
+            payload = importer.import_paper(
+                cfg, source, metadata_override=metadata, provider="chatgpt-web",
+            )
+            if v == 1:
+                hub = payload["note_path"]
+                old_raw = vault / payload["record"]["layer_paths"]["raw"]
+                initial = old_raw.read_bytes()
+                first_text = Path(payload["record"]["extraction"]["text_path"])
+                first_text.write_text("Version 1", encoding="utf-8")
+            else:
+                assert payload["status"] == "updated"
+                assert payload["note_path"] == hub
+                assert first_text.read_text(encoding="utf-8") == "Version 1"
+                current_text = Path(payload["record"]["extraction"]["text_path"])
+                assert current_text != first_text and current_text.is_file()
+                info = _json(golden["runner"].invoke(
+                    app, ["paper", "inspect", uid, "--vault", str(vault)]
+                ))
+                assert vault / info["text"]["path"] == current_text
+            assert payload["record"]["paper_pdf_path"].endswith(f"/v{v}.pdf")
+            assert payload["record"]["system_content_hash"] == hashlib.sha256(pdfs[v]).hexdigest()
+            assert resolve_current_pdf(vault, uid).path.read_bytes() == pdfs[v]
+        assert observed == [pdfs[1], pdfs[2]]
+        assert old_raw.read_bytes() == initial
+        assert resolve_pdf_version(vault, uid, 1).path.read_bytes() == pdfs[1]
+        with pytest.raises(ValueError, match="older version"):
+            importer.import_paper(cfg, source, force=True, metadata_override=original)
+        with Database(vault / ".paperflow/state/paperflow.db") as db:
+            db.conn.execute("DELETE FROM papers WHERE paper_uid=?", (uid,))
+            db.conn.commit()
+        with pytest.raises(ValueError, match="older version"):
+            importer.import_paper(cfg, source, metadata_override=original)
+        assert resolve_current_pdf(vault, uid).version == 2
+
+
+@pytest.mark.parametrize("failed_pass", [0, 1])
+def test_daily_records_manual_request_failure(golden: dict, monkeypatch, failed_pass: int):
+    vault = golden["vault"]
+    passes = iter([{"processed": 0, "failed": int(i == failed_pass)} for i in range(2)])
+    monkeypatch.setattr(
+        "paperflow.pipeline.daily.process_inbox", lambda *_args, **_kwargs: next(passes)
+    )
+    result = run_daily(load_config(vault), discover_enabled=False)
+    assert result["stats"]["failed"] == 1
+    with Database(vault / ".paperflow/state/paperflow.db") as db:
+        row = db.conn.execute(
+            "SELECT * FROM discovery_runs WHERE run_id=?", (result["run_id"],)
+        ).fetchone()
+    assert row["finished_at"]
+    assert row["status"] == "completed_with_errors"
+    assert result["errors"] and result["errors"][0] in Path(result["brief"]).read_text()
 
 
 def test_import_with_unmatched_topics_creates_manual_review(golden: dict) -> None:

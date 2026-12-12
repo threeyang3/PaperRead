@@ -187,6 +187,8 @@ def refresh(vault: Path, *, force: bool = False) -> None:
                             )
                         except Exception as exc:
                             state["errors"][uid] = str(exc)
+                            if uid in previous:
+                                papers[uid] = previous[uid]
                 state["papers"] = papers
                 sync_catalog(repo, vault)
             state["revision"] = revision

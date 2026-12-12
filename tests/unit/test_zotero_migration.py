@@ -67,3 +67,30 @@ def test_mapping_accepts_canonical_doi_and_preserves_colliding_uid(tmp_path: Pat
         result = ingest_plugin_results(tmp_path, {"items": [{"paper_uid": uid, "item_key": "ABC"}]})
         assert result["status"] == status
     assert verify_migration(tmp_path)["valid"] == 1
+
+
+def test_existing_reader_associations_survive_conflicting_and_stale_imports(tmp_path: Path):
+    from paperflow.zotero.core_service import PaperFlowCoreService
+    from paperflow.zotero.mapping_index import diagnose_mapping_index, index_path
+
+    service = PaperFlowCoreService(tmp_path)
+    original = {"paper_uid": "arxiv:2504.16054", "item_key": "PAPER001", "library_id": 1}
+    replacements = [
+        {**original, "item_key": "PAPER002"},
+        {**original, "paper_uid": "arxiv:2504.16055"},
+        {**original, "library_id": 2},
+    ]
+    result = service.migration_results({"items": [original, *replacements]})
+    assert len(result["mappings"]) == 1 and len(result["rejected"]) == 3
+    assert {item["reason"] for item in result["rejected"]} == {"mapping-identity-conflict"}
+    assert diagnose_mapping_index(tmp_path)["ok"]
+    mapping = tmp_path / result["mappings"][0]
+    saved = mapping.read_bytes()
+    index_path(tmp_path).write_text("broken", encoding="utf-8")
+    assert service.item_status("PAPER001")["linked"]
+    assert not service.item_status("PAPER002")["linked"]
+    assert index_path(tmp_path).read_text() == "broken"
+    assert not service.migration_results({"items": replacements})["mappings"]
+    assert mapping.read_bytes() == saved
+    assert service.migration_results({"items": [original]})["status"] == "applied"
+    assert diagnose_mapping_index(tmp_path)["ok"]

@@ -31,7 +31,7 @@ from paperflow.feed import (
 )
 from paperflow.feed.git_ops import normalize_github_repository_url
 from paperflow.feed.subscriber import _acquire, _download_linked_pdf
-from paperflow.community.publisher import build_outbox, immutable_snapshot
+from paperflow.community.publisher import build_outbox, build_pr_tree, immutable_snapshot
 from paperflow.zotero.standalone_sync import sync_core_feed
 from paperflow.workspace import (
     WorkspaceSettings,
@@ -462,6 +462,59 @@ def test_auto_publish_is_idempotent_and_requires_persisted_authorization(
     assert second["published"] is False
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git not installed")
+@pytest.mark.parametrize("case", ["unstaged", "staged", "ignored", "within-managed-folder"])
+def test_unattended_publish_preserves_private_files_and_the_index(
+    tmp_path: Path, case: str
+) -> None:
+    publisher, _ = _workspace(tmp_path)
+    settings = _settings()
+    settings.publishing.repository_url = "https://github.com/example/paper-feed"
+    feed = publisher / ".paperflow/publish/feed"
+    init_feed_repository(feed, remote_url=settings.publishing.repository_url)
+    private = feed / ("feed.yaml" if case == "staged" else "private notes.md")
+    if case == "within-managed-folder":
+        private = feed / "papers/private notes.md"
+        private.parent.mkdir()
+    private.write_text("personal notes", encoding="utf-8")
+    if case == "staged":
+        subprocess.run(["git", "add", "--", private.name], cwd=feed, check=True)
+    elif case == "ignored":
+        (feed / ".git/info/exclude").write_text("private notes.md\n", encoding="utf-8")
+
+    def index_entries() -> bytes:
+        return subprocess.check_output(["git", "ls-files", "--stage"], cwd=feed)
+
+    before = index_entries()
+    with pytest.raises(ValueError, match="Automatic publishing paused"):
+        auto_publish_feed(publisher, settings, push=False, confirmed_automation=True)
+    assert index_entries() == before
+    assert private.read_text(encoding="utf-8") == "personal notes"
+    assert not (feed / "checksums/sha256.txt").exists()
+    assert not (feed / ".git/refs/heads/main").exists()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git not installed")
+@pytest.mark.parametrize("case", ["other-branch", "different-push-url", "multiple-push-urls"])
+def test_unattended_publish_checks_actual_git_destination_before_build(tmp_path: Path, case: str):
+    publisher, _ = _workspace(tmp_path)
+    settings = _settings()
+    settings.publishing.repository_url = "https://github.com/example/paper-feed"
+    feed = publisher / ".paperflow/publish/feed"
+    init_feed_repository(
+        feed, remote_url=settings.publishing.repository_url,
+        branch="other" if case == "other-branch" else "main",
+    )
+    if case != "other-branch":
+        add = ["git", "remote", "set-url", "--add", "--push", "origin"]
+        if case == "multiple-push-urls":
+            subprocess.run([*add, settings.publishing.repository_url + ".git"], cwd=feed, check=True)
+        subprocess.run([*add, "https://github.com/example/other.git"], cwd=feed, check=True)
+    with pytest.raises(ValueError, match="Automatic publishing paused"):
+        auto_publish_feed(publisher, settings, push=False, confirmed_automation=True)
+    assert not (feed / "feed.yaml").exists()
+
+
 def test_privacy_scan_blocks_paths_secrets_user_notes_and_pdf(tmp_path: Path) -> None:
     feed = tmp_path / "unsafe"
     feed.mkdir()
@@ -471,6 +524,10 @@ def test_privacy_scan_blocks_paths_secrets_user_notes_and_pdf(tmp_path: Path) ->
         encoding="utf-8",
     )
     (feed / "paper.pdf").write_bytes(b"%PDF-1.7")
+    (feed / "figure.PNG").write_bytes(b"local figure")
+    (feed / "derived.json").write_text(
+        '{"visual_assets": [{"path": "80 Attachments/figure.png"}]}', encoding="utf-8"
+    )
 
     findings = scan_feed(feed)
 
@@ -479,6 +536,56 @@ def test_privacy_scan_blocks_paths_secrets_user_notes_and_pdf(tmp_path: Path) ->
     assert any("possible secret" in item for item in findings)
     assert any("user notes" in item for item in findings)
     assert any("forbidden file" in item for item in findings)
+    assert "forbidden file: figure.PNG" in findings
+    assert "embedded or derived media: derived.json" in findings
+
+
+@pytest.mark.parametrize("extra", [
+    {"body": "<!-- USER_NOTES_START --> private"},
+    {"body": '<img src="figure.png">'},
+    {"extensions": {"context": [{"access_token": "private"}]}},
+])
+def test_community_snapshot_rejects_private_content(extra: dict) -> None:
+    with pytest.raises(ValueError, match="privacy scan"):
+        immutable_snapshot(
+            {"paper_uid": "arxiv:2607.00001", "contribution_id": "public", "kind": "question", **extra},
+            creator="reader", license_name="CC-BY-4.0",
+        )
+
+
+def test_outbox_and_pr_tree_preserve_immutable_revisions(tmp_path: Path) -> None:
+    publisher, _ = _workspace(tmp_path)
+    draft = {"paper_uid": "arxiv:2607.00001", "contribution_id": "public", "kind": "question"}
+    snapshot = immutable_snapshot(draft, creator="reader", license_name="CC-BY-4.0")
+    relative = build_outbox(publisher, snapshot, dry_run=False)["path"]
+    outbox = publisher / ".paperflow/data/community/outbox" / relative
+    before = outbox.read_bytes()
+    build_outbox(publisher, snapshot, dry_run=False)
+    replacement = immutable_snapshot(
+        {**draft, "body": "An edited question"}, creator="reader", license_name="CC-BY-4.0"
+    )
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="immutable"):
+            build_outbox(publisher, replacement, dry_run=dry_run)
+    assert outbox.read_bytes() == before
+    pr = tmp_path / "pr"
+    build_pr_tree(publisher, pr, dry_run=False)
+    assert (pr / relative).read_bytes() == before
+    outbox.write_text(replacement.model_dump_json(), encoding="utf-8")
+    with pytest.raises(ValueError, match="immutable"):
+        build_pr_tree(publisher, pr, dry_run=False)
+    assert (pr / relative).read_bytes() == before
+
+    tampered = snapshot.model_copy(update={"body": "Unsigned edit"})
+    outbox.write_text(tampered.model_dump_json(), encoding="utf-8")
+    with pytest.raises(ValueError, match="content hash mismatch"):
+        build_pr_tree(publisher, tmp_path / "candidate", dry_run=False)
+    settings = _settings()
+    settings.publishing.include_community_contributions = True
+    with pytest.raises(ValueError, match="content hash mismatch"):
+        build_feed(publisher, settings, tmp_path / "feed")
+    assert not (tmp_path / "candidate").exists()
+    assert not (tmp_path / "feed").exists()
 
 
 def test_build_requires_license_and_link_only_policy(tmp_path: Path) -> None:
@@ -549,7 +656,7 @@ def test_linked_pdf_download_validates_header_and_hash(tmp_path: Path) -> None:
 
 
 def test_feed_sync_renders_note_with_selected_analysis(tmp_path: Path) -> None:
-    publisher, _ = _workspace(tmp_path)
+    publisher, analysis_id = _workspace(tmp_path)
     feed = tmp_path / "feed"
     build_feed(publisher, _settings(), feed)
     subscriber = tmp_path / "subscriber"
@@ -569,8 +676,94 @@ def test_feed_sync_renders_note_with_selected_analysis(tmp_path: Path) -> None:
     note = subscriber / "10 Papers/Unclassified/Safe-public-paper-2607.00001.md"
     assert note.exists()
     text = note.read_text(encoding="utf-8")
-    assert "system_selected_analysis_id" in text
+    assert analysis_id in text and "Public analysis" in text
     assert "<!-- USER_NOTES_START -->" in text
+
+
+def test_feed_render_matches_analysis_to_the_raw_version_hash(tmp_path: Path) -> None:
+    publisher, analysis_id = _workspace(tmp_path)
+    directory = publisher / ".paperflow/data/raw/arxiv/2607.00001"
+    raw = json.loads((directory / "v1.json").read_text(encoding="utf-8"))
+    for version, digest in enumerate(("content", "different", ""), 1):
+        raw.update(source_version=version, pdf_sha256=digest)
+        raw["metadata"]["paper_title"] = f"Version {version}"
+        (directory / f"v{version}.json").write_text(json.dumps(raw), encoding="utf-8")
+    feed = tmp_path / "feed"
+    build_feed(publisher, _settings(), feed)
+    subscriber = tmp_path / "subscriber"
+    init_workspace(subscriber)
+    _, local_settings = load_workspace_settings(subscriber)
+    install_workspace_resources(subscriber, local_settings)
+
+    result = sync_feed(subscriber, url=str(feed), name="versions", auto_render_notes=True)
+
+    assert result["rendered_notes"] == 3
+    for version in (1, 2, 3):
+        note = next((subscriber / "10 Papers").rglob(f"Version-{version}-*.md"))
+        text = note.read_text(encoding="utf-8")
+        assert f"paper_arxiv_version: {version}" in text
+        assert (analysis_id in text) is (version == 1)
+        assert ("Public analysis" in text) is (version == 1)
+
+
+@pytest.mark.parametrize("synchronize", [sync_feed, sync_core_feed])
+@pytest.mark.parametrize(
+    "trust,capabilities",
+    [("metadata-only", ["raw", "ai", "community"]), ("metadata-and-ai", ["raw"])],
+)
+def test_raw_subscription_keeps_ai_out_of_rendered_notes(
+    tmp_path: Path, synchronize, trust: str, capabilities: list[str]
+) -> None:
+    publisher, analysis_id = _workspace(tmp_path)
+    feed = tmp_path / "feed"
+    settings = _settings()
+    settings.publishing.include_community_contributions = True
+    build_feed(publisher, settings, feed)
+    subscriber = tmp_path / "subscriber"
+    if synchronize is sync_feed:
+        init_workspace(subscriber)
+        _, local_settings = load_workspace_settings(subscriber)
+        install_workspace_resources(subscriber, local_settings)
+    with patch("paperflow.feed.subscriber._download_linked_pdf") as vault_download, patch(
+        "paperflow.zotero.standalone_sync._download_pdf"
+    ) as core_download:
+        result = synchronize(
+            subscriber, url=str(feed), name="raw", trust=trust, capabilities=capabilities,
+            auto_render_notes=True, auto_download_pdf=trust == "metadata-only",
+        )
+    vault_download.assert_not_called()
+    core_download.assert_not_called()
+    assert result["capabilities"] == ["raw"]
+    assert result["created"] == 1
+    assert not list(subscriber.rglob(f"{analysis_id}.json"))
+    if synchronize is sync_feed:
+        note = next((subscriber / "10 Papers").rglob("Safe-public-paper*.md"))
+        text = note.read_text(encoding="utf-8")
+        assert "Public analysis" not in text and analysis_id not in text
+    else:
+        assert result["rendered_notes"] == 0
+        assert not list(subscriber.rglob("*.analysis.md"))
+
+
+@pytest.mark.parametrize("synchronize", [sync_feed, sync_core_feed])
+@pytest.mark.parametrize("capabilities", [[], ["community"], ["ai"]])
+def test_subscription_without_raw_skips_paper_cache_and_inbox(
+    tmp_path: Path, synchronize, capabilities: list[str]
+) -> None:
+    publisher, _ = _workspace(tmp_path)
+    feed = tmp_path / "feed"
+    settings = _settings()
+    settings.publishing.include_community_contributions = True
+    build_feed(publisher, settings, feed)
+    subscriber = tmp_path / "subscriber"
+    for dry_run in (True, False):
+        result = synchronize(
+            subscriber, url=str(feed), name="no-raw", capabilities=capabilities, dry_run=dry_run,
+        )
+        assert result["capabilities"] == capabilities
+        assert result["created"] == int("ai" in capabilities)
+    assert not list(subscriber.rglob("raw/subscriptions"))
+    assert not list(subscriber.rglob("subscriptions/inbox"))
 
 
 def test_feed_snapshot_is_zstd_and_checksummed(tmp_path: Path) -> None:

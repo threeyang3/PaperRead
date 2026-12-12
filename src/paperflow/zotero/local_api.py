@@ -10,11 +10,22 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse, urlunparse
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlparse, urlunparse
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, f"Redirect blocked: {msg}", headers, fp)
+
+
+# Bypass system proxy variables and forbid redirects so loopback requests stay on loopback.
+urlopen = build_opener(ProxyHandler({}), _NoRedirectHandler()).open
 
 
 class ZoteroLocalApiError(RuntimeError):
@@ -25,8 +36,17 @@ def _loopback_url(value: str) -> str:
     parsed = urlparse(str(value).strip())
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("Zotero Local API must use an http loopback URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Zotero Local API URL must not contain credentials")
     path = parsed.path.rstrip("/") or "/api"
     return urlunparse(("http", parsed.netloc, path, "", "", ""))
+
+
+def _item_path(library_id: int, key: str) -> str:
+    segment = str(key or "").strip()
+    if segment in {"", ".", ".."}:
+        raise ValueError("invalid Zotero item key")
+    return f"users/{int(library_id)}/items/{quote(segment, safe='')}"
 
 
 @dataclass(frozen=True)
@@ -47,13 +67,15 @@ class ZoteroLocalApi:
         request = Request(url, method="GET", headers={"Accept": "application/json"})
         try:
             with urlopen(request, timeout=self.timeout_seconds) as response:
-                raw = response.read()
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             with exc:
                 message = str(exc)
             raise ZoteroLocalApiError(f"Zotero Local API unavailable: {message}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
+        except (URLError, TimeoutError, OSError, HTTPException) as exc:
             raise ZoteroLocalApiError(f"Zotero Local API unavailable: {exc}") from exc
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ZoteroLocalApiError("Zotero Local API response exceeded maximum allowed size")
         try:
             return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -83,15 +105,15 @@ class ZoteroLocalApi:
         return value if isinstance(value, list) else []
 
     def item(self, library_id: int, item_key: str) -> dict[str, Any]:
-        value = self._get(f"users/{int(library_id)}/items/{item_key}")
+        value = self._get(_item_path(library_id, item_key))
         return value if isinstance(value, dict) else {"value": value}
 
     def children(self, library_id: int, item_key: str) -> list[dict[str, Any]]:
-        value = self._get(f"users/{int(library_id)}/items/{item_key}/children")
+        value = self._get(_item_path(library_id, item_key) + "/children")
         return value if isinstance(value, list) else []
 
     def annotations(self, library_id: int, attachment_key: str) -> list[dict[str, Any]]:
-        value = self._get(f"users/{int(library_id)}/items/{attachment_key}/children", itemType="annotation")
+        value = self._get(_item_path(library_id, attachment_key) + "/children", itemType="annotation")
         return value if isinstance(value, list) else []
 
 

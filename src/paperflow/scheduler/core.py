@@ -225,16 +225,7 @@ class CoreScheduler:
         }
 
     def history(self, kind: str | None = None) -> list[dict[str, Any]]:
-        jobs = []
-        pattern = f"zotero-{kind}-*.json" if kind else "*.json"
-        for path in (state_root(self.root) / "jobs").glob(pattern):
-            try:
-                job = read_object(path)
-            except (OSError, ValueError):
-                continue
-            if kind is None or job.get("kind") == kind:
-                jobs.append(job)
-        return jobs
+        return list(self.service.iter_job_states(kind, include_legacy=True))
 
     def tick(self, now: datetime | None = None) -> dict[str, Any]:
         now = (now or datetime.now(BEIJING)).astimezone(BEIJING)

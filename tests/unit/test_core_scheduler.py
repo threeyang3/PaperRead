@@ -58,6 +58,20 @@ def test_invalid_time_does_not_enqueue(tmp_path, monkeypatch):
     assert not service.list_jobs()["jobs"]
 
 
+def test_unrecoverable_job_copies_do_not_block_daily_schedule(tmp_path, monkeypatch):
+    service, scheduler, _ = configured(tmp_path, monkeypatch)
+    jobs = state_root(tmp_path) / "jobs"
+    jobs.mkdir(parents=True)
+    stale = {"kind": "daily", "status": "queued"}
+    (jobs / "missing-id.json").write_text(json.dumps(stale), encoding="utf-8")
+    (jobs / "conflict.json").write_text(
+        json.dumps({**stale, "job_id": "zotero-daily-old"}), encoding="utf-8"
+    )
+    scheduler.tick(datetime(2026, 10, 12, 9, 0, tzinfo=BEIJING))
+    assert len(scheduler.history()) == 1
+    assert scheduler.history()[0]["job_id"] == scheduler.status["last_job_id"]
+
+
 def test_subscription_interval_and_empty_inbox(tmp_path, monkeypatch):
     service, scheduler, policy = configured(tmp_path, monkeypatch)
     policy.update(daily=False, sources=False)
@@ -261,17 +275,18 @@ def test_standalone_subscription_controls_preserve_owner_and_require_source(tmp_
         service.sync_subscriptions_now()
 
     config.write_text(
-        settings + "    - name: enabled\n      url: https://enabled.invalid/feed\n",
+        settings + "    - name: enabled\n      url: https://enabled.invalid/feed\n"
+        "    - name: empty\n      url: https://empty.invalid/feed\n      capabilities: []\n",
         encoding="utf-8",
     )
     calls = []
     monkeypatch.setattr(
         "paperflow.zotero.standalone_sync.sync_core_feed",
-        lambda root, *, name, **kwargs: calls.append(name) or {"name": name},
+        lambda root, *, name, capabilities, **kwargs: calls.append((name, capabilities)) or {"name": name},
     )
     queued = service.sync_subscriptions_now()
     service._run_job(service.job(queued["job_id"]))
-    assert calls == ["enabled"]
+    assert calls == [("enabled", ["raw", "ai"]), ("empty", [])]
     assert service.job(queued["job_id"])["status"] == "completed"
 
     config.write_text("scheduler:\n  enabled: false\n", encoding="utf-8")

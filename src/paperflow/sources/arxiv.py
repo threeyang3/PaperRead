@@ -9,7 +9,7 @@ import feedparser
 import httpx
 from paperflow.models import PaperMetadata
 from paperflow.text_quality import validate_text_quality
-from .url_parser import parse_input
+from .url_parser import ARXIV_RE, parse_input
 
 API_URL = "https://export.arxiv.org/api/query"
 
@@ -46,20 +46,28 @@ class ArxivSource:
         parsed = parse_input(value)
         if parsed.kind != "arxiv":
             raise ValueError("ArxivSource requires an arXiv input")
-        feed = self._query({"id_list": parsed.arxiv_id, "max_results": 1})
+        query_id = parsed.arxiv_id + (f"v{parsed.version}" if parsed.version_explicit else "")
+        feed = self._query({"id_list": query_id, "max_results": 1})
         if not feed.entries:
-            raise LookupError(f"arXiv paper not found: {parsed.arxiv_id}")
-        return self._entry_to_metadata(feed.entries[0], parsed.arxiv_id, parsed.version)
+            raise LookupError(f"arXiv paper not found: {query_id}")
+        metadata = self._entry_to_metadata(feed.entries[0])
+        if metadata.paper_arxiv_id.casefold() != parsed.arxiv_id.casefold():
+            raise ValueError("arXiv response identity differs from the requested paper")
+        if parsed.version_explicit and metadata.paper_arxiv_version != parsed.version:
+            raise ValueError(f"arXiv response version differs from {query_id}")
+        return metadata
 
     @staticmethod
-    def _entry_to_metadata(e: Any, fallback_id: str = "", fallback_version: int = 1) -> PaperMetadata:
-        match = re.search(r"v(\d+)$", e.id)
-        id_match = re.search(r"/(?:abs|pdf)/(.+?)(?:v\d+)?(?:\.pdf)?$", e.id)
-        arxiv_id = id_match.group(1) if id_match else fallback_id
-        version = int(match.group(1)) if match else fallback_version
+    def _entry_to_metadata(e: Any) -> PaperMetadata:
+        entry = re.search(r"/(?:abs|pdf)/(.+?)(?:\.pdf)?$", getattr(e, "id", ""))
+        match = ARXIV_RE.fullmatch(entry.group(1)) if entry else None
+        if not match or not match.group("version") or int(match.group("version")) < 1:
+            raise ValueError("Expected a versioned arXiv identity in the Atom entry")
+        arxiv_id, version = match.group("id"), int(match.group("version"))
         authors = [a.name for a in e.authors]
         categories = [t.term for t in e.tags]
-        pdf_url = next((l.href for l in e.links if getattr(l, "type", "") == "application/pdf"), f"https://arxiv.org/pdf/{arxiv_id}")
+        # The Atom link can be unversioned. Pin the bytes to the metadata revision.
+        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}v{version}"
         metadata = PaperMetadata(
             paper_uid=f"arxiv:{arxiv_id}", paper_arxiv_id=arxiv_id,
             paper_arxiv_version=version, paper_title=" ".join(e.title.split()), paper_authors=authors,

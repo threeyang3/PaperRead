@@ -7,13 +7,15 @@ from pathlib import Path
 from typing import Any
 from paperflow.ai.web_inputs import CapturedWebAnalysis
 from paperflow.ai.factory import make_adapter
-from paperflow.ai.providers import make_provider
+from paperflow.ai.providers import ChatGPTWebProvider, make_provider
 from paperflow.config import Config, ensure_layout
 from paperflow.data.store import load_reusable_analysis, persist_layer_records
 from paperflow.data.records import AnalysisIdentity
 from paperflow.data.user_store import merge_and_save_user_record, merge_user_data
 from paperflow.paths.templates import safe_component
-from paperflow.paths.service import preview_record_paths, vault_paper_record_path
+from paperflow.paths.service import extracted_text_path, preview_record_paths, vault_paper_record_path
+from paperflow.pdf_resolver import resolve_indexed_versions, validate_pdf_file
+from paperflow.security.paths import resolve_under
 from paperflow.database import Database
 from paperflow.models import PaperMetadata
 from paperflow.logging_config import configure_logging
@@ -24,7 +26,7 @@ from paperflow.sources.arxiv import ArxivSource
 from paperflow.sources.url_parser import parse_input
 from paperflow.sources.web import fetch_generic
 from paperflow.clock import WorkspaceClock
-from paperflow.utils import atomic_json, atomic_write, iso_utc, safe_slug, sha256_bytes
+from paperflow.utils import atomic_json, atomic_write, iso_utc, safe_slug, sha256_bytes, sha256_file
 from paperflow.workspace import AIProfile
 from paperflow.taxonomy import canonicalize_topics
 from paperflow.text_quality import short_title
@@ -109,7 +111,7 @@ def _year_paths(cfg: Config, metadata: PaperMetadata) -> tuple[Path, Path, Path,
         note_path,
         pdf_path,
         vault_paper_record_path(cfg.root, metadata.paper_uid),
-        cfg.root / ".paperflow/cache" / f"{safe_slug(metadata.paper_uid)}.txt",
+        extracted_text_path(cfg.root, metadata.paper_uid, metadata.paper_arxiv_version),
     )
 
 
@@ -194,22 +196,32 @@ def import_paper(
         decision = decide(db, metadata, force)
         note_path, pdf_path, json_path, text_path = _year_paths(cfg, metadata)
         preserve_existing_record = json_path.exists()
-        # An update must keep the currently selected note/PDF paths.  This is
-        # important for user-authored notes and for workspaces migrated from
-        # the former ID-only layout; only brand-new records use the readable
-        # template above.
+        # The Hub stays put across revisions. A PDF is immutable per version,
+        # so only same-version reimports may reuse the current PDF path.
         existing_record: dict[str, Any] = {}
         if json_path.exists():
-            try:
-                existing_record = json.loads(json_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                existing_record = {}
+            existing_record = json.loads(json_path.read_text(encoding="utf-8"))
+            if existing_record.get("paper_uid") != paper_uid:
+                raise ValueError("Existing paper record belongs to a different paper")
             existing_note = str(existing_record.get("note_path") or "").strip()
             existing_pdf = str(existing_record.get("paper_pdf_path") or "").strip()
             if existing_note:
-                note_path = cfg.root / existing_note
+                note_path = resolve_under(cfg.root, *Path(existing_note).parts)
             if existing_pdf:
-                pdf_path = cfg.root / existing_pdf
+                previous_pdf = resolve_under(cfg.root, *Path(existing_pdf).parts)
+                previous_version = int(existing_record.get("paper_arxiv_version") or decision.existing_version or 1)
+                if previous_version == metadata.paper_arxiv_version:
+                    pdf_path = previous_pdf
+                elif previous_pdf == pdf_path.resolve() and decision.action != "skip":
+                    raise ValueError("Distinct paper versions require distinct PDF paths")
+        # SQLite may be absent or lag behind a restored Workspace.
+        current_version = max(
+            decision.existing_version, int(existing_record.get("paper_arxiv_version") or 0)
+        )
+        if current_version > metadata.paper_arxiv_version and (
+            decision.action != "skip" or not preserve_existing_record
+        ):
+            raise ValueError("Refusing to replace the current paper with an older version")
         intent_record = metadata.model_dump(mode="json") | existing_record
         intent_record["paper_uid"] = metadata.paper_uid
         intent_record["paper_short_title"] = str(
@@ -244,6 +256,10 @@ def import_paper(
             db.set_import_job(job_id, paper_uid, "completed", "deduplicate")
             logger.info("Existing paper skipped", extra={"run_id": job_id, "paper_uid": paper_uid, "stage": "deduplicate"})
             return {"status": "skipped", "paper_uid": metadata.paper_uid, "note_path": note_path.relative_to(cfg.root).as_posix()}
+        indexed = resolve_indexed_versions(cfg.root, paper_uid) if cfg.workspace else {}
+        selected = indexed.get(metadata.paper_arxiv_version)
+        if selected is not None:
+            pdf_path = selected.path
         if decision.action == "update" and json_path.exists():
             snapshots = cfg.root / ".paperflow/data/papers/versions"
             snapshots.mkdir(parents=True, exist_ok=True)
@@ -264,11 +280,14 @@ def import_paper(
                 raise FileNotFoundError(
                     f"Local PDF is missing: {pdf_path}"
                 )
-            content_hash = (
+            content_hash = sha256_file(pdf_path)
+            expected_hash = (
                 captured_web_analysis.pdf.sha256
                 if captured_web_analysis is not None
-                else existing_record.get("system_content_hash") or sha256_bytes(pdf_path.read_bytes())
+                else existing_record.get("system_content_hash")
             )
+            if expected_hash and content_hash != expected_hash:
+                raise ValueError("Local PDF SHA-256 differs from the selected paper")
             if text_path.exists():
                 extraction = existing_record.get("extraction") or {
                     "headings": [],
@@ -296,7 +315,8 @@ def import_paper(
         if captured_web_analysis is not None and captured_web_analysis.publisher:
             # A producer has already performed the analysis. A consumer needs neither
             # that provider's account nor a matching local executable or profile.
-            assert provider is not None
+            if provider is None:
+                raise RuntimeError("Web analysis exchange requires a provider name")
             targets = [(provider, "web_exchange", None)]
         else:
             targets = (
@@ -396,6 +416,13 @@ def import_paper(
                                     adapter = make_provider(
                                         candidate_provider, cfg.root, provider_config
                                     )
+                                    if isinstance(adapter, ChatGPTWebProvider):
+                                        # During an upgrade the published index still selects
+                                        # the old version until the new analysis succeeds.
+                                        adapter.selected_pdf = validate_pdf_file(
+                                            cfg.root, paper_uid, metadata.paper_arxiv_version,
+                                            pdf_path, expected_sha256=content_hash,
+                                        )
                                     result = adapter.analyze(metadata, text_path, profile)
                                     actual_model = adapter.actual_model
                                 else:
@@ -476,7 +503,8 @@ def import_paper(
                 if completed:
                     break
             if not completed:
-                assert last_error is not None
+                if last_error is None:
+                    raise RuntimeError("AI analysis did not produce a result")
                 raise last_error
             if analyzed_at is None:
                 analyzed_at = iso_utc()
@@ -562,6 +590,7 @@ def import_paper(
                     for item in pdf_path.parent.glob("v*.pdf")
                     if item.is_file() and item.stem[1:].isdecimal()
                 }
+                versions.update({version: item.path for version, item in indexed.items()})
                 versions[metadata.paper_arxiv_version] = pdf_path
                 build_pdf_index(
                     cfg.root,

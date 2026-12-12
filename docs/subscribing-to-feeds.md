@@ -16,7 +16,22 @@ reused. Local User Data is never overwritten, and all publisher analyses are
 retained.
 
 Subscriptions may request `raw`, `ai`, and `community` capabilities. Existing
-configuration defaults to Raw/AI only. Community revisions and retractions are
+configuration defaults to Raw/AI only. An explicit `capabilities: []` selects
+no records. The current development build intersects the requested capabilities
+with the source's advertised capabilities and the local trust setting.
+
+| Trust | What a sync may import |
+| --- | --- |
+| `metadata-only` | Requested Raw metadata. Automatic PDF download, AI and Community imports are disabled. |
+| `metadata-and-ai` | Requested Raw, AI and Community records. Automatic PDF download requires Raw and the download setting. |
+| `disabled` | Nothing. |
+
+These settings apply to subsequent imports. Previously saved records remain
+on disk. A Vault note uses the analysis matching the original PDF hash. For
+legacy metadata without a hash, the importer requires one source version
+and one analysis source hash before it can select an analysis.
+
+Community revisions and retractions are
 stored in a separate cache and rendered into `70 Community`; they never enter
 personal Annotation/Review or AI.
 

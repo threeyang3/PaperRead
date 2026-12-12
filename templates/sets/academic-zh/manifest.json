@@ -6,5 +6,5 @@
   "locale": "zh-CN",
   "read_only": true,
   "context_version": 1,
-  "files": ["manifest.json", "Paper Hub.md", "AI Analysis.md", "User Note.md"]
+  "files": ["manifest.json", "Paper Hub.md", "AI Analysis.md", "User Note.md", "reading.md"]
 }

@@ -70,3 +70,8 @@ successful apply.
 files from a formal `pre-paperflow-1.5-*` backup and never deletes paths absent
 from that backup, so later user-created files are preserved. Add `--apply` only
 after reviewing the restore list.
+
+New backups include the default and configured User Note folders. In the
+rollback preview, `preserved_files` lists existing independent notes marked
+for preservation in the backup manifest. Rollback restores missing copies
+and keeps the current contents of those existing files.

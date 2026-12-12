@@ -31,11 +31,18 @@ class Database:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path)
+        self.conn.execute("PRAGMA busy_timeout = 5000")
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         self.conn.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (1, iso_beijing()))
         self.conn.execute("UPDATE schema_migrations SET applied_at=? WHERE applied_at NOT LIKE '%+08:00'", (iso_beijing(),))
         self.conn.commit()
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def close(self) -> None:
         self.conn.close()

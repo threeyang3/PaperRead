@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from paperflow.ai.schema_validation import validate_analysis
+from paperflow.ai.web_inputs import copy_selected_pdf
 from paperflow.models import Analysis, PaperMetadata
 from paperflow.text_quality import validate_text_quality
 from paperflow.utils import atomic_json, atomic_write, iso_utc
 from paperflow.zotero.store import runtime_root, state_root
 from paperflow.paths.templates import safe_component
-from paperflow.pdf_resolver import resolve_current_pdf
+from paperflow.pdf_resolver import ResolvedPdf, resolve_current_pdf
 from .paths import ai_log_path, prompt_path, schema_path
 
 
@@ -71,6 +72,7 @@ class ChatGPTWebAdapter:
         base_url: str = "https://chatgpt.com/",
         allow_pdf_upload: bool = False,
         model_preference: list[str] | None = None,
+        selected_pdf: ResolvedPdf | None = None,
     ):
         self.root = root
         self.timeout = timeout
@@ -83,6 +85,7 @@ class ChatGPTWebAdapter:
         self.base_url = base_url
         self.allow_pdf_upload = allow_pdf_upload
         self.model_preference = model_preference or DEFAULT_MODEL_PREFERENCE
+        self.selected_pdf = selected_pdf
         self.actual_model = ""
 
     def _save_state(self, status: str, detail: str = "") -> None:
@@ -97,6 +100,15 @@ class ChatGPTWebAdapter:
         )
 
     def _paper_pdf(self, metadata: PaperMetadata) -> Path:
+        if self.selected_pdf is not None:
+            pdf = self.selected_pdf
+            if (
+                pdf.paper_uid != metadata.paper_uid
+                or pdf.version != metadata.paper_arxiv_version
+                or not pdf.path.resolve().is_relative_to(self.root.resolve())
+            ):
+                raise ValueError("Staged PDF does not match the selected paper")
+            return pdf.path
         record = metadata.model_dump(mode="json")
         paper_id = metadata.paper_arxiv_id or safe_component(
             metadata.paper_uid.replace(":", "_")
@@ -109,11 +121,14 @@ class ChatGPTWebAdapter:
                 raise RuntimeError(
                     f"Canonical paper record is invalid for {metadata.paper_uid}"
                 ) from exc
-        return resolve_current_pdf(
+        current = resolve_current_pdf(
             self.root,
             metadata.paper_uid,
             record=record,
-        ).path
+        )
+        if current.version != metadata.paper_arxiv_version:
+            raise ValueError("Indexed PDF does not match the selected paper version")
+        return current.path
 
     def _send_and_read(self, page: Any, send: Any, timeout: int) -> str:
         messages = page.locator('[data-message-author-role="assistant"]')
@@ -223,7 +238,10 @@ class ChatGPTWebAdapter:
             staging_root.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=staging_root) as temporary:
                 staged_pdf = Path(temporary) / "paper.pdf"
-                shutil.copy2(pdf, staged_pdf)
+                if self.selected_pdf is None:
+                    shutil.copy2(pdf, staged_pdf)
+                else:
+                    copy_selected_pdf(self.selected_pdf, staged_pdf)
                 with sync_playwright() as playwright, closing(
                     playwright.chromium.launch_persistent_context(
                         str(self.browser_profile_dir),

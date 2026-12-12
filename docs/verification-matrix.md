@@ -1,5 +1,22 @@
 # PaperFlow verification matrix
 
+## 2026-12-13 Mac reader workflow
+
+The [Mac reader workflow check](audits/macos-reader-workflow-2026-12-13.md)
+compares installed and development behavior with three local PDF copies and
+simulated web replies. It also checks existing discussion records against
+the local reading clients' data and ReadPaper snapshot. The development
+retest connects the Zotero JavaScript client to an isolated loopback Core
+and exercises the reading panel in a hidden preview with simulated state.
+Native clients and live web replies remain unverified in this run.
+
+## 2026-12-12 local development review
+
+The [review and regression report](audits/project-review-2026-12-12.md)
+covers Feed permissions, PDF revisions, note preservation, task recovery,
+client state and a fresh installation in an isolated Vault. This run covers
+local development sources. Native desktop and online acceptance remain open.
+
 ## 2026-11-30 ReadPaper and portable web results
 
 The Windows reading Vault can open the existing ReadPaper catalog. A second
