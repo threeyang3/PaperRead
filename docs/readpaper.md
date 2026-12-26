@@ -13,11 +13,11 @@ PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local
 在 Obsidian 的 **PaperFlow 控制中心 → 分析已有论文 → ReadPaper 仓库与其他分析后端** 填入本机 ReadPaper 仓库目录，选择网页分析来源（默认 ChatGPT），点一次 **开启归档 PDF 和解读自动同步**。使用已跟踪上游分支的 Git checkout，让本 Vault 的 Core 保持运行。Zotero 使用连到同一 Core 的 PaperFlow 插件。Core 和两个插件均需使用 1.6.0 或更高版本。
 
 - **从 ChatGPT 开始**。将讨论保存进 ReadPaper 对应论文的精读或讨论文件，再提交到仓库。也可以将 GPT Pro 的结构化回复直接导入 Vault。普通网页的私人对话需要先完成其中一种交接。
-- **在 Obsidian 看**。Core 约每五分钟尝试快进本机 checkout，刷新 Dashboard 中的 ReadPaper 目录。带归档 PDF 的论文自动加入 Paper Hub，已有精读、历史讨论与配图随档案更新。只收录原文链接的论文可从目录打开已有材料。
+- **在 Obsidian 看**。Core 约每五分钟尝试快进本机 checkout，刷新 Dashboard 中的 ReadPaper 目录。有可验证 PDF 的论文自动加入 Paper Hub，已有精读、历史讨论与配图随档案更新。打开论文主页中的 **AI 分析** 可查看已经公开保存的 MCP 分析与讨论。
 - **在 Zotero 看**。打开 **PaperFlow** 集合，展开论文看 PDF 和分析 Markdown。插件运行时约每分钟检查这些归档论文，包括刚导入 Vault 的追问。内容变化时新增一版 Markdown，旧附件上的个人编辑保留。关闭 Zotero 期间，Core 仍可更新 Vault，下次打开 Zotero 会补齐。
 - **查看和暂停**。同一面板可查看上次检查、同步数量与错误，或暂停。断网时沿用本机已有档案，下次再试。checkout 有未提交内容时，只读取本机版本。版本或 PDF 哈希冲突会列在状态中供处理。
 
-当前分析使用开启时所选来源的 `notes/paperflow/<provider>.json`，并保留更新的本机分析。仓库中的普通 Markdown 精读和历史讨论以原样快照供阅读。通过 GPT Pro 协议导入的结构化追问还会进入对应分析章节。该同步负责从仓库读取。要从 Zotero 自动发布追问，可为这个 Vault 开启下面的发布设置。
+本机结构化分析使用开启时所选来源的 `notes/paperflow/<provider>.json`，并保留更新的本机分析。仓库中的普通 Markdown 精读和历史讨论以原样快照供阅读。通过 GPT Pro 协议导入的结构化追问还会进入对应分析章节。该同步负责从仓库读取。要从 Zotero 自动发布追问，可为这个 Vault 开启下面的发布设置。
 
 当前开发版的控制中心使用精简回执，避免论文较多时截断同步结果。也可以在命令行
 运行 `paperflow readpaper auto-sync status --vault "<Vault>" --summary` 查看总数和首个问题。
@@ -27,6 +27,18 @@ PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local
 
 当前开发版的 Zotero 插件在自动关联新条目前会确认 Core 能检查重复绑定。如果提示升级，
 请更新并重启当前 Vault 的 Core 后再重试。已有的正确关联可以继续使用。
+
+### 仅保留链接的论文
+
+启用 ReadPaper 自动同步后，Core 会复用本机同一 UID、版本和哈希的 PDF。Vault 允许下载时，遇到 `link-only` 且含官方 arXiv PDF 链接的条目，Core 按论文编号和版本从 arXiv 下载原文。每轮最多新下载一篇，优先处理带 MCP 记录的论文，后续轮次继续补齐旧条目。公开仓库保持 `link-only`。本机目录会另列 **本机 PDF**，Zotero 插件从本机 Core 读取验证通过的文件。
+
+下载遵守 Vault 的单文件限制，上限为 100 MiB。Core 不跟随跳转，会检查 PDF 结构、版本和可用的来源哈希。若来源未提供哈希，首次下载成功后固定本机校验值。关闭 Vault 的 `downloads.enabled` 可以停止获取新文件。非 arXiv 的外部链接不会触发自动下载。同一来源连续失败两次后暂停自动下载，核对来源后可用下方的 `add-paper` 单独重试。自动同步状态中的 `pending_pdfs` 列出待下载编号，`errors` 列出需要处理的条目。
+
+### MCP 保存的分析与讨论
+
+MCP 新建、修订或追加并成功发布后，Core 在下一轮拉取时按记录编号更新 AI 分析页中的 **ReadPaper · MCP 分析与讨论**。同一编号只显示当前版，独立讨论另列。可在 ReadPaper 的版本历史中查阅旧内容。PDF 仍在排队或来源不可用时，已发布的 MCP 笔记也能先到本机。已验证原文的条目还会向 Zotero 提供含分析和讨论正文的 Markdown。
+
+通过 MCP 修改自动同步区内的文字。个人补充可写在区块外或 **我的笔记** 中。若直接编辑同步区，Core 会保留本机改动并报告冲突。本机结构化分析的状态与评分独立保存，MCP 记录不会触发新的 AI 分析或反向发布私人内容。
 
 ## 自动发布 Zotero GPT Pro 追问到阅览室
 
@@ -74,7 +86,7 @@ Git 更新 checkout 后重新同步即可刷新目录。在另一台电脑重新
 paperflow readpaper add-paper arxiv:2503.03726 --repository "<ReadPaper checkout>" --vault "<Vault>"
 ```
 
-PaperFlow 使用已有 PDF 建立本机论文和 Paper Hub，保留来源的版本与哈希。重复选取同一版本可复用现有论文。Zotero 可通过 PaperFlow 的 Core 导入命令打开该 UID，继续阅读和标注。`link-only` 或 `missing` 条目可直接看已有笔记；要做全文分析，先通过通常的论文导入流程取得对应版本的 PDF。
+PaperFlow 使用已有 PDF 建立本机论文和 Paper Hub，保留来源的版本与哈希。重复选取同一版本可复用现有论文。Zotero 可通过 PaperFlow 的 Core 导入命令打开该 UID，继续阅读和标注。`link-only` 条目有官方 arXiv PDF 链接时，也能用同一命令立即下载到本机。没有可验证来源时，仍可从目录查阅笔记。
 
 ## 消费网页分析
 

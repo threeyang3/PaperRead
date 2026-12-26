@@ -51,9 +51,21 @@ def _rebase_pdf_links(data: bytes, note: Path, source_pdf: Path, pdf: Path, dest
         relative = quote(os.path.relpath(pdf, dest.parent).replace(os.sep, "/"), safe="/.")
         return f"]({relative}{match[2] or ''})"
 
-    return re.sub(
-        r"\]\(([^()\s#:]+\.pdf)(#[^()\s]*)?\)", replace, data.decode("utf-8-sig")
-    ).encode()
+    # Published journal hashes cover the original Markdown, including PDF references.
+    pattern = re.compile(r"\]\(([^()\s#:]+\.pdf)(#[^()\s]*)?\)")
+    text = data.decode("utf-8-sig")
+    if "<!-- paperflow-mcp-" not in text:
+        return pattern.sub(replace, text).encode()
+    lines = text.splitlines(keepends=True)
+    in_journal = False
+    for index, line in enumerate(lines):
+        if line.startswith("<!-- paperflow-mcp-"):
+            in_journal = True
+        elif line.startswith("<!-- /paperflow-mcp-"):
+            in_journal = False
+        elif not in_journal:
+            lines[index] = pattern.sub(replace, line)
+    return "".join(lines).encode()
 
 
 def archive_snapshot(
@@ -145,7 +157,14 @@ def reading_links(
         )
         link = f"[[{target}|{label}]]"
         links.append(link)
-        archive.append("!" + link if path.stem == "explainer.zh-CN" else link)
+        # MCP entries are rendered inline on the AI page. Do not transclude them again.
+        embed = (
+            path.stem == "explainer.zh-CN"
+            and path.is_file()
+            and path.stat().st_size <= 2_000_000
+            and b"<!-- paperflow-mcp-" not in path.read_bytes()
+        )
+        archive.append("!" + link if embed else link)
     grouped: dict[str, list[str]] = {}
     if turns:
         directory = reading_folder(root, record["paper_pdf_path"])

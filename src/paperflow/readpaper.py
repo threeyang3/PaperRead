@@ -94,12 +94,19 @@ def attach_known_reading(vault: Path, pdf: ResolvedPdf) -> None:
     if not (repository / "catalog.json").is_file():
         return  # Offline on this machine; keep the existing Vault snapshot.
     entry = _catalog(repository).get(pdf.paper_uid.casefold())
-    if not entry or entry.get("pdf_state") != "archived" or entry.get("pdf_sha256") != pdf.sha256:
+    if not entry or entry.get("pdf_state") not in {"archived", "link-only"}:
         return
     if str(entry.get("arxiv_version") or "1").removeprefix("v") != str(pdf.version):
         return
     folder = _paper_folder(repository, entry)
-    source = _entry_file(repository, entry.get("pdf_path"), folder, ".pdf")
+    if entry["pdf_state"] == "archived":
+        if entry.get("pdf_sha256") != pdf.sha256:
+            return
+        source = _entry_file(repository, entry.get("pdf_path"), folder, ".pdf")
+    else:
+        if _object(folder / "metadata.json").get("source_pdf_sha256") != pdf.sha256:
+            return
+        source = pdf.path
     notes = [
         _entry_file(repository, name, folder / "notes", ".md") for name in entry.get("notes", [])
     ]
@@ -169,6 +176,25 @@ def sync_catalog(repository: Path, vault: Path) -> dict[str, Any]:
                         index.parent.relative_to(vault).as_posix(),
                     )
                     links.append(f"[Paper Hub]({quote(href, safe='/')})")
+                    if status == "link-only" and record.get("paper_pdf_path"):
+                        local = resolve_under(vault, *PurePosixPath(record["paper_pdf_path"]).parts)
+                        expected = _object(folder / "metadata.json").get("source_pdf_sha256")
+                        digest = record.get("system_content_hash")
+                        if (
+                            str(entry.get("arxiv_version") or "1").removeprefix("v")
+                            == str(record.get("paper_arxiv_version", 1))
+                            and digest
+                            and (not expected or expected == digest)
+                            and local.suffix.lower() == ".pdf"
+                            and local.is_file()
+                            and sha256_file(local) == digest
+                        ):
+                            href = posixpath.relpath(
+                                local.relative_to(vault).as_posix(),
+                                index.parent.relative_to(vault).as_posix(),
+                            )
+                            links.append(f"[本机 PDF]({quote(href, safe='/')})")
+                            status = "本机已归档 · 公开仓库 link-only"
         title = entry.get("title_zh") or entry.get("title") or uid
         lines.extend(
             [

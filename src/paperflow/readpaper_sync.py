@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -15,11 +16,20 @@ from paperflow.git_runtime import git_runtime
 from paperflow.ai.web_exchange import MAX_RESULT_BYTES, WEB_PROVIDERS, parse_web_packet
 from paperflow.application import PaperApplicationService
 from paperflow.locking import FileLock
-from paperflow.readpaper import _catalog, _object, repository_result, sync_catalog
-from paperflow.readpaper_import import add_archived_paper
+from paperflow.readpaper import (
+    _catalog,
+    _entry_file,
+    _object,
+    _paper_folder,
+    repository_result,
+    sync_catalog,
+)
+from paperflow.readpaper_import import NoLocalPDF, add_archived_paper, sync_notes_without_pdf
+from paperflow.workspace import load_workspace_settings
 from paperflow.utils import atomic_json, iso_utc, sha256_bytes
 
 INTERVAL = 300
+SYNC_VERSION = 2
 
 
 def _file(vault: Path, name: str) -> Path:
@@ -39,10 +49,16 @@ def _git(repo: Path, *args: str, timeout: int = 30, authenticated: bool = False)
         if not gh and installed.is_file():
             gh = str(installed)
         if gh:
-            helpers.extend([
-                "-c", "credential.https://github.com.helper=", "-c",
-                "credential.https://github.com.helper=!" + shlex.quote(gh) + " auth git-credential",
-            ])
+            helpers.extend(
+                [
+                    "-c",
+                    "credential.https://github.com.helper=",
+                    "-c",
+                    "credential.https://github.com.helper=!"
+                    + shlex.quote(gh)
+                    + " auth git-credential",
+                ]
+            )
     cmd = [
         git or "git",
         "-c",
@@ -113,8 +129,16 @@ def status(vault: Path) -> dict:
     return {**config, "papers": {}, **state}
 
 
-def _update_paper(repo: Path, vault: Path, uid: str, provider: str, previous: dict) -> dict:
-    added = add_archived_paper(repo, vault, uid)
+def _update_paper(
+    repo: Path,
+    vault: Path,
+    uid: str,
+    provider: str,
+    previous: dict,
+    *,
+    reserve: Callable[[str], None] | None = None,
+) -> dict:
+    added = add_archived_paper(repo, vault, uid, reserve=reserve)
     digest = ""
     try:
         packet = repository_result(repo, uid, provider)
@@ -130,6 +154,84 @@ def _update_paper(repo: Path, vault: Path, uid: str, provider: str, previous: di
                 uid, result, expected_provider=provider, preserve_newer=True
             )
     return {"pdf_sha256": added["pdf_sha256"], "analysis_sha256": digest}
+
+
+class _Downloads:
+    """One new transfer per scheduler tick. Persist failures by source, not Git HEAD."""
+
+    def __init__(self, current: dict, state: dict) -> None:
+        self.failed = dict(current.get("download_failures", {}))
+        self.pending: list[str] = []
+        self.active = ""
+        state["download_failures"] = self.failed
+        state["pending_pdfs"] = self.pending
+
+    def reserve(self, uid: str, source: str) -> None:
+        last = self.failed.get(uid, {})
+        count = last["attempts"] if last.get("source") == source else 0
+        if count >= 2:
+            raise NoLocalPDF("Automatic PDF download paused after two failures")
+        if self.active:
+            self.pending.append(uid)
+            raise NoLocalPDF("Waiting for a private PDF download")
+        self.active = uid
+        self.failed[uid] = {"source": source, "attempts": count + 1}
+
+
+def _sync_papers(repo: Path, vault: Path, current: dict, state: dict, *, rescan: bool) -> None:
+    previous = current["papers"]
+    papers = {}
+    queue = _Downloads(current, state)
+    entries = list(_catalog(repo).values())
+    # In a large backfill, papers with active MCP conversations come first.
+    priority = set()
+    for entry in entries:
+        if entry.get("pdf_state") != "link-only":
+            continue
+        try:
+            folder = _paper_folder(repo, entry)
+            if any(
+                b"<!-- paperflow-mcp-"
+                in _entry_file(repo, name, folder / "notes", ".md").read_bytes()
+                for name in entry.get("notes", [])
+            ):
+                priority.add(entry["paper_uid"])
+        except (ValueError, OSError, TypeError):
+            pass  # Report bad sources individually in the import pass.
+
+    for entry in sorted(entries, key=lambda item: item["paper_uid"] not in priority):
+        uid = entry["paper_uid"]
+        args = (repo, vault, uid, current["provider"], previous.get(uid, {}))
+        if not rescan and uid in previous and uid not in current.get("errors", {}):
+            papers[uid] = previous[uid]
+            continue
+        try:
+            if entry.get("pdf_state") == "archived":
+                papers[uid] = _update_paper(*args)
+            elif entry.get("pdf_state") == "link-only":
+                try:
+                    papers[uid] = _update_paper(
+                        *args, reserve=lambda source, uid=uid: queue.reserve(uid, source)
+                    )
+                except NoLocalPDF as exc:
+                    if uid in priority:
+                        sync_notes_without_pdf(repo, vault, entry)
+                    if queue.failed.get(uid, {}).get("attempts", 0) >= 2:
+                        raise ValueError(current.get("errors", {}).get(uid) or str(exc)) from exc
+                    continue
+                except Exception:
+                    if queue.active == uid and uid in priority:
+                        sync_notes_without_pdf(repo, vault, entry)
+                    raise
+            elif entry.get("pdf_state") == "missing":
+                sync_notes_without_pdf(repo, vault, entry)
+            queue.failed.pop(uid, None)
+        except Exception as exc:
+            state["errors"][uid] = str(exc)
+            if uid in previous:
+                papers[uid] = previous[uid]
+    state["papers"] = papers
+    sync_catalog(repo, vault)
 
 
 def refresh(vault: Path, *, force: bool = False) -> None:
@@ -151,6 +253,8 @@ def refresh(vault: Path, *, force: bool = False) -> None:
             "git": "",
             "checked_at": iso_utc(),
             "revision": "",
+            "download_failures": current.get("download_failures", {}),
+            "pending_pdfs": current.get("pending_pdfs", []),
         }
         try:
             if (
@@ -176,21 +280,17 @@ def refresh(vault: Path, *, force: bool = False) -> None:
                     state["git"] = f"local-cache: {exc}"
             # A dirty checkout has no stable commit identity for its reading material.
             revision = "" if dirty else _git(repo, "rev-parse", "HEAD")
-            if not revision or revision != current.get("revision") or current.get("errors"):
-                papers = {}
-                for entry in _catalog(repo).values():
-                    if entry.get("pdf_state") == "archived":
-                        uid = entry["paper_uid"]
-                        try:
-                            papers[uid] = _update_paper(
-                                repo, vault, uid, current["provider"], previous.get(uid, {})
-                            )
-                        except Exception as exc:
-                            state["errors"][uid] = str(exc)
-                            if uid in previous:
-                                papers[uid] = previous[uid]
-                state["papers"] = papers
-                sync_catalog(repo, vault)
+            _, settings = load_workspace_settings(vault)
+            policy = [SYNC_VERSION, settings.downloads.enabled, settings.downloads.max_pdf_size_mb]
+            rescan = (
+                force
+                or not revision
+                or revision != current.get("revision")
+                or policy != current.get("policy")
+            )
+            if rescan or current.get("errors") or current.get("pending_pdfs"):
+                _sync_papers(repo, vault, current, state, rescan=rescan)
+            state["policy"] = policy
             state["revision"] = revision
         except Exception as exc:
             state["errors"]["checkout"] = str(exc)

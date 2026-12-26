@@ -13,8 +13,6 @@ from typing import Any, Literal
 import pymupdf as fitz
 import httpx
 
-from paperflow.feed.conflicts import publish_without_overwrite
-
 
 DEFAULT_MAX_PDF_BYTES = 100 * 1024 * 1024
 
@@ -80,6 +78,8 @@ def download_pdf_safely(
     expected_size: int | None = None,
     maximum_size: int = DEFAULT_MAX_PDF_BYTES,
     cancellation_token: Any | None = None,
+    follow_redirects: bool = True,
+    timeout: int = 60,
 ) -> DownloadedPdf:
     """Download one PDF without allowing partial or conflicting final files."""
 
@@ -115,7 +115,9 @@ def download_pdf_safely(
     size = 0
     header = bytearray()
     try:
-        with httpx.stream("GET", source_url, timeout=60, follow_redirects=True) as response:
+        with httpx.stream(
+            "GET", source_url, timeout=timeout, follow_redirects=follow_redirects
+        ) as response:
             if cancellation_token is not None:
                 cancellation_token.raise_if_cancelled()
             response.raise_for_status()
@@ -175,6 +177,9 @@ def download_pdf_safely(
             if existing_header == b"%PDF-" and existing_size == size and existing_hash == computed:
                 return DownloadedPdf(target, size, computed, "reused")
             raise FileExistsError(f"PDF target changed during download: {target}")
+        # Feed subscribers also import this downloader. Delay the reverse import.
+        from paperflow.feed.conflicts import publish_without_overwrite
+
         if publish_without_overwrite(temporary, target):
             temporary = None
             return DownloadedPdf(target, size, computed, "created")

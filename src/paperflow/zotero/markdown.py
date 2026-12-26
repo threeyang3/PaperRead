@@ -18,6 +18,7 @@ from paperflow.revisions import comparison_markdown
 from paperflow.obsidian.frontmatter import dump_frontmatter
 from paperflow.obsidian.view_model import reading_view
 from paperflow.reading import load_reading, discussion_body
+from paperflow.mcp_analysis import mcp_markdown
 from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json, atomic_write, iso_beijing, safe_slug
 from paperflow.zotero.store import data_root, paper_record_path, read_paper_record, standalone
@@ -107,6 +108,7 @@ def _figure_lines(root: Path, image: dict[str, Any], pdf: str) -> list[str]:
 def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root: Path | None = None) -> str:
     title = _field(record, "paper_title_display", "paper_display_title", "paper_title") or "Untitled"
     notes, turns = load_reading(root, record) if root else ([], [])
+    mcp = mcp_markdown(notes)
     discussions: dict[str, list[str]] = {}
     for turn in turns:
         discussions.setdefault(turn["section"], []).append(discussion_body(turn))
@@ -152,7 +154,11 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
     review = reading["review"]
     if review:
         label = "整篇分析已归档"
+    if mcp and label == "待精读":
+        label = "已同步 MCP 分析与讨论，尚未完成本地结构化分析"
     sections = [f"# {title}", "", f"> {label} · 本版追问 {len(turns)} 轮"]
+    if mcp:
+        sections += ["", mcp]
     if review:
         pdf = resolve_under(root, *Path(reading["pdf"]).parts).as_uri() if root and reading["pdf"] else ""
         sections += ["", review_markdown(review, pdf, wiki=False)]
@@ -160,7 +166,7 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
         sections += ["", comparison_markdown(root, reading["version_comparison"], wiki=False)]
     if summary:
         sections += ["", "## 一句话概述", "", summary]
-    elif status not in {"complete", "running"}:
+    elif not mcp and status not in {"complete", "running"}:
         sections += ["", "可在 Zotero 中选择「准备 GPT Pro 精读」，补充整篇分析。"]
     chapters = {c["key"]: c for c in reading["chapters"]}
     for key, label in [

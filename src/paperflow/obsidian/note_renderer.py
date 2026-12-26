@@ -8,6 +8,7 @@ from paperflow.ai.evidence_review import review_markdown
 from paperflow.revisions import comparison_markdown
 from paperflow.utils import atomic_write, iso_beijing, now_beijing
 from paperflow.reading import reading_links
+from paperflow.mcp_analysis import current_mcp_section, mcp_overview
 from paperflow.i18n import tr
 from .frontmatter import preserve_user_fields, read_note, write_note
 from paperflow.data.user_store import merge_user_data, save_user_record, user_sidecar_path
@@ -85,6 +86,9 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
     complete = settings is not None and template_values["reading"]["state"] == "complete"
     write_analysis = settings is not None and (complete or bool(discussions))
     links = template_values["links"]
+    mcp = current_mcp_section(root, settings, context_record, ui_locale) if settings else ""
+    if mcp:
+        template_values["links"]["ai_analysis"] = hub_links(root, settings, context_record)["ai_analysis"]
     if discussions:
         sections = dict(template_values.get("sections") or {})
         for key, entries in discussions.items():
@@ -148,6 +152,9 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         # Existing Vault templates predate the conditional AI link. Strip only
         # their generated empty navigation line, before restoring user prose.
         body = re.sub(r"(?m)^- AI (?:分析：|analysis: )\[\[\]\][ \t]*\n", "", body, count=1)
+    if mcp:
+        body = mcp_overview(body)
+        analysis_body = mcp_overview(analysis_body)
     if navigation:
         heading = "Further reading and discussion" if ui_locale == "en" else "精读与讨论"
         body = body.rstrip() + f"\n\n## {heading}\n\n{navigation}\n"
@@ -267,7 +274,7 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         raise
     write_note(note_path, values, body)
     save_user_record(root, record, values)
-    if write_analysis:
+    if write_analysis or mcp:
         snapshot = {**record, "note_path": note_path.relative_to(root).as_posix()}
         if not snapshot.get("ai_analysis_status"):
             snapshot["ai_analysis_status"] = "complete" if complete else "pending"
@@ -275,7 +282,8 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
             root,
             settings,
             snapshot,
-            analysis_body,
+            analysis_body if write_analysis else "",
             locale=ui_locale,
+            mcp=mcp,
         )
     return note_path

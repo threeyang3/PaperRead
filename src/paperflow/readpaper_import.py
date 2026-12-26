@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from paperflow.config import load_config
+from paperflow.config import Config, load_config
+from paperflow.net.pdf_download import download_pdf_safely
 from paperflow.data.user_store import merge_user_data, save_user_record
 from paperflow.locking import pipeline_lock
 from paperflow.models import PaperMetadata
@@ -119,32 +121,150 @@ def _metadata(entry: dict[str, Any], source: dict[str, Any]) -> PaperMetadata:
     )
 
 
-def add_archived_paper(repository: Path, vault: Path, paper_uid: str) -> dict[str, Any]:
+class NoLocalPDF(ValueError):
+    """This pass can still deliver public MCP text without a PDF."""
+
+
+def _linked_pdf(
+    cfg: Config,
+    metadata: PaperMetadata,
+    source: dict,
+    limit: int,
+    reserve: Callable[[str], None] | None,
+) -> tuple[bytes, Path]:
+    """Use a pinned local copy or stage one official, version-specific download.
+
+    Never issue a network request to an address supplied by a checkout. A local
+    record or a source checksum is required to reuse an existing file.
+    """
+    uid = metadata.paper_uid
+    version = metadata.paper_arxiv_version
+    digest = source.get("source_pdf_sha256") or ""
+    if not isinstance(digest, str) or (digest and not re.fullmatch("[a-f0-9]{64}", digest)):
+        raise ValueError("Invalid ReadPaper source PDF checksum")
+    record_path = vault_paper_record_path(cfg.root, uid)
+    record = _object(record_path) if record_path.is_file() else {}
+    pinned = record.get("system_content_hash")
+    if record and (
+        record.get("paper_uid") != uid
+        or record.get("paper_arxiv_version", 1) != version
+        or (digest and pinned and pinned != digest)
+    ):
+        raise ValueError("Existing paper UID, source version or PDF hash conflicts with ReadPaper")
+    assert cfg.workspace is not None
+    relative = (
+        record.get("paper_pdf_path")
+        or preview_record_paths(cfg.root, cfg.workspace, metadata.model_dump(mode="json"))["pdf"][
+            "new_path"
+        ]
+    )
+    target = resolve_under(cfg.root, *Path(relative).parts)
+    if target.suffix.lower() != ".pdf":
+        raise ValueError("Invalid local PDF path")
+    expected = digest or pinned or ""
+    if target.exists():
+        if not expected:
+            raise ValueError("Cannot identify existing Vault PDF without a checksum")
+        if not target.is_file() or not 5 < target.stat().st_size <= limit:
+            raise ValueError("Invalid local PDF size")
+        with target.open("rb") as stream:
+            data = stream.read(limit + 1)
+        if sha256_bytes(data) != expected:
+            raise ValueError("Existing Vault PDF conflicts with ReadPaper")
+        return data, target
+
+    if not cfg.workspace.downloads.enabled or not metadata.paper_arxiv_id:
+        raise NoLocalPDF("No eligible automatic PDF source")
+    base = f"https://arxiv.org/pdf/{metadata.paper_arxiv_id}"
+    url = f"{base}v{version}"
+    if metadata.paper_pdf_url not in {
+        url,
+        url + ".pdf",
+        base,
+        base + ".pdf",
+    }:
+        raise NoLocalPDF("Automatic downloads require an official arXiv PDF link")
+    if reserve:
+        reserve(f"{url}#{expected}")
+    runtime = resolve_under(cfg.root, ".paperflow", "runtime")
+    runtime.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=runtime) as stage:
+        result = download_pdf_safely(
+            url,
+            Path(stage) / "source.pdf",
+            expected_sha256=expected,
+            maximum_size=limit,
+            follow_redirects=False,
+            timeout=cfg.workspace.downloads.timeout_seconds,
+        )
+        return result.path.read_bytes(), target
+
+
+def sync_notes_without_pdf(repository: Path, vault: Path, entry: dict) -> None:
+    """A pending or unavailable PDF must not block separately published MCP notes."""
+    from paperflow.mcp_analysis import sync_mcp_analysis
+
+    folder = _paper_folder(repository, entry)
+    notes = [_entry_file(repository, n, folder / "notes", ".md") for n in entry.get("notes", [])]
+    if not any(b"<!-- paperflow-mcp-" in n.read_bytes() for n in notes):
+        return
+    metadata = _metadata(entry, _object(folder / "metadata.json"))
+    uid = metadata.paper_uid
+    cfg = load_config(vault)
+    assert cfg.workspace is not None
+    with pipeline_lock(vault):
+        path = vault_paper_record_path(vault, uid)
+        if not path.exists():
+            merge_paper_snapshot(vault, metadata.model_dump(mode="json"), project_hub=True)
+        record = _object(path)
+        if (
+            record["paper_uid"] != uid
+            or record.get("paper_arxiv_version", 1) != metadata.paper_arxiv_version
+        ):
+            raise ValueError("Cannot attach MCP notes to a different paper or version")
+        if sync_mcp_analysis(
+            vault, cfg.workspace, record, notes=notes, locale=cfg.ui_locale.locale
+        ) and record.get("note_path"):
+            render_uid(cfg, uid)
+
+
+def add_archived_paper(
+    repository: Path,
+    vault: Path,
+    paper_uid: str,
+    *,
+    reserve: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     repository, vault = repository.resolve(), vault.resolve()
     if not (vault / ".paperflow/workspace.yaml").is_file():
         raise ValueError("Select an initialized PaperFlow Vault")
     if repository.is_relative_to(vault) or vault.is_relative_to(repository):
         raise ValueError("Keep the ReadPaper checkout and the PaperFlow Vault separate")
     entry = _catalog(repository).get(paper_uid.casefold())
-    if entry is None or entry.get("pdf_state") != "archived":
+    if entry is None or entry.get("pdf_state") not in {"archived", "link-only"}:
         raise ValueError(f"No archived ReadPaper PDF for {paper_uid}")
     folder = _paper_folder(repository, entry)
     source = _object(folder / "metadata.json")
     metadata = _metadata(entry, source)
-    pdf = _entry_file(repository, entry.get("pdf_path"), folder, ".pdf")
-    if pdf.relative_to(folder).as_posix() != source.get("paper_file"):
-        raise ValueError("ReadPaper metadata and catalog select different PDFs")
     cfg = load_config(vault)
     limit = min(MAX_PDF_BYTES, int(cfg.section("arxiv")["max_pdf_size_mb"]) * 1024 * 1024)
-    if not 5 < pdf.stat().st_size <= limit:
-        raise ValueError("ReadPaper PDF exceeds the allowed size or is empty")
-    with pdf.open("rb") as stream:
-        content = stream.read(limit + 1)
+    if entry["pdf_state"] == "link-only":
+        if entry.get("pdf_path") or entry.get("pdf_sha256") or source.get("paper_file"):
+            raise ValueError("Unexpected archived PDF fields for a link-only paper")
+        content, pdf = _linked_pdf(cfg, metadata, source, limit, reserve)
+    else:
+        pdf = _entry_file(repository, entry.get("pdf_path"), folder, ".pdf")
+        if pdf.relative_to(folder).as_posix() != source.get("paper_file"):
+            raise ValueError("ReadPaper metadata and catalog select different PDFs")
+        if not 5 < pdf.stat().st_size <= limit:
+            raise ValueError("ReadPaper PDF exceeds the allowed size or is empty")
+        with pdf.open("rb") as stream:
+            content = stream.read(limit + 1)
     digest = sha256_bytes(content)
     if (
         len(content) > limit
         or not content.startswith(b"%PDF-")
-        or digest != entry.get("pdf_sha256")
+        or (entry["pdf_state"] == "archived" and digest != entry.get("pdf_sha256"))
     ):
         raise ValueError("Invalid ReadPaper PDF header, size or SHA-256")
 
@@ -175,8 +295,21 @@ def add_archived_paper(repository: Path, vault: Path, paper_uid: str) -> dict[st
             if not record or frontmatter.get("paper_uid") != uid:
                 raise ValueError("The destination paper note belongs to a different record")
         raw = (record.get("layer_paths") or {}).get("raw")
+        # Native Zotero snapshots can already own a verified PDF, a Hub and
+        # personal discussions before there is a structured Raw layer. Preserve
+        # that record instead of trying to replace its bibliography on import.
+        existing_zotero = (
+            entry["pdf_state"] == "link-only"
+            and record.get("system_import_method") == "zotero"
+            and not raw
+            and record.get("paper_pdf_path")
+            and record.get("system_content_hash") == digest
+            and target.is_file()
+        )
         ready = bool(
-            note and hub.is_file() and raw and resolve_under(vault, *Path(raw).parts).is_file()
+            note
+            and hub.is_file()
+            and (existing_zotero or (raw and resolve_under(vault, *Path(raw).parts).is_file()))
         )
         if not ready and (
             (record.get("layer_paths") or {}).get("ai")
@@ -241,6 +374,12 @@ def add_archived_paper(repository: Path, vault: Path, paper_uid: str) -> dict[st
                 or (note_files and ".reading/" not in hub.read_text(encoding="utf-8"))
             ):
                 render_uid(cfg, uid)
+        from paperflow.mcp_analysis import sync_mcp_analysis
+
+        if sync_mcp_analysis(
+            vault, cfg.workspace, _object(record_path), locale=cfg.ui_locale.locale
+        ):
+            render_uid(cfg, uid)
         remember_checkout(vault, repository)
         return {
             "status": "reused" if ready else "imported",

@@ -846,3 +846,134 @@ def test_history_repairs_only_missing_projection(publishing, remove):
     assert git("show", "origin/main:" + discussion).count(f"<!-- paperflow-turn:{digest} -->") == 1
     restored = json.loads(git("show", "origin/main:analysis-index.json"))["entries"]
     assert [r["path"] for r in restored] == [reading, discussion]
+
+
+def _private_source(archived, monkeypatch, *, journal=False):
+    """Turn the fixture into a public link-only record. Only the mock origin owns the bytes."""
+    from contextlib import contextmanager
+
+    import httpx
+    from paperflow import readpaper_sync as sync
+
+    repo, vault, entry = archived
+    original = repo / entry["pdf_path"]
+    payload = original.read_bytes()
+    original.unlink()
+    meta = repo / entry["metadata_path"]
+    metadata = json.loads(meta.read_bytes())
+    metadata.update(paper_file=None, source_pdf_sha256=entry["pdf_sha256"])
+    atomic_json(meta, metadata)
+    entry.update(pdf_state="link-only", pdf_sha256=None, pdf_path=None, notes=[])
+    if journal:
+        note = meta.parent / "notes/dialogue.md"
+        note.parent.mkdir()
+        marker = "paperflow-mcp-" + "f" * 32
+        body = f'<a name="{marker}"></a>\n\n## Test\n\nPaperFlow · 第 1 版\n\n独立讨论'
+        note.write_text(
+            f"<!-- {marker} v1 {sha256_bytes(body.encode())} -->\n{body}\n<!-- /{marker} -->\n",
+            encoding="utf-8",
+        )
+        entry["notes"] = [note.relative_to(repo).as_posix()]
+    atomic_json(repo / "catalog.json", {"schema_version": 1, "papers": [entry]})
+    calls = []
+
+    @contextmanager
+    def stream(method, url, *, timeout, follow_redirects):
+        assert not follow_redirects and method == "GET"
+        calls.append(url)
+        yield httpx.Response(200, content=payload, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    config = {
+        "id": "test",
+        "enabled": True,
+        "repository": str(repo),
+        "provider": "chatgpt-web",
+        "branch": "main",
+        "upstream": "origin/main",
+    }
+    atomic_json(sync._file(vault, "config.json"), config)
+    # Simulate upgrade with no new commits. Persisted state must still be reconciled.
+    atomic_json(sync._file(vault, "state.json"), {"id": "test", "papers": {}, "revision": "abc"})
+
+    def git(_repo, command, *args):
+        if command == "symbolic-ref":
+            return "main"
+        if command == "rev-parse":
+            return "abc" if "HEAD" in args else "origin/main"
+        return ""
+
+    monkeypatch.setattr(sync, "_git", git)
+    return sync, calls, payload, metadata
+
+
+def test_link_only_sync_is_private_and_idempotent(archived, monkeypatch):
+    from paperflow.zotero.core_service import PaperFlowCoreService
+
+    repo, vault, entry = archived
+    sync, calls, payload, _ = _private_source(archived, monkeypatch, journal=True)
+    sync.refresh(vault)
+    state = sync.status(vault)
+    assert state["errors"] == {}
+    assert state["papers"][UID]["pdf_sha256"] == sha256_bytes(payload)
+    assert calls == [entry["source_pdf"]] and not list(repo.rglob("*.pdf"))
+    assert "[本机 PDF]" in next(vault.rglob("ReadPaper.md")).read_text(encoding="utf-8")
+    ai = next(vault.rglob("*.analysis.md"))
+    assert ai.read_text(encoding="utf-8").count("独立讨论") == 1
+    assert "独立讨论" in str(PaperFlowCoreService(vault).ai_markdown(UID))
+    pdf = next(vault.rglob("*.pdf"))
+    before = pdf.stat().st_mtime_ns, ai.read_bytes()
+    sync.refresh(vault, force=True)
+    assert before == (pdf.stat().st_mtime_ns, ai.read_bytes()) and len(calls) == 1
+    assert not list((vault / ".paperflow/runtime").rglob("*.pdf"))
+
+
+def test_link_only_hash_failure_stops_retries_and_keeps_notes(archived, monkeypatch):
+    repo, vault, entry = archived
+    sync, calls, _, metadata = _private_source(archived, monkeypatch, journal=True)
+    wrong = {**metadata, "source_pdf_sha256": "0" * 64}
+    atomic_json(repo / entry["metadata_path"], wrong)
+    for _ in range(3):
+        sync.refresh(vault, force=True)
+        state = sync.status(vault)
+        assert UID in state["errors"] and UID not in state["papers"]
+    assert len(calls) == 2 and not list(vault.rglob("*.pdf"))
+    ai = next(vault.rglob("*.analysis.md"))
+    assert "独立讨论" in ai.read_text(encoding="utf-8")
+    atomic_json(repo / entry["metadata_path"], metadata)
+    sync.refresh(vault, force=True)
+    assert sync.status(vault)["errors"] == {} and len(calls) == 3
+    assert "独立讨论" in ai.read_text(encoding="utf-8") and len(list(vault.rglob("*.pdf"))) == 1
+
+
+def test_link_only_no_requests_to_untrusted_sources(archived, monkeypatch):
+    repo, vault, entry = archived
+    sync, calls, _, metadata = _private_source(archived, monkeypatch, journal=True)
+    metadata["source_pdf"] = entry["source_pdf"] = "https://other.example/untrusted.pdf"
+    atomic_json(repo / entry["metadata_path"], metadata)
+    atomic_json(repo / "catalog.json", {"schema_version": 1, "papers": [entry]})
+    sync.refresh(vault)
+    assert not calls and not list(vault.rglob("*.pdf")) and UID not in sync.status(vault)["papers"]
+    assert "独立讨论" in next(vault.rglob("*.analysis.md")).read_text(encoding="utf-8")
+
+
+def test_link_only_priority_and_resumable_backfill(archived, monkeypatch):
+    repo, vault, entry = archived
+    sync, calls, _, metadata = _private_source(archived, monkeypatch, journal=True)
+    other = json.loads(json.dumps(entry).replace("2503.03726", "2504.16054"))
+    other["metadata_path"] = "papers/other/metadata.json"
+    other["notes"] = []
+    meta = json.loads(json.dumps(metadata).replace("2503.03726", "2504.16054"))
+    meta.pop("source_pdf_sha256")
+    atomic_json(repo / other["metadata_path"], meta)
+    atomic_json(repo / "catalog.json", {"schema_version": 1, "papers": [other, entry]})
+    sync.refresh(vault)
+    assert calls == [entry["source_pdf"]]
+    assert sync.status(vault)["pending_pdfs"] == [other["paper_uid"]]
+    monkeypatch.setattr(sync, "INTERVAL", 0)
+    state = json.loads(sync._file(vault, "state.json").read_bytes())
+    atomic_json(sync._file(vault, "state.json"), {**state, "next_check": 0})
+    sync.refresh(vault)
+    assert sync.status(vault)["errors"] == {}
+    assert calls == [entry["source_pdf"], other["source_pdf"]]
+    assert sync.status(vault)["pending_pdfs"] == [] and len(sync.status(vault)["papers"]) == 2

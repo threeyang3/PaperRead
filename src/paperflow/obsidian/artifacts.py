@@ -234,6 +234,7 @@ def ensure_ai_analysis_note(
     body: str,
     *,
     locale: str = "zh-CN",
+    mcp: str = "",
 ) -> dict[str, Any]:
     path = artifact_path(root, settings, record, "ai_analysis_note")
     scored = record.get("ai_analysis_status", "complete") == "complete"
@@ -265,6 +266,11 @@ def ensure_ai_analysis_note(
     if scored:
         for key in ("ai_relevance_score", "ai_overall_score", "ai_novelty_score", "ai_completeness_score", "ai_reproducibility_score"):
             values[key] = record.get(key, 0)
+    if mcp:
+        from paperflow.mcp_analysis import write_mcp_projection
+
+        changed = write_mcp_projection(root, path, record, values, generated, mcp, locale)
+        return {"path": path.relative_to(root).as_posix(), "status": "written" if changed else "unchanged"}
     # AI artifacts are generated snapshots; never merge user prose into them.
     write_note(path, values, generated)
     return {"path": path.relative_to(root).as_posix(), "status": "written"}
