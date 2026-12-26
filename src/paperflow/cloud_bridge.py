@@ -165,7 +165,8 @@ def report(vault: Path, discovery: dict | None) -> str:
     lines = [
         "# 论文发现与版本更新",
         "",
-        stamp.strftime("%Y-%m-%d %H:%M 北京时间") + " · 仅供参考，未自动替换本地论文。",
+        stamp.replace(tzinfo=None).isoformat(sep=" ", timespec="minutes")
+        + " 北京时间 · 仅供参考，未自动替换本地论文。",
         "",
     ]
     if discovery.get("status") != "ok":

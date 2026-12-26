@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -177,13 +178,24 @@ def test_dashboard_preserves_local_changes(tmp_path: Path, monkeypatch):
         schema_version=1,
         status="ok",
         updates=[],
-        generated_at=manifest()["checked_at"],
+        generated_at="2026-12-25T17:05:42+00:00",
         candidates=[dict(paper_uid=PAPER, title="[[link]] <tag>\n# new", version=1)],
     )
+    # A narrow Windows locale cannot encode Chinese inside a strftime format.
+    # Make that failure visible on runners with a UTF-8 locale as well.
+    original = time.strftime
+
+    def narrow_strftime(fmt, *args):
+        fmt.encode("cp1252")
+        return original(fmt, *args)
+
+    monkeypatch.setattr(time, "strftime", narrow_strftime)
     assert bridge.report(tmp_path, discovery) == "updated"
     target = tmp_path / "overview/PaperFlow Discovery.md"
-    assert "[[link]]" not in target.read_text() and "<tag>" not in target.read_text()
+    content = target.read_text(encoding="utf-8")
+    assert "2026-12-26 01:05 北京时间" in content
+    assert "[[link]]" not in content and "<tag>" not in content
     assert bridge.report(tmp_path, discovery) == "unchanged"
-    target.write_text("user edits")
+    target.write_text("user edits", encoding="utf-8")
     assert bridge.report(tmp_path, discovery) == "local-edits"
-    assert target.read_text() == "user edits"
+    assert target.read_text(encoding="utf-8") == "user edits"
