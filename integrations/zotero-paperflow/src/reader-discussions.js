@@ -46,7 +46,7 @@ function sidebarPacket(turn, source, previous, hold = () => {}) {
   // In that representation require both the site's native URL and its display name.
   if (turn.api !== "Zotero GPT Connector" &&
       !(turn.api === "https://api.openai.com/v1/chat/completions" && turn.model.toLowerCase() === provider.replace("-web", ""))) return null;
-  const section = readerSection(turn.question, previous);
+  let question = turn.question, section = readerSection(question, previous);
   const identity = {
     paper_uid: source.snapshot.paper_uid, source_version: source.sourceVersion || source.snapshot.paper_arxiv_version,
     pdf_sha256: source.sha256, provider, producer: "gpt-pro",
@@ -54,6 +54,22 @@ function sidebarPacket(turn, source, previous, hold = () => {}) {
   // A prompted structured reply already carries its own identity and section.
   // Only accept it if the independent Reader evidence agrees.
   const structured = structuredReaderReply(turn.answer);
+  if (/^# PaperFlow Reader (?:follow-up|comparison) v1\r?\n/.test(question)) {
+    // A follow-up is never a replacement analysis. Keep the question, not
+    // the prompt wrapper, identity metadata or old-PDF excerpts.
+    const [, header, subject] = question.split(/\r?\n/);
+    let requested;
+    try { requested = JSON.parse(header); } catch (_) {}
+    if (provider !== "chatgpt-web" || requested?.paper_uid !== identity.paper_uid ||
+        requested.source_version !== identity.source_version || requested.pdf_sha256 !== identity.pdf_sha256 ||
+        !["method", "experiments", "results", "limitations"].includes(requested.section) || !subject ||
+        structured && structured.protocol !== "paperflow.discussion.v1") {
+      hold("补充回复未能与本版问题匹配，请核对原对话。");
+      return null;
+    }
+    question = subject;
+    section = requested.section;
+  }
   const initial = turn.question.includes("Fixed envelope fields:") ||
     turn.question.includes("# ReadPaper web exchange instructions v");
   if (structured === heldReaderReply || (initial && structured?.protocol !== "paperflow.web-analysis.v1")) {
@@ -68,7 +84,7 @@ function sidebarPacket(turn, source, previous, hold = () => {}) {
     return structured;
   }
   return { ...identity, protocol: "paperflow.discussion.v1", section, model: turn.model,
-    discussed_at: new Date(turn.time).toISOString(), question: turn.question, answer: turn.answer };
+    discussed_at: new Date(turn.time).toISOString(), question, answer: turn.answer };
 }
 
 // A placeholder may not have received its provider metadata yet.
@@ -212,11 +228,15 @@ class PaperFlowReaderDiscussions {
     });
     if (held) return heldReaderReply;
     if (!packet) return;
-    const waiting = this.pendingRoute?.(packet.paper_uid);
+    const waiting = this.pendingRoute?.(packet.paper_uid, packet, at("asked"));
     if (waiting && waiting.uid === packet.paper_uid && at("asked") >= waiting.since &&
         (waiting.questionHash
           ? waiting.questionHash === await globalThis.PaperFlowMacReaderRouter.questionHash(at("question"))
           : waiting.question === at("question").trim())) {
+      if (waiting.detached) {
+        report(Error("这条旧对话已断开，请在 GPT Pro 历史中手动核对。"));
+        return heldReaderReply;
+      }
       if (packet.provider !== "chatgpt-web") {
         report(Error("本轮选择了 ChatGPT，其他服务的回复保留在 GPT Pro 中。"));
         return;

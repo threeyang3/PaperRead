@@ -144,8 +144,12 @@ async function main() {
   await resumed.flow.navigate({ ...target, page: 1 }, true);
   assert.deepEqual(resumed.log.at(-1), { id: 42, location: { pageIndex: 0 } });
   await assert.rejects(resumed.flow.navigate({ ...target, page: 11 }, true), /页码/);
+  resumed.state.reading_status.review.supplements = [];
+  resumed.state.reading_status.review.coverage = [{ pages: [1] }];
+  await resumed.flow.navigate({ ...target, page: 1 }, true);
+  assert.deepEqual(resumed.log.at(-1), { id: 42, location: { pageIndex: 0 } });
   await resumed.flow.navigate(target);
-  assert.equal(resumed.log.length, 3);
+  assert.equal(resumed.log.length, 4);
   await resumed.flow.start({ ...target, reanalyze: true });
   await resumed.run();
   assert.equal(resumed.job().status, "waiting");
@@ -234,6 +238,8 @@ async function main() {
   await returningToPaper();
   await revokedMode();
   await manualReceipt();
+  await manualAfterTabClosed();
+  await versionConversations();
   console.log("PaperFlow Zotero full-reading workflow tests passed");
 }
 
@@ -417,6 +423,183 @@ async function manualReceipt() {
   await assert.rejects(switched.flow.manualSaved(receipt), /映射/);
   assert.equal(switched.job().status, "waiting");
   assert.equal(switched.log.length, 1);
+}
+
+const v1 = { uid, scope, sha256, sourceVersion: 1, libraryID: 1, vaultKey: "c".repeat(64) };
+const v2 = { ...v1, sourceVersion: 2, sha256: "d".repeat(64), scope: "library:1:attachment:FILE0002" };
+const home = "https://chatgpt.com/";
+
+async function manualAfterTabClosed() {
+  const receipt = { paper_uid: uid, provider, producer: "gpt-pro", analysis_reused: false,
+    source_version: 1, pdf_sha256: sha256, web_result_sha256: "b".repeat(64) };
+  for (const duringInspection of [false, true]) {
+    const f = fixture();
+    f.router.paper = async () => v1;
+    f.flow.vaultKey = async () => v1.vaultKey;
+    let recover = false, release, started, inspections = 0;
+    const inspection = new Promise(resolve => { started = resolve; });
+    f.router.edge = async (action, _, destination) => {
+      if (action === "prepare") {
+        f.win.Meet.Connector.url = destination;
+        return { tab: "test-tab" };
+      }
+      if (action === "inspect") {
+        inspections++;
+        if (!f.log.length || recover) return { url: home, href: f.win.Meet.Connector.url };
+        if (duringInspection) return new Promise(resolve => { release = resolve; started(); });
+        throw Error("simulated closed tab");
+      }
+      assert.fail(action);
+    };
+    await f.flow.start(target);
+    const running = f.run();
+    if (duringInspection) await Promise.race([running, inspection]);
+    else {
+      await running;
+      await f.run(4000);
+      assert.equal(f.job().status, "review");
+    }
+    const request = f.router.pendingFor(uid, v1);
+    assert.ok(request?.questionHash);
+    assert.equal(request.jobId, f.job().id);
+    assert.ok(!JSON.stringify(request).includes("Fixed envelope"));
+    assert.equal(f.router.releaseReading({ ...f.job(), id: f.job().id + 1 }, v1.vaultKey), false);
+    assert.equal(f.router.releaseReading(f.job(), "other-vault"), false);
+    assert.equal(f.router.releaseReading({ ...f.job(), attachmentKey: "FILE0002" }, v1.vaultKey), false);
+    assert.equal(await f.flow.manualSaved(receipt), false);
+    assert.equal(f.router.status(f.win, v1).pending, true);
+    await assert.rejects(f.router.setConversation(v1, "reset"), /尚未确认/);
+    f.saved();
+    assert.equal(await f.flow.manualSaved(receipt), true);
+    if (release) release({ url });
+    await running;
+    assert.equal(f.job().status, "done");
+    assert.equal(f.router.pendingFor(uid, v1), null, "a stale inspection must not revive an archived request");
+    const last = inspections;
+    recover = true;
+    await f.flow.navigate(target);
+    assert.equal(inspections, last + 1, "resuming cannot require a stale tab");
+    assert.equal(f.log.filter(entry => entry.submitted).length, 1);
+    const question = { uid, scope, question: "an unrelated follow-up", since: f.job().sentAt };
+    f.router.savePending(question);
+    assert.equal(f.router.releaseReading(f.job(), v1.vaultKey), false);
+    assert.equal(f.router.pendingFor(uid), question);
+  }
+}
+
+async function versionConversations() {
+  const f = fixture();
+  const { router, win } = f;
+  let current = v1, selected = url, bindings = { [uid]: url }, visits = [], serial = 1;
+  const thread = () => home + "c/00000000-0000-0000-0000-" + String(++serial).padStart(12, "0");
+  router.bindings = () => bindings;
+  router.setBindings = next => { bindings = next; };
+  router.paper = async () => current;
+  router.history = async fn => fn({ execute: async (_, args) => {
+    if (!args.scope) return [];
+    const answer = { scope: current.scope, answered: true, model: "ChatGPT", url: selected };
+    return [{ getResultByName: key => answer[key] }];
+  } });
+  router.edge = async (action, source, destination) => {
+    if (action === "inspect") return { url: selected, href: win.Meet.Connector.url };
+    assert.equal(action, "prepare");
+    win.Meet.Connector.url = destination;
+    selected = destination.split("#")[0];
+    visits.push(selected);
+    return { tab: "test-tab" };
+  };
+  const send = (comparison = false, override = null) => router.withReader(() =>
+    router.prepare(win, 42, "question", () => true, () => {
+      selected = override || (selected === home ? thread() : selected);
+      win.Meet.Connector.url = selected;
+    }), { comparison });
+  const status = () => router.status(win, current);
+  assert.ok(!router.status(win, null).matched);
+  assert.equal(status().connected, true);
+  assert.equal(status().bound, false, "legacy uid-only bindings cannot prove PDF ownership");
+  await send();
+  const original = selected;
+  assert.equal(visits.at(-1), home);
+  assert.ok(status().matched);
+  current = v2;
+  assert.equal(status().mode, "independent");
+  assert.ok(!status().bound);
+  await send();
+  const own = selected;
+  assert.notEqual(own, original);
+  assert.equal(visits.at(-1), home);
+  await send();
+  assert.equal(visits.at(-1), own);
+  await send(true);
+  const comparison = selected;
+  assert.equal(visits.at(-1), home);
+  assert.ok(status().bound && !status().matched);
+  assert.ok(status().comparisonBound && status().comparisonMatched);
+  await send(true);
+  assert.equal(visits.at(-1), comparison);
+  await send();
+  assert.equal(visits.at(-1), own);
+  for (const patch of [{ vaultKey: "another" }, { libraryID: 2 }, { uid: "another" },
+    { sourceVersion: 2 }, { sha256: current.sha256 }]) {
+    await assert.rejects(router.setConversation(v2, "previous", { ...v1, ...patch }), /不符/);
+  }
+  await router.setConversation(v2, "previous", v1);
+  assert.equal(status().mode, "previous");
+  await send();
+  assert.equal(visits.at(-1), original);
+  await send(true);
+  assert.equal(visits.at(-1), comparison);
+  await router.setConversation(v2, "independent");
+  await send();
+  assert.equal(visits.at(-1), own);
+  current = v1;
+  await send();
+  assert.equal(visits.at(-1), original);
+  for (const patch of [{ vaultKey: "another" }, { libraryID: 2 }, { sourceVersion: 3 }, { sha256: v2.sha256 }]) {
+    current = { ...v1, ...patch };
+    assert.equal(status().bound, false);
+  }
+  current = v2;
+  await router.setConversation(current, "reset");
+  assert.equal(status().bound, false);
+  await assert.rejects(send(false, original), /关联/);
+  assert.ok(status().pending);
+  const held = router.pendingFor(uid, v2);
+  assert.equal(router.pendingTurn(uid, { pdf_sha256: v1.sha256, source_version: 1 }, held.since), null);
+  assert.equal(router.pendingTurn(uid, { pdf_sha256: v2.sha256, source_version: 2 }, held.since), held);
+  await assert.rejects(router.setConversation(v2, "independent"), /尚未确认/);
+  current = v1;
+  await send();
+  assert.equal(visits.at(-1), original);
+  assert.equal(router.pendingFor(uid, v2), held);
+  await router.setConversation(v2, "reset");
+  const packet = { pdf_sha256: v2.sha256, source_version: 2 };
+  const detached = router.pendingTurn(uid, packet, held.since);
+  assert.ok(detached.detached && detached.questionHash);
+  assert.equal(detached.question, undefined);
+  assert.equal(detached.tab, undefined);
+  assert.equal(router.pendingTurn(uid, packet, detached.detachedAt + 1), null);
+  assert.equal(router.pendingFor(uid, v2), null);
+  assert.equal(router.status(win, v2).comparisonBound, true);
+  current = v2;
+  await send();
+  const recovered = selected;
+  assert.notEqual(recovered, original);
+  assert.equal(visits.at(-1), home);
+  await router.setConversation(current, "reset-comparison");
+  assert.equal(status().comparisonBound, false);
+  await assert.rejects(send(true, original), /关联/);
+  assert.ok(status().comparisonPending && !status().pending);
+  await router.setConversation(current, "reset-comparison");
+  assert.ok(!status().comparisonPending);
+  await send();
+  assert.equal(visits.at(-1), recovered);
+  current = v1;
+  await send();
+  const statuses = router.status(win, v1);
+  assert.ok(statuses.bound && statuses.matched && !statuses.pending);
+  win.Meet.Connector.time -= 100;
+  assert.ok(!status().connected && !status().matched);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -11,6 +11,13 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from paperflow.ai.citation_coverage import CitationCoverage, project_coverage
+from paperflow.ai.measurement_context import (
+    Measurement,
+    PageMeasurements,
+    measurement_label,
+    measurements,
+)
 from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json
 
@@ -60,7 +67,9 @@ _MESSAGES = {
     "ambiguous": "同一句中的多处引文无法逐项对应，请为每个数值、图表或公式单独标注页码。",
     "visual": "分析中有尚未确认的图表或公式，请对照原始版面。",
     "number": "实验数值 {value} 缺少页码，或与所引页的数值和单位未能匹配。",
-    "later_pages": "未引用 PDF 后半部分，请检查结果、局限和附录是否有遗漏。",
+    "attribution": "数值 {value} 在所引页出现，但对应的方法或指标与原文不符。",
+    "attribution_unclear": "数值 {value} 在所引页出现，但归属待核。请对照方法、实验条件和指标列。",
+    "later_pages": "未在 PDF 后半部分定位到可核对的引用，请检查结果、局限和附录是否有遗漏。",
     "no_anchor": "只定位到页码，未找到可对照的图表编号或实验数字。",
 }
 _UNVERIFIED = {
@@ -71,10 +80,11 @@ _UNVERIFIED = {
     "no_anchor",
     "no_pages",
     "ambiguous",
+    "attribution_unclear",
     "visual",
 }
 _MAX_PAGES = 300
-_REVIEW_VERSION = 2
+_REVIEW_VERSION = 3
 _SUPPLEMENT_VERSION = "paperflow-visual-followup-v1"
 _MAX_SUPPLEMENTS = 6
 _MAX_EXTRA_ISSUES = 8
@@ -91,22 +101,25 @@ def _label(match: re.Match[str]) -> _Token:
     return "equation", match[2].upper()
 
 
-def _tokens(line: str, *, claims: bool) -> set[_Token]:
-    """Compare numbers as whole tokens, retaining signs and common units."""
-    tokens = {_label(match) for match in _LABEL.finditer(line)}
-    line = _LABEL.sub(" ", _PAGE.sub(" ", line)).replace(r"\%", "%")
+def _numbers(line: str, claims: bool) -> Iterator[tuple[int, int, str, str]]:
     for match in _NUMBER.finditer(line):
         number, unit = match.groups()
         if claims and not (
             unit
             or "." in number
             or line[max(0, match.start() - 12) : match.start()].rstrip().endswith("|")
+            or measurement_label(line[max(0, match.start() - 16) : match.start()])
         ):
             continue
         if "." in number:
             number = number.rstrip("0").rstrip(".")
-        tokens.add(("number", number.lstrip("+").replace("−", "-") + (unit or "").lower()))
-    return tokens
+        suffix = (unit or "").lower()
+        yield match.start(), match.end(), number.lstrip("+").replace("−", "-") + suffix, suffix
+
+
+def _values(line: str, *, claims: bool) -> list[Measurement]:
+    line = _LABEL.sub(" ", _PAGE.sub(" ", line)).replace(r"\%", "%")
+    return list(measurements(line, _numbers(line, claims)))
 
 
 def _clauses(text: str) -> Iterator[tuple[str, bool]]:
@@ -164,13 +177,21 @@ def _check(pages: list[str], sections: dict[str, Any]) -> dict[str, Any]:
     mentioned: dict[_Token, int | None] = {}
     targets: dict[_Token, int | None] = {}
     sparse = set()
+    coverage = CitationCoverage()
+    by_page: dict[int, PageMeasurements] = {}
     for page, text in enumerate(pages, 1):
         text = unicodedata.normalize("NFKC", text)
         if len(re.sub(r"\W", "", text)) < 10 or text.count("\ufffd") > len(text) // 20:
             sparse.add(page)
-        for token in _tokens(text, claims=False):
-            locations[token].add(page)
+        text = coverage.body(page, text)
+        by_page[page] = PageMeasurements()
+        for match in _LABEL.finditer(text):
+            locations[_label(match)].add(page)
         for line in text.splitlines():
+            values = _values(line, claims=False)
+            by_page[page].add(line, values)
+            for measurement in values:
+                locations[("number", measurement.value)].add(page)
             heading = _LABEL.match(line.lstrip())
             if heading:
                 headings.setdefault(_label(heading), page)
@@ -184,7 +205,7 @@ def _check(pages: list[str], sections: dict[str, Any]) -> dict[str, Any]:
     if len(sparse) == count:
         problems["unreadable"] = (1 if count else None, "")
 
-    anchors = 0
+    anchors: set[int] = set()
     for key, value in sections.items():
         text = "\n".join(value) if isinstance(value, list) else value
         if not isinstance(text, str):
@@ -205,8 +226,14 @@ def _check(pages: list[str], sections: dict[str, Any]) -> dict[str, Any]:
                     continue
                 refs.update(range(first, last + 1))
             cited.update(refs)
-            tokens = sorted(_tokens(line, claims=True))
+            visuals = sorted({_label(match) for match in _LABEL.finditer(line)})
+            tokens: list[tuple[str, str, Measurement | None]] = [
+                (*token, None) for token in visuals
+            ]
+            tokens.extend(("number", value.value, value) for value in _values(line, claims=True))
             uncertain = _VISUAL_UNCERTAIN.search(line)
+            located = coverage.quotations(line, refs) if refs and not ambiguous else set()
+            disputed = ambiguous or bool(uncertain)
             if (
                 uncertain
                 and re.search("图表|图像|原图|表格|公式", line)
@@ -214,11 +241,15 @@ def _check(pages: list[str], sections: dict[str, Any]) -> dict[str, Any]:
             ):
                 problems.setdefault("visual", (min(refs, default=None), ""))
             numeric_problem = False
-            for kind, label in tokens:
-                if kind == "number" and key not in ("results", "experiments", "summary"):
-                    continue
+            for kind, label, claim in tokens:
                 token = (kind, label)
                 found = locations.get(token, set())
+                if kind == "number" and key not in ("results", "experiments", "summary"):
+                    # Numerical clues in prose can ground a citation but are not
+                    # checked as reported experimental results.
+                    if not ambiguous:
+                        located.update(refs & found)
+                    continue
                 if key == "summary" and not refs and found and not ambiguous:
                     # A concise summary can rely on the detailed result's citation.
                     continue
@@ -235,30 +266,51 @@ def _check(pages: list[str], sections: dict[str, Any]) -> dict[str, Any]:
                 if ambiguous:
                     problems.setdefault("ambiguous", (None, ""))
                     continue
-                if matched:
-                    anchors += 1
+                issue = kind if not matched else ""
+                if claim and matched:
+                    outcomes = {by_page[p].check(claim) for p in matched}
+                    if len(outcomes) > 1:
+                        issue = "attribution_unclear"
+                    else:
+                        issue = outcomes.pop()
+                if not issue:
+                    located.update(matched)
                 else:
+                    disputed = True
                     # Offer a real candidate page, never a broken link to an invented page.
-                    first_issue = problems.setdefault(kind, (page_hint, label))
+                    first_issue = problems.setdefault(issue, (page_hint, label))
                     if first_issue != (page_hint, label) and len(extra) < _MAX_EXTRA_ISSUES:
-                        detail = (kind, page_hint, label)
+                        detail = (issue, page_hint, label)
                         if detail not in extra:
                             extra.append(detail)
                     numeric_problem |= kind == "number"
             if numeric_problem:
-                for table in tokens:
+                for table in visuals:
                     if table[0] == "table":
                         targets.setdefault(table, mentioned[table])
+            located -= sparse
+            if not disputed:
+                anchors.update(located)
+            coverage.observe(key, line, refs, located, disputed)
     if cited & sparse:
         problems["unreadable"] = (min(cited & sparse), "")
     if not cited:
         problems["no_pages"] = (None, "")
-    elif count > 1 and max(cited) <= count // 2:
+    elif count > 1 and max(anchors, default=0) <= count // 2:
         problems["later_pages"] = (count // 2 + 1, "")
     if (
         cited
         and not anchors
-        and not {"figure", "table", "equation", "number", "ambiguous"} & problems.keys()
+        and not {
+            "figure",
+            "table",
+            "equation",
+            "number",
+            "ambiguous",
+            "attribution",
+            "attribution_unclear",
+        }
+        & problems.keys()
     ):
         problems["no_anchor"] = (None, "")
     if {"text_only", "ocr", "unreadable"} & problems.keys() or (
@@ -274,6 +326,14 @@ def _check(pages: list[str], sections: dict[str, Any]) -> dict[str, Any]:
         "problems": problems,
         "extra": extra,
         "targets": _targets(targets),
+        "coverage": coverage.report(
+            {
+                headings.get(token, min(pp))
+                for token, pp in locations.items()
+                if token[0] == "figure"
+            },
+            unavailable=len(sparse) == count,
+        ),
     }
 
 
@@ -333,6 +393,8 @@ def save_review(root: Path, record: dict[str, Any], pdf: Path) -> None:
     except Exception:
         # Parser failures cannot invalidate an otherwise valid archived reply.
         report = {"page_count": 0, "pages": [], "problems": {"unreadable": (None, "")}}
+    if "coverage" not in report:
+        report["coverage"] = CitationCoverage().report(set(), unavailable=True)
     atomic_json(path, {"identity": identity, "review_version": _REVIEW_VERSION, **report})
 
 
@@ -369,7 +431,7 @@ def load_review(
             return None
         version = data.get("review_version", 1)
         if type(version) is not int or (
-            version != _REVIEW_VERSION and (require_current or version != 1)
+            version != _REVIEW_VERSION and (require_current or version not in (1, 2))
         ):
             return None
         count, pages, problems = data["page_count"], data["pages"], data["problems"]
@@ -384,13 +446,25 @@ def load_review(
             return None
         if not problems and not pages:
             return None
+        coverage = []
+        if version == _REVIEW_VERSION:
+            coverage = project_coverage(
+                data["coverage"],
+                count,
+                visual_gap=bool({"figure", "text_only", "visual", "ocr"} & problems.keys()),
+            )
         issues = []
         extra = data.get("extra", [])
         if not isinstance(extra, list) or len(extra) > _MAX_EXTRA_ISSUES:
             return None
         entries = list(problems.items())
         for code, page, value in extra:
-            if code not in problems or code not in (*_VISUALS, "number"):
+            if code not in problems or code not in (
+                *_VISUALS,
+                "number",
+                "attribution",
+                "attribution_unclear",
+            ):
                 return None
             entries.append((code, (page, value)))
         for code, (page, value) in entries:
@@ -432,6 +506,7 @@ def load_review(
         "issues": issues,
         "suggestion": suggestion,
         **({"supplements": supplements} if supplements else {}),
+        **({"coverage": coverage} if coverage else {}),
     }
 
 
@@ -448,12 +523,24 @@ def review_markdown(review: dict[str, Any], pdf: str, *, wiki: bool) -> str:
 
     if review["status"] == "matched":
         pages = "、".join(page_link(p) for p in review["pages"][:5])
-        return f"> **PDF 文字抽查相符** · {pages}。图像、指标含义和结论仍需读者判断。"
-    lines = ["> **PDF 证据待复核**"]
-    for issue in review["issues"]:
-        location = f" · {page_link(issue['page'])}" if issue["page"] else ""
-        lines.append(f"> - {issue['message']}{location}")
-    lines.append("> **建议追问**　请逐项对照原文，列出证据页码、实验条件和修正后的结论。")
+        lines = [f"> **PDF 文字抽查相符** · {pages}。图像、指标含义和结论仍需读者判断。"]
+    else:
+        lines = ["> **PDF 证据待复核**"]
+        for issue in review["issues"]:
+            location = f" · {page_link(issue['page'])}" if issue["page"] else ""
+            lines.append(f"> - {issue['message']}{location}")
+        lines.append("> **建议追问**　请逐项对照原文，列出证据页码、实验条件和修正后的结论。")
+    if review.get("coverage"):
+        count = f"共 {review['page_count']} 页" if review["page_count"] else "页数未知"
+        lines.append(
+            f"> **全文引用覆盖** · {count}。仅核对本机 PDF 与回复中的线索，无法判断模型读过哪些页。"
+        )
+        for row in review["coverage"]:
+            pages = "、".join(page_link(p) for p in row["pages"])
+            location = f" · {pages}" if pages else ""
+            lines.append(f"> - **{row['label']}**　{row['detail']}{location}")
+            if row["question"]:
+                lines.append(f">   - 补问　{row['question']}")
     if review.get("supplements"):
         lines.append("> **图表与公式补充提问**　以下页码为候选位置，可对照原件后选择提问。")
         for item in review["supplements"]:

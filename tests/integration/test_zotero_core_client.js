@@ -88,6 +88,12 @@ async function main() {
   assert.match(requests[16].url, /subscriptions\/inbox\/arxiv%3A2504\.16054$/);
   assert.match(requests[17].url, /subscriptions\/status$/);
   assert.match(requests[18].url, /subscriptions\/inbox\/decision$/);
+  await client.readingBoard(1, "ABCD1234", "HJKL5678");
+  assert.equal(requests.at(-1).url, "http://127.0.0.1:23140/zotero/reading-board?library_id=1&after=ABCD1234&selected=HJKL5678");
+  assert.equal(requests.at(-1).options.headers.Authorization, `Bearer ${token}`);
+  assert.equal(requests.at(-1).options.method, "GET");
+  assert.throws(() => client.readingBoard(0), /文库/);
+  assert.throws(() => client.readingBoard(1, "../?bad"), /条目/);
   await client.importCopiedReply("doi:10.0/paper", "copyable GPT Pro reply");
   assert.match(requests.at(-1).url, /web-result\/doi%3A10.0%2Fpaper$/);
   assert.equal(requests.at(-1).options.body, "copyable GPT Pro reply");

@@ -152,15 +152,44 @@ async function testCapacity() {
   resumed.enqueue(second);
   await resumed.tick();
   for (let i = 40; i < 294; i++) resumed.enqueue(input(i));
+  assert.ok(resumed.enqueue(input(294)).added, "cancelled history does not block an active slot");
   const saved = f.pref;
-  assert.throws(() => resumed.enqueue(input(294)), /队列已满/);
+  assert.throws(() => resumed.enqueue(input(295)), /队列已满/);
   assert.equal(f.pref, saved, "a full queue must not overwrite outstanding work");
   const full = f.open();
   assert.equal(full.snapshot().jobs.length, 256);
   assert.equal(full.enqueue({ ...paper, origin: "open" }).added, false, "a cancelled send stays protected");
   assert.ok(full.complete(second), "at capacity, a pending send can still be acknowledged");
-  assert.ok(full.enqueue(input(294)).added, "only the completed job may be discarded");
-  assert.equal(full.snapshot().jobs.filter(job => job.status === "queued").length, 255);
+  assert.ok(full.enqueue(input(295)).added, "only the completed job may be discarded");
+  assert.equal(full.snapshot().jobs.filter(job => job.status === "queued").length, 256);
+  assert.equal(full.snapshot().guards[0].sentAt, f.clock);
+  assert.equal(full.enqueue(paper).added, false);
+  full.cancel(full.snapshot().jobs[0].id);
+  assert.ok(full.enqueue(paper, { reanalyze: true }).added, "an explicit confirmed retry supersedes this guard only");
+  assert.ok(!f.open().snapshot().guards.some(row => row.uid === paper.uid));
+}
+
+async function testCancelledHistory() {
+  const input = i => ({ ...paper, uid: "queued-" + i, origin: "collect", attachmentKey: "attachment" + i });
+  for (const explicit of [false, true]) {
+    const f = fixture();
+    const q = f.open();
+    const ids = [q.waitForDownload(input(0)).job.id];
+    for (let i = 1; i < 256; i++) ids.push(q.enqueue(input(i)).job.id);
+    if (explicit) for (const id of ids) q.cancel(id);
+    else q.revokeAutomatic();
+    const restarted = f.open();
+    assert.equal(restarted.snapshot().jobs.length, 32);
+    assert.equal(restarted.snapshot().guards.length, explicit ? 224 : 0);
+    assert.ok(restarted.enqueue(input(256)).added);
+    assert.equal(restarted.waitForDownload(input(0)).added, !explicit);
+    assert.equal(restarted.enqueue(input(0)).added, !explicit);
+    assert.equal(restarted.enqueue(input(1)).added, !explicit);
+    if (explicit) {
+      assert.ok(restarted.enqueue({ ...input(1), origin: "manual" }).added);
+      assert.equal(f.open().enqueue(input(2)).added, false);
+    }
+  }
 }
 
 async function testAttachmentDiscovery() {
@@ -336,6 +365,7 @@ async function main() {
   await testBeforeSend();
   await testBackoffDoesNotBlock();
   await testCapacity();
+  await testCancelledHistory();
   await testAttachmentDiscovery();
   await testCancelledDownload();
   await testUncertainSend();

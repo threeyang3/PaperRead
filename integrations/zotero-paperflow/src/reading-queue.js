@@ -4,7 +4,7 @@
 (() => {
   const statuses = new Set(["downloading", "returning", "queued", "preparing", "retrying", "waiting", "review", "failed", "cancelled", "done"]);
   const providers = new Set(["chatgpt-web", "gemini-web", "deepseek-web"]);
-  const maxJobs = 256, maxCompleted = 32;
+  const maxJobs = 256, maxHistory = 32;
   const messages = {
     offline: "暂时无法连接，稍后会自动重试。",
     failed: "准备未完成，请核对论文、PDF 和网页连接后重试。",
@@ -60,11 +60,18 @@
       provider, sourceVersion, origin, baseline, requireCurrent };
   }
 
+  // Keep explicit opt-outs after their visible history row expires. These
+  // are never scheduled and have no retry ID, prompt, timestamps other than
+  // the send marker or details of the cancelled operation.
+  function guard({ uid, sha256, itemKey, libraryID, attachmentKey, origin, provider, sentAt }) {
+    return { uid, sha256, itemKey, libraryID, attachmentKey, origin, provider, sentAt, status: "cancelled" };
+  }
+
   function restore(raw) {
-    if (!raw) return { version: 1, paused: false, sequence: 0, jobs: [] };
-    const { version, paused, sequence, jobs } = JSON.parse(raw);
+    if (!raw) return { version: 1, paused: false, sequence: 0, jobs: [], guards: [] };
+    const { version, paused, sequence, jobs, guards = [] } = JSON.parse(raw);
     const invalid = () => { throw Error("精读队列状态无效，已停止自动发送。"); };
-    if (version !== 1 || typeof paused !== "boolean" || !natural(sequence) || !Array.isArray(jobs)) invalid();
+    if (version !== 1 || typeof paused !== "boolean" || !natural(sequence) || !Array.isArray(jobs) || !Array.isArray(guards)) invalid();
     const ids = new Set(), papers = new Set();
     const restored = jobs.map(saved => {
       const { id, status, reason, attempts, sentAt, nextAt, reanalyze } = saved;
@@ -90,7 +97,15 @@
         attempts, sentAt, nextAt };
     });
     if (restored.filter(awaiting).length > 1) invalid();
-    return { version, paused, sequence, jobs: restored };
+    const protectedJobs = guards.map(saved => {
+      const download = saved.sha256 === "";
+      const paper = identity(saved, download);
+      const key = paper.uid + "\0" + (download ? "file:" + paper.attachmentKey : paper.sha256);
+      if (papers.has(key) || !natural(saved.sentAt) || (saved.sentAt && download)) invalid();
+      papers.add(key);
+      return guard({ ...paper, sentAt: saved.sentAt });
+    });
+    return { version, paused, sequence, jobs: restored, guards: protectedJobs };
   }
 
   class PaperFlowReadingQueue {
@@ -108,22 +123,22 @@
     }
 
     snapshot() {
-      return { paused: this.state.paused, jobs: this.state.jobs.map(job => ({ ...job })) };
+      return { paused: this.state.paused, jobs: this.state.jobs.map(job => ({ ...job })),
+        guards: this.state.guards.map(entry => ({ ...entry })) };
     }
 
     _commit(changes) {
       if (this.closed || (this.read() ?? "") !== this.raw) throw Error("精读队列已关闭或变更，请重新读取。");
       const next = { ...this.state, ...changes };
-      // Core can verify an earlier success again. Never evict unfinished work
-      // or a cancellation that prevents another automatic submission.
-      const done = next.jobs.filter(job => job.status === "done");
-      const excess = Math.max(done.length - maxCompleted, next.jobs.length - maxJobs);
+      const history = next.jobs.filter(job => job.status === "done" || job.status === "cancelled");
+      const active = next.jobs.length - history.length;
+      if (active > maxJobs) throw Error("精读队列已满，请先完成已有任务再添加。");
+      const excess = history.length - Math.min(maxHistory, maxJobs - active);
       if (excess > 0) {
-        const expired = new Set(done.sort((a, b) => a.id - b.id).slice(0, excess));
+        const expired = new Set(history.sort((a, b) => a.id - b.id).slice(0, excess));
         next.jobs = next.jobs.filter(job => !expired.has(job));
-        if (changes.sequence && next.jobs.length > maxJobs) {
-          throw Error("精读队列已满，请先完成已有任务再添加。");
-        }
+        const stops = [...expired].filter(job => job.status === "cancelled" && !revoked(job));
+        next.guards = [...next.guards, ...stops.map(guard)];
       }
       const raw = JSON.stringify(next);
       if (this.write(raw) === false || this.read() !== raw) throw Error("精读队列未能保存，请检查 Zotero 偏好设置。");
@@ -145,7 +160,8 @@
 
     waitForDownload(input) {
       const paper = identity({ ...input, sha256: "" }, true);
-      const existing = this.state.jobs.find(job => sameFile(job, paper) && (!job.sha256 || !terminal(job)));
+      const existing = this.state.jobs.find(job => sameFile(job, paper) && (!job.sha256 || !terminal(job))) ||
+        this.state.guards.find(job => !job.sha256 && sameFile(job, paper));
       if (existing && !revoked(existing)) return { added: false, job: { ...existing } };
       const id = this.state.sequence + 1;
       const job = { ...paper, id, reanalyze: false, status: "downloading", reason: messages.downloading,
@@ -165,19 +181,22 @@
       if (typeof reanalyze !== "boolean" || (reanalyze && paper.origin !== "manual")) {
         throw Error("重新精读需要手动确认。");
       }
-      const download = this.state.jobs.find(job => !job.sha256 && sameFile(job, paper));
+      const download = this.state.jobs.find(job => !job.sha256 && sameFile(job, paper)) ||
+        this.state.guards.find(job => !job.sha256 && sameFile(job, paper));
       if (download && paper.origin !== "manual" && download.status === "cancelled" && !revoked(download))
         return { added: false, job: { ...download } };
-      const existing = this.state.jobs.find(job => samePaper(job, paper));
+      const existing = this.state.jobs.find(job => samePaper(job, paper)) ||
+        this.state.guards.find(job => job.sha256 && samePaper(job, paper));
       const cancelledBeforeSend = existing?.status === "cancelled" && !existing.sentAt &&
         (paper.origin === "manual" || revoked(existing));
       if (existing && !cancelledBeforeSend && (!reanalyze || !terminal(existing))) {
-        if (download) this._commit({ jobs: this.state.jobs.filter(job => job !== download) });
+        if (download?.id) this._commit({ jobs: this.state.jobs.filter(job => job !== download) });
         return { added: false, job: { ...existing } };
       }
       const id = download?.status === "downloading" ? download.id : this.state.sequence + 1;
       const job = { ...paper, id, reanalyze, status: "queued", reason: "", attempts: 0, nextAt: 0, sentAt: 0 };
       this._commit({ sequence: Math.max(id, this.state.sequence),
+        guards: this.state.guards.filter(entry => entry !== existing && entry !== download),
         jobs: [...this.state.jobs.filter(entry => entry !== existing && entry !== download), job] });
       return { added: true, job: { ...job } };
     }

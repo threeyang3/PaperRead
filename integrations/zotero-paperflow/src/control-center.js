@@ -72,6 +72,7 @@ class PaperFlowControlCenter {
 
   _activateTab(key) {
     if (key !== this.activeTab) this._cancelConfirmation();
+    if (key !== "board") this._board?.clear();
     this.activeTab = key;
     if (!this.root) return;
     for (const tab of this.root.querySelectorAll?.("[data-tab]") || []) {
@@ -83,6 +84,7 @@ class PaperFlowControlCenter {
       panel.hidden = panel.dataset.tabPanel !== key;
     }
     if (key === "queue") this.refreshQueue();
+    if (key === "board") this._board?.refresh();
   }
 
   async showAnalysis({ prepare = false, start = false } = {}) {
@@ -147,7 +149,7 @@ class PaperFlowControlCenter {
       target.uid === this._target().uid && target.provider === this._provider?.value);
   }
 
-  async _runReading(name, target) {
+  async _runReading(name, target, apply = null) {
     const root = this.root;
     if (!root || root.hidden || this._working?.()) return;
     if (this._hasManualRetry?.()) {
@@ -158,15 +160,31 @@ class PaperFlowControlCenter {
     const status = this.replyStatus;
     this._readingActions.disabled = true;
     try {
-      if (!await this._matches(target)) throw Error("条目或服务已切换，请核对后重试。");
+      const matches = async () => name === "inspectReading" && !target.itemKey
+        ? !this.reader?.itemKey : this._matches(target);
+      if (!await matches()) throw Error("条目或服务已切换，请核对后重试。");
       if (root !== this.root || root.hidden) return;
       status.textContent = "正在核对当前论文…";
-      const result = await this.actions[name](target);
-      if (!await this._matches(target) || root !== this.root || root.hidden) {
+      const result = apply ? await apply() : await this.actions[name](target);
+      if (!await matches() || root !== this.root || root.hidden) {
         status.textContent = "";
         return;
       }
-      if (name === "viewReading") {
+      if (name === "inspectReading" || name === "openReadingSidebar") {
+        this._renderChecks(result.items);
+      } else if (name === "planReadingAction") {
+        if (this.activeTab !== "analysis") return;
+        status.textContent = "";
+        const area = this._primary.confirmation;
+        const title = this._item?.getField?.("title") || target.uid;
+        this._confirm(this._window().document, area, "《" + title + "》 " + result.message, result.confirm,
+          () => this._runReading("applyReadingAction", target, result.apply));
+        area.scrollIntoView?.({ block: "nearest" });
+        return;
+      } else if (name === "applyReadingAction") {
+        this._progress.checks.hidden = true;
+        await this.refresh();
+      } else if (name === "viewReading") {
         if (!result?.content) throw Error("暂无可查看的精读正文。");
         const content = String(result.content);
         const header = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(content);
@@ -207,7 +225,8 @@ class PaperFlowControlCenter {
     const site = this._providerName(target.provider);
     const automatic = target.provider === "chatgpt-web" && this._queueState?.canSend === true &&
       typeof this.actions.startReading === "function";
-    const stopped = automatic && this._queueState.jobs?.some(job => job.status === "cancelled" &&
+    const stopped = automatic && [...(this._queueState.jobs || []), ...(this._queueState.guards || [])]
+      .some(job => job.status === "cancelled" &&
       job.sentAt && job.itemKey === target.itemKey && job.libraryID === target.libraryID);
     if (stopped) reanalyze = true;
     const scope = this._item?.getField?.("title") || target.uid || target.itemKey;
@@ -270,6 +289,31 @@ class PaperFlowControlCenter {
     });
   }
 
+  _renderChecks(items) {
+    const area = this._progress.checks, doc = this._window().document;
+    area.textContent = "";
+    const info = this._html(doc, "small");
+    info.textContent = "本次连接检查 · 可随时重新检查，不会发送论文";
+    area.appendChild(info);
+    for (const { label, ok, detail } of items) {
+      const line = this._html(doc, "div");
+      line.className = ok ? "is-ready" : "is-waiting";
+      const name = this._html(doc, "strong"), text = this._html(doc, "span");
+      name.textContent = (ok ? "✓ " : "· ") + label;
+      text.textContent = detail;
+      line.append(name, text);
+      area.appendChild(line);
+    }
+    area.hidden = false;
+    area.scrollIntoView?.({ block: "nearest" });
+  }
+
+  _planButton(doc, label, target) {
+    const paper = this.reader.state?.paper;
+    const pinned = { ...target, sha256: paper?.system_content_hash, sourceVersion: paper?.paper_arxiv_version };
+    return this._button(doc, label, () => this._runReading("planReadingAction", pinned));
+  }
+
   _renderComparison(comparison) {
     const area = this._progress.comparison;
     area.textContent = "";
@@ -281,6 +325,11 @@ class PaperFlowControlCenter {
     summary.textContent = "版本变化 · v" + comparison.previous_version + " → v" + comparison.source_version;
     details.appendChild(summary);
     const target = this._target();
+    if (this.actions.planReadingAction && target.provider === "chatgpt-web") {
+      const sha256 = comparison.pdf_sha256;
+      for (const [kind, label] of [["independent", "本版独立会话"], ["previous", "沿用上一版会话"],
+        ["comparison", "单独对比两版…"], ["reset-comparison", "断开对比会话…"]]) details.appendChild(this._planButton(doc, label, { ...target, sha256, kind }));
+    }
     if (comparison.previous_note_path && this.actions.openObsidian)
       details.appendChild(this._button(doc, "在 Obsidian 查看上一版", () =>
         this._runReading("openObsidian", { ...target, previous: true })));
@@ -524,6 +573,7 @@ class PaperFlowControlCenter {
   _hide() {
     if (this.root) this.root.hidden = true;
     this._cancelConfirmation();
+    this._board?.clear();
     this._queueToken = null;
     this._clearPreview();
     this._window()?.clearInterval?.(this._watchTimer);
@@ -547,6 +597,7 @@ class PaperFlowControlCenter {
         if (this.activeTab === "queue" && !this._queueBusy) await this.refreshQueue();
         // Poll Core only for a selection change or a job awaiting a receipt.
         if (key !== this.reader.itemKey || item?.id !== this._item?.id ||
+            this._target().attachmentID !== this._progress?.attachmentID ||
             item?.libraryID !== this._item?.libraryID || (++ticks % 6 === 0 &&
             (info?.publication_pending || info?.analysis_status === "running" ||
              (key && this.reader.state?.linked === false)))) await this.refresh();
@@ -595,12 +646,19 @@ class PaperFlowControlCenter {
       this._primary.view.className = completed ? "is-primary" : "";
       this._primary.follow.hidden = !available || !this.actions.continueReading;
       this._primary.reanalyze.hidden = !completed || Boolean(candidate);
+      const target = this._target();
+      const sha256 = this.reader.state?.paper?.system_content_hash;
       if (fields.itemKey !== this.reader.itemKey || fields.uid !== info.uid ||
+          fields.attachmentID !== target.attachmentID || fields.sha256 !== sha256 ||
           fields.libraryID !== this._item?.libraryID) {
         if (this._confirmation === this._primary.confirmation) this._cancelConfirmation();
+        fields.checks.hidden = true;
         this._clearPreview();
       }
+      fields.attachmentID = target.attachmentID;
+      fields.sha256 = sha256;
       fields.uid = info.uid;
+      this._primary.reset.hidden = !info.uid || !sha256 || !this.actions.planReadingAction || target.provider !== "chatgpt-web";
       fields.libraryID = this._item?.libraryID;
       this._renderReview(info.uid && state?.review);
       this._renderComparison(info.uid && state?.version_comparison);
@@ -644,6 +702,37 @@ class PaperFlowControlCenter {
       }
       area.appendChild(row);
     }
+    if (review.coverage?.length) {
+      const coverage = this._html(doc, "details"), summary = this._html(doc, "summary");
+      summary.textContent = "全文引用覆盖 · 共 " + review.page_count + " 页";
+      const help = this._html(doc, "div");
+      help.textContent = "仅反映回复中能定位的证据。无法据此判断网页收到或模型读完了多少页。";
+      coverage.append(summary, help);
+      for (const [index, entry] of review.coverage.entries()) {
+        const row = this._html(doc, "div"), desc = this._html(doc, "strong");
+        row.className = "paperflow-evidence";
+        desc.textContent = entry.label + " · " + entry.detail;
+        row.appendChild(desc);
+        const target = { ...this._target(), kind: "coverage", index, question: entry.question,
+          result: this.reader.state?.paper?.web_result_sha256 };
+        for (const page of (entry.pages || []).slice(0, 4)) {
+          if (this.actions.openReviewPage && Number.isInteger(page) && page > 0 && page <= review.page_count)
+            row.appendChild(this._button(doc, "第 " + page + " 页", () =>
+              this._runReading("openReviewPage", { ...target, page })));
+        }
+        if (entry.question) {
+          const text = this._html(doc, "div");
+          text.textContent = entry.question;
+          row.appendChild(text);
+          if (this.actions.copySupplement) row.appendChild(this._button(doc, "复制核对问题", () =>
+            this._runReading("copySupplement", target)));
+          if (this.actions.planReadingAction && target.provider === "chatgpt-web")
+            row.appendChild(this._planButton(doc, "补充精读…", target));
+        }
+        coverage.appendChild(row);
+      }
+      area.appendChild(coverage);
+    }
     if (review.supplements?.length) {
       const details = this._html(doc, "details");
       const summary = this._html(doc, "summary");
@@ -658,12 +747,14 @@ class PaperFlowControlCenter {
         question.textContent = entry.question;
         row.append(heading, question);
         const { page } = entry;
-        const target = { ...this._target(), index, page, question: entry.question,
+        const target = { ...this._target(), kind: "visual", index, page, question: entry.question,
           result: this.reader.state?.paper?.web_result_sha256 };
         if (this.actions.openReviewPage && Number.isInteger(page) && page > 0 && page <= review.page_count)
           row.appendChild(this._button(doc, "对照第 " + page + " 页", () => this._runReading("openReviewPage", target)));
         if (this.actions.copySupplement) row.appendChild(this._button(doc, "复制补充问题", () =>
           this._runReading("copySupplement", target)));
+        if (this.actions.planReadingAction && target.provider === "chatgpt-web")
+          row.appendChild(this._planButton(doc, "核对图表与公式…", target));
         details.appendChild(row);
       }
       area.appendChild(details);
@@ -685,6 +776,7 @@ class PaperFlowControlCenter {
     this._dismissGuide();
     if (this.root && this.root.isConnected) {
       this.root.hidden = false;
+      if (this.activeTab === "board") this._board?.refresh();
       this._watchSelection(win);
       this.refresh();
       return true;
@@ -708,7 +800,7 @@ class PaperFlowControlCenter {
         .paperflow-control-center[data-core="offline"] .paperflow-core-badge::before{background:#e35d6a}
         .paperflow-control-close{appearance:none;width:30px;height:30px;border:1px solid var(--pf-line);border-radius:8px;background:transparent;color:inherit;font-size:18px;line-height:1;cursor:pointer}
         .paperflow-control-close:hover{background:color-mix(in srgb,currentColor 8%,transparent)}
-        .paperflow-control-tabs{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:2px;padding:9px 12px 0;border-bottom:1px solid var(--pf-line);margin:0}
+        .paperflow-control-tabs{overflow-x:auto;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:2px;padding:9px 12px 0;border-bottom:1px solid var(--pf-line);margin:0}
         .paperflow-control-tab{appearance:none;border:0;border-bottom:2px solid transparent;background:transparent;color:inherit;padding:9px 4px 10px;white-space:nowrap;cursor:pointer;font:inherit;font-size:11px;opacity:.58}
         .paperflow-control-tab:hover{opacity:.9}
         .paperflow-control-tab.is-active{font-weight:750;opacity:1;border-bottom-color:var(--pf-accent)}
@@ -735,7 +827,11 @@ class PaperFlowControlCenter {
         .paperflow-steps li[aria-current=step]{border-color:var(--pf-accent);font-weight:700;opacity:1}
         .paperflow-evidence{border-top:1px solid var(--pf-line);line-height:1.65;font-size:12px;padding:9px 0;overflow-wrap:anywhere;user-select:text;color:var(--material-text-color,CanvasText);font-weight:normal}
         .paperflow-evidence div{margin:5px 0}
-        .paperflow-confirm{margin-top:8px;padding:10px;border-left:3px solid var(--pf-accent);background:color-mix(in srgb,var(--pf-accent) 8%,transparent);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+        .paperflow-checks{margin:8px 0;font-size:12px;line-height:1.6}
+        .paperflow-checks div{padding:5px 0;display:grid;grid-template-columns:9em 1fr;gap:8px;border-bottom:1px solid var(--pf-line);overflow-wrap:anywhere}
+        .paperflow-checks .is-ready strong{color:light-dark(#106b48,#78dbb0)}
+        .paperflow-checks .is-waiting strong{color:light-dark(#884208,#ffba77)}
+        .paperflow-confirm{white-space:pre-wrap;margin-top:8px;padding:10px;border-left:3px solid var(--pf-accent);background:color-mix(in srgb,var(--pf-accent) 8%,transparent);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
         .paperflow-preview pre{max-height:38vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:menu;font-size:13px;line-height:1.75;user-select:text}
         .paperflow-control-content summary{cursor:pointer;font-size:12px;font-weight:650;margin:8px 0}
         .paperflow-progress-title{font-size:14px;font-weight:650;line-height:1.45;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
@@ -787,9 +883,12 @@ class PaperFlowControlCenter {
     const content = this._html(doc, "div");
     content.className = "paperflow-control-content";
     const panels = new Map();
+    const Board = this.actions.readingBoard?.();
     const activate = (key) => this._activateTab(key);
     for (const [key, label] of [[
       "analysis", "分析"
+    ], [
+      "board", "工作台"
     ], [
       "queue", "队列"
     ], [
@@ -803,10 +902,16 @@ class PaperFlowControlCenter {
     ], [
       "advanced", "更多"
     ]]) {
+      if (key === "board" && !Board) continue;
       if (key === "queue" && !this.actions.readingQueue) continue;
       tabs.appendChild(this._tab(doc, key, label, activate));
       panels.set(key, this._panel(doc, key));
     }
+    if (Board) this._board = new Board(this.Zotero, {
+      clientProvider: this.clientProvider, queue: this.actions.readingQueue, identity: this.actions.readingIdentity,
+      selection: () => this.reader?.selectedItem(),
+      onSelected: async () => { this._activateTab("analysis"); await this.refresh(); },
+    }).mount(panels.get("board"));
     const readerCard = this._html(doc, "section");
     readerCard.className = "paperflow-control-card paperflow-reading-workspace";
     const readerTitle = this._html(doc, "h3");
@@ -863,6 +968,10 @@ class PaperFlowControlCenter {
     progress.review = this._html(doc, "div");
     progress.review.className = "paperflow-progress-hint";
     progress.comparison = this._html(doc, "div");
+    progress.checks = this._html(doc, "div");
+    progress.checks.className = "paperflow-checks";
+    progress.checks.hidden = true;
+    progress.checks.setAttribute("aria-live", "polite");
     progress.steps = this._html(doc, "div");
     overview.append(progress.title, grid, progress.steps, progress.automatic, progress.comparison,
       progress.review, progress.publication);
@@ -949,6 +1058,9 @@ class PaperFlowControlCenter {
       }
     };
     const primary = this._primary = {
+      reset: this._button(doc, "重新关联本篇…", () => this._runReading("planReadingAction",
+        { ...this._target(), sha256: this.reader.state?.paper?.system_content_hash,
+          sourceVersion: this.reader.state?.paper?.paper_arxiv_version, kind: "reset" })),
       upgrade: this._button(doc, "核对新版", () => this._askVersionChange()),
       start: this._button(doc, "立即精读", () => this._askReading(false)),
       view: this._button(doc, "查看精读", () => this._runReading("viewReading", this._target())),
@@ -956,7 +1068,7 @@ class PaperFlowControlCenter {
       reanalyze: this._button(doc, "重新分析", () => this._askReading(true)),
       confirmation: this._html(doc, "div"),
     };
-    primary.upgrade.hidden = primary.view.hidden = primary.follow.hidden = primary.reanalyze.hidden = primary.confirmation.hidden = true;
+    primary.reset.hidden = primary.upgrade.hidden = primary.view.hidden = primary.follow.hidden = primary.reanalyze.hidden = primary.confirmation.hidden = true;
     primary.confirmation.className = "paperflow-confirm";
     const preview = this._preview = {
       box: this._html(doc, "details"), title: this._html(doc, "summary"), body: this._html(doc, "pre"),
@@ -978,7 +1090,11 @@ class PaperFlowControlCenter {
       this._card(doc, "论文精读", "核对当前论文与 GPT Pro 网页服务。发送前会再次确认。", [
         provider, primary.start, primary.upgrade, primary.view, primary.follow, primary.reanalyze,
         this._button(doc, "刷新分析状态", () => this.refresh()),
-        primary.confirmation, replyStatus, retryReply, dismissReply, preview.box,
+        ...(this.actions.inspectReading ? [this._button(doc, "连接自检", () =>
+          this._runReading("inspectReading", this._target()))] : []),
+        ...(this.actions.openReadingSidebar ? [this._button(doc, "打开 GPT 侧栏", () =>
+          this._runReading("openReadingSidebar", this._target()))] : []),
+        primary.reset, progress.checks, primary.confirmation, replyStatus, retryReply, dismissReply, preview.box,
       ]),
       this._card(doc, "手动复制与导入", "在 GPT Pro 选择「PDF 全文」或手动附上 PDF，再粘贴提示词并发送。回复未自动归档时，复制完整 JSON 手动保存。", [
         prepare, saveReply,
@@ -1087,7 +1203,7 @@ class PaperFlowControlCenter {
     this.replyStatus = null;
     this._progress = this._prepare = this._working = this._hasManualRetry = null;
     this._queue = this._queueState = this._primary = this._provider = this._preview = this._item = null;
-    this._readingActions = null;
+    this._readingActions = this._board = null;
     this.jobStatus = null;
   }
 }

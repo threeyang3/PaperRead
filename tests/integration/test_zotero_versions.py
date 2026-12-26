@@ -298,3 +298,24 @@ def test_upgrade_can_retry_after_failed_publication(
     assert (tmp_path / staged["path"]).read_bytes() == pdf2
     assert core.confirm_version(_request(pdf1, pdf2))["status"] == "upgraded"
     assert validate_all(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "status"),
+    [
+        ("Success 8 12", "Success 81 2", "changed"),
+        ("Success 8 12", "Success   8    12", "same"),
+        ("The model accuracy reached 91%.", "The model latency reached 10 ms.", "unverified"),
+        ("Our accuracy on dataset X is 80%.", "Our recall on dataset X is 90%.", "unverified"),
+        ("分类准确率达到 80%。", "平均时延达到 30 ms。", "unverified"),
+    ],
+)
+def test_version_excerpts_preserve_numeric_boundaries_and_require_shared_context(
+    before: str, after: str, status: str
+):
+    from paperflow.revisions import _sample
+
+    sample = _sample("results", {"results": [(4, before)]}, {"results": [(5, after)]})
+    assert sample["status"] == status
+    assert sample["before_page"] == 4 and sample["after_page"] == 5
+    assert sample["before"] == before and sample["after"] == " ".join(after.split())

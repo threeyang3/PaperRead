@@ -307,6 +307,16 @@ class PaperFlowCoreClient {
     return this._request("GET", `/zotero/items/${encodeURIComponent(String(itemKey || ""))}/workspace`);
   }
 
+  readingBoard(libraryID, after = "", selected = "") {
+    if (!Number.isSafeInteger(libraryID) || libraryID <= 0 ||
+        [after, selected].some(key => typeof key !== "string" || (key && !/^[A-Z0-9]{8}$/.test(key)))) {
+      throw Error("阅读工作台缺少有效的文库或条目标识。");
+    }
+    const cursor = after ? "&after=" + after : "";
+    const focus = selected ? "&selected=" + selected : "";
+    return this._request("GET", "/zotero/reading-board?library_id=" + libraryID + cursor + focus);
+  }
+
   annotations(paperUid) {
     return this._request("GET", `/zotero/annotations/${encodeURIComponent(String(paperUid || ""))}`);
   }

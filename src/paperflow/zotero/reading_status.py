@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from paperflow.ai.evidence_review import load_review
+from paperflow.clock import parse_aware_datetime
 from paperflow.revisions import load_comparison
 from paperflow.security.paths import resolve_under
-from paperflow.utils import sha256_bytes
+from paperflow.utils import BEIJING_TZ, sha256_bytes
 from paperflow.zotero.paper_import import MAX_PDF_BYTES
 from paperflow.zotero.store import standalone
 
@@ -33,7 +34,9 @@ def _object(root: Path, path: Path) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=2048)
-def _entry(root: Path, path: Path, stamp: tuple[int, ...]) -> tuple[str, int, str, bool] | None:
+def _entry(
+    root: Path, path: Path, stamp: tuple[int, ...]
+) -> tuple[str, int, str, bool, str] | None:
     # Cache only routing metadata. Never retain private prose or raw error details.
     item = _object(root, path)
     version = item.get("source_version")
@@ -44,14 +47,36 @@ def _entry(root: Path, path: Path, stamp: tuple[int, ...]) -> tuple[str, int, st
         or not isinstance(item.get("paper_uid"), str)
     ):
         return None
-    return item["paper_uid"], version, str(item.get("pdf_sha256") or ""), bool(item.get("error"))
+    discussed = ""
+    if isinstance(item.get("discussed_at"), str):
+        try:
+            discussed = (
+                parse_aware_datetime(item["discussed_at"]).astimezone(BEIJING_TZ).isoformat()
+            )
+        except (ValueError, OverflowError):
+            pass
+    return (
+        item["paper_uid"],
+        version,
+        str(item.get("pdf_sha256") or ""),
+        bool(item.get("error")),
+        discussed,
+    )
 
 
-def _entries(root: Path, folder: Path, uid: str) -> Iterator[tuple[int, str, bool]]:
+def _entries(
+    root: Path, folder: Path, uid: str, *, board_summary: dict[str, Any] | None = None
+) -> Iterator[tuple[int, str, bool, str]]:
     try:
         if folder.is_symlink() or not folder.resolve().is_relative_to(root):
             return
-        for path in folder.glob("*.json"):
+        for index, path in enumerate(folder.glob("*.json")):
+            # Count even invalid candidates against the dashboard budget. A
+            # partial history has no trustworthy latest date or exact count.
+            if board_summary is not None and index >= 64:
+                board_summary["discussion_truncated"] = True
+                board_summary.pop("discussion_latest", None)
+                break
             if not _ID.fullmatch(path.stem):
                 continue
             try:
@@ -108,6 +133,8 @@ def reading_status(
     paper: dict[str, Any],
     analysis: dict[str, Any],
     jobs: list[dict[str, Any]],
+    *,
+    board: bool = False,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "analysis_status": _analysis_status(paper, analysis, jobs),
@@ -130,17 +157,26 @@ def reading_status(
                 result["pdf_ready"] = _pdf_ready(pdf)
                 if digest:
                     turns = pdf.with_suffix(".reading") / "turns"
-                    result["discussion_count"] = sum(
-                        v == version and sha == digest for v, sha, _ in _entries(root, turns, uid)
-                    )
+                    # Limit per-paper metadata on multi-paper requests. The single
+                    # paper view continues to count the complete history.
+                    entries = _entries(root, turns, uid, board_summary=result if board else None)
+                    for v, sha, _, discussed in entries:
+                        if v == version and sha == digest:
+                            result["discussion_count"] += 1
+                            if board and discussed:
+                                result["discussion_latest"] = max(
+                                    result.get("discussion_latest", ""), discussed
+                                )
         except (OSError, ValueError, TypeError, RuntimeError):
             pass
     if standalone(root):
         return result
-    if comparison := load_comparison(root, paper):
-        result["version_comparison"] = comparison
     if uid and result["analysis_status"] == "complete":
         result["review"] = load_review(root, paper)
+    if board:
+        return result
+    if comparison := load_comparison(root, paper):
+        result["version_comparison"] = comparison
 
     # Read the persisted settings directly. Importing the publication worker here
     # would load the entire analysis and PDF pipeline on the first pane refresh.
@@ -179,7 +215,7 @@ def reading_status(
         )
     except (OSError, ValueError, RuntimeError):
         return result
-    for _, _, failed in _entries(root, folder / "pending", uid):
+    for _, _, failed, _ in _entries(root, folder / "pending", uid):
         result["publication_pending"] += 1
         result["publication_failed"] |= failed
     # This receipt belongs to the destination, not necessarily to this paper.

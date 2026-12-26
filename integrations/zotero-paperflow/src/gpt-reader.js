@@ -124,7 +124,9 @@
             attempted = true;
           });
         }, undefined, async paper => {
-          if (paper.uid !== job.uid || paper.scope !== "library:" + job.libraryID + ":attachment:" + job.attachmentKey)
+          if (paper.uid !== job.uid || paper.scope !== "library:" + job.libraryID + ":attachment:" + job.attachmentKey ||
+              (job.vaultKey && paper.vaultKey !== job.vaultKey) ||
+              (paper.sha256 && (paper.sha256 !== job.sha256 || paper.sourceVersion !== job.sourceVersion)))
             throw error("mapping");
           progress("发送前正在复核 PDF 与会话");
           await verify();

@@ -310,6 +310,21 @@ class _Handler(BaseHTTPRequestHandler):
                 item_key = unquote(path.removeprefix("/zotero/items/").removesuffix("/workspace"))
                 self._send(200, self.core.item_workspace(item_key))
                 return
+            if path == "/zotero/reading-board":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                if query.keys() - {"library_id", "after", "selected"} or any(
+                    len(values) != 1 for values in query.values()
+                ):
+                    raise ValueError("invalid reading board query")
+                self._send(
+                    200,
+                    self.core.reading_board(
+                        query.get("library_id", [""])[0],
+                        after=query.get("after", [""])[0],
+                        selected=query.get("selected", [""])[0],
+                    ),
+                )
+                return
             if path.startswith("/zotero/annotations/"):
                 paper_uid = unquote(path.removeprefix("/zotero/annotations/"))
                 self._send(200, self.core.annotation_list(paper_uid))
@@ -1416,6 +1431,13 @@ class PaperFlowCoreService:
             "analysis_id": str(record.get("analysis_id") or ""),
             "summary": summary,
         }
+
+    def reading_board(
+        self, library_id: str, *, after: str = "", selected: str = ""
+    ) -> dict[str, Any]:
+        from paperflow.zotero.reading_board import reading_board
+
+        return reading_board(self, library_id, after=after, selected=selected)
 
     def item_workspace(self, item_key: str) -> dict[str, Any]:
         from paperflow.zotero.reading_status import reading_status

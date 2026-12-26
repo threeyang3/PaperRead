@@ -188,7 +188,8 @@ async function main() {
   let reads = 0;
   reader.clientProvider = () => ({itemWorkspace: async key => {
     reads++;
-    return {linked: true, paper: {paper_uid: key, paper_title: "Paper " + key, paper_arxiv_version: 2},
+    return {linked: true, paper: {paper_uid: key, paper_title: "Paper " + key, paper_arxiv_version: 2,
+      system_content_hash: "c".repeat(64), web_result_sha256: "b".repeat(64)},
       reading_status: {...(key === selected.key ? statusA : statusB)}};
   }});
   const prepared = [];
@@ -288,6 +289,12 @@ async function main() {
       continueReading(payload) { calls.push(["follow", payload]); },
       openReviewPage(payload) { calls.push(["page", payload]); },
       copySupplement(payload) { calls.push(["supplement", payload]); },
+      inspectReading() { return {items:[{label:"GPT Pro 插件",ok:true,detail:"已加载"}]}; },
+      planReadingAction(payload) {
+        assert.equal(payload.sha256, "c".repeat(64));
+        assert.equal(payload.sourceVersion, 2);
+        return {message:"预览", confirm:"确认此操作",apply(){calls.push(["approved",payload.kind]);}};
+      },
       newPaperVersion() { return upgrade ? { previous: 1, version: 2 } : null; },
       async prepareVersionChange() {
         return { previous: 1, version: 2, hash: "ab".repeat(6), apply() {
@@ -351,11 +358,26 @@ async function main() {
     status: "needs_review", page_count: 8, pages: [3],
     issues: [{ page: 3, message: "请核对单位" }, { page: 20, message: "页码超出范围" }],
     suggestion: "回看原文图注。",
+    coverage: [{label:"局限",section:"limitations",detail:"待补充",question:"失败条件？",pages:[4]}],
     supplements: [{ label: "图 2", page: 5, question: "横轴代表什么？" }],
   };
   await reading.refresh();
   assert.ok(reading._primary.start.hidden && !reading._primary.view.hidden);
   assert.ok(find("回看原文图注。"));
+  await click(find("连接自检"));
+  assert.ok(find("已加载") && !reading._progress.checks.hidden);
+  await click(reading._primary.reset);
+  await click(find("返回"));
+  assert.ok(!calls.some(call=>call[0]==="approved"));
+  await click(find("补充精读…"));
+  selectionItems = [other];
+  await click(find("确认此操作"));
+  assert.ok(!calls.some(call=>call[0]==="approved"));
+  selectionItems = [selected];
+  await reading.refresh();
+  await click(find("补充精读…"));
+  await click(find("确认此操作"));
+  assert.deepEqual(calls.at(-1),["approved","coverage"]);
   assert.equal(find("打开第 20 页"), undefined);
   await click(find("打开第 3 页"));
   assert.equal(calls.at(-1)[1].page, 3);
@@ -401,6 +423,9 @@ async function main() {
     changes: [{label: "结果", status: "changed", before: "85%", after: "90%", after_page: 3, source: "pdf"}] };
   await reading.refresh();
   assert.ok(find("版本变化 · v1 → v2") && find("结果 · 有变化 · 原文摘录") && find("v2 · 第 3 页　90%"));
+  await click(find("单独对比两版…"));
+  await click(find("确认此操作"));
+  assert.deepEqual(calls.at(-1),["approved","comparison"]);
   await click(find("在 Obsidian 查看上一版"));
   assert.equal(calls.at(-1)[1].previous, true);
   const oldPreview = click(reading._primary.view);

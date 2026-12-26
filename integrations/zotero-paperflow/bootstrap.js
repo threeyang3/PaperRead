@@ -209,6 +209,37 @@ async function macReaderEdge(action, ...args) {
   return result;
 }
 
+// Reading history belongs to the current file and workspace. Never retain a
+// local Vault path or an authentication secret in the conversation metadata.
+async function readerPaperIdentity(api, id, win, allowNewUid = false) {
+  const attachment = await api.getItemById(id), parent = attachment?.parentItem;
+  if (!attachment?.isPDFAttachment?.() || attachment.deleted || parent?.deleted || !parent?.isRegularItem?.() ||
+      parent.libraryID !== Zotero.Libraries.userLibraryID) return null;
+  const client = coreClient || (coreClient = configuredCore());
+  const binding = () => installedVaultRecord()?.vault || client?.pairingId || client?.baseUrl || "local-reader";
+  const key = binding();
+  const uid = allowNewUid ? await api.ensurePaperUid(parent) : api.paperUid(parent);
+  if (!uid) throw Error("无法确定当前 PDF 的论文标识");
+  const pdf = await api.pdfAttachment(parent, id);
+  if (!pdf || pdf.key !== attachment.key || pdf.id !== id) throw Error("请先下载当前 PDF。");
+  let sourceVersion = api.explicitPaperVersion(parent);
+  if (client?.localSession || client?.pairingId || client?.token) {
+    const state = await client.itemWorkspace(parent.key);
+    if (state?.linked) {
+      const known = state.paper?.system_content_hash;
+      if (state.paper_uid !== uid || state.item_key !== parent.key ||
+          (known && (known !== pdf.sha256 || sourceVersion && sourceVersion !== state.paper.paper_arxiv_version)))
+        throw Error("当前 PDF 与已关联的版本不同。请在分析页核对新版或切回原附件。");
+      if (known) sourceVersion = state.paper.paper_arxiv_version;
+    }
+  }
+  const vaultKey = await (loadPluginClass("PaperFlowMacReaderRouter", "src/mac-reader-router.js")).questionHash(key, win.crypto);
+  if (client !== coreClient || key !== binding() || api.paperUid(parent) !== uid ||
+      attachment.deleted || parent.deleted) throw Error("论文库或条目已变更，请重新核对。");
+  return { uid, scope: `library:${attachment.libraryID}:attachment:${attachment.key}`,
+    libraryID: attachment.libraryID, attachmentKey: attachment.key, sourceVersion: sourceVersion || 1, sha256: pdf.sha256, vaultKey };
+}
+
 function connectMacReader(win) {
   if (!Zotero.isMac || !win?.addEventListener || macReaderWindows.has(win)) return;
   if (!macReaderRouter) {
@@ -222,14 +253,7 @@ function connectMacReader(win) {
       browserMode: () => prefGet("extensions.zotero.zoterogpt.ZoteroGPTConnector.enable", false) === true &&
         prefGet("extensions.zotero.zoterogpt.ZoteroGPTConnector.mode", "") === "browser-extension",
       reader: tab => Zotero.Reader.getByTabID(tab),
-      async paper(id) {
-        const attachment = await api.getItemById(id);
-        const parent = attachment?.parentItem;
-        if (!attachment?.isPDFAttachment?.() || attachment.deleted || parent?.deleted || !parent?.isRegularItem?.()) return null;
-        const uid = await api.ensurePaperUid(parent);
-        if (!uid) throw Error("无法确定当前 PDF 的论文标识");
-        return { uid, scope: `library:${attachment.libraryID}:attachment:${attachment.key}` };
-      },
+      paper: id => readerPaperIdentity(api, id, win, true),
       threads: new Threads(async (library, key, parentKey) => {
         const paper = await api.readerPaper(library, key, parentKey);
         return paper ? api.paperUid(paper.parent) : "";
@@ -765,6 +789,7 @@ function readingFor(win = Zotero.getMainWindow?.()) {
   const report = error => Zotero.debug?.("PaperFlow 精读 · " + (error.code || error.message || "未完成"));
   readingWorkflow = new Workflow({
     win, client, api, Queue, Adapter, router: macReaderRouter, valid, report,
+    vaultKey: () => globalThis.PaperFlowMacReaderRouter.questionHash(binding, win.crypto),
     libraryID: Zotero.Libraries?.userLibraryID,
     ready: () => Boolean(installation?.python && prefs?.savePrefFile),
     read: field => state()[field] || "",
@@ -872,11 +897,28 @@ async function prepareVersionChange(target) {
   };
 }
 
+function readingAssistant() {
+  const Assistant = loadPluginClass("PaperFlowReadingAssistant", "src/reading-assistant.js");
+  if (!Assistant) throw Error("无法加载精读助手，请重载 PaperFlow。");
+  return new Assistant({
+    workflow: () => readingFor(),
+    isMac: Zotero.isMac,
+    addon: async () => {
+      const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
+      const addon = await AddonManager.getAddonByID("zoterogpt@polygon.org");
+      return addon?.isActive ? addon.version : "";
+    },
+    archiving: () => !!stopReaderDiscussions && readerStatusClient === coreClient && readerWindow === Zotero.getMainWindow?.(),
+    identity: (api, id, win) => readerPaperIdentity(api, id, win),
+  });
+}
+
 async function copySupplement(target) {
   const flow = currentReading();
   await flow.selection(target);
   const state = await flow.workspace(target);
-  const entry = state.reading_status?.review?.supplements?.[target.index];
+  const report = state.reading_status?.review;
+  const entry = (target.kind === "coverage" ? report?.coverage : report?.supplements)?.[target.index];
   if (!entry?.question || entry.question !== target.question || state.paper.web_result_sha256 !== target.result)
     throw Error("精读结果已变化，请刷新后选择补充问题。");
   await flow.selection(target);
@@ -1112,6 +1154,14 @@ function openControlCenter() {
         continueReading: target => currentReading().navigate(target),
         openReviewPage: target => currentReading().navigate(target, true),
         newPaperVersion, prepareVersionChange, copySupplement,
+        readingBoard: () => loadPluginClass("PaperFlowReadingBoard", "src/reading-board.js"),
+        readingIdentity: item => {
+          const api = new (loadZoteroApi())(Zotero);
+          return { uid: api.paperUid(item), version: api.explicitPaperVersion(item) };
+        },
+        inspectReading: target => readingAssistant().inspect(target),
+        openReadingSidebar: target => readingAssistant().reveal(target),
+        planReadingAction: target => readingAssistant().plan(target),
         openObsidian: installedVaultRecord()?.vault ? openReadingNote : null,
         attachAiMarkdown: attachSelectedAiMarkdown,
         saveCopiedReply: saveCopiedGptProReply,
@@ -1434,8 +1484,7 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
             const paper = await api.readerPaper(library, key, parentKey);
             return paper ? api.paperUid(paper.parent) : "";
           }),
-          pendingRoute: uid => macReaderRouter?.dispatching?.uid === uid
-            ? macReaderRouter.dispatching : macReaderRouter?.pendingFor(uid),
+          pendingRoute: (uid, packet, askedAt) => macReaderRouter?.pendingTurn(uid, packet, askedAt),
           state, checkpoint: value => prefSet(pref, JSON.stringify(value)),
           report: (error, uid) => {
             const message = String(error.message || error);

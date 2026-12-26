@@ -8,6 +8,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+from paperflow.ai.measurement_context import metric_labels
 from paperflow.pdf_resolver import ResolvedPdf, pdf_index_path
 from paperflow.security.paths import resolve_under
 from paperflow.sync_safety import file_sha256
@@ -26,6 +27,22 @@ _HEADING = re.compile(
 _HASH = re.compile(r"[0-9a-f]{64}")
 _STAMP = re.compile(r"^arxiv:\s*([\w.-]+(?:/\d+)?)v(\d+)\b", re.I)
 _Sections = dict[str, list[tuple[int, str]]]
+_GENERIC = set(
+    "a an is are was were our the to on in from and of for at by with this model method results "
+    "proposed approach increased decreased reached achieved reported has".split()
+) | set("我们了的是在中本方法模型结果提升至达到为和与")
+
+
+def _terms(text: str) -> set[str]:
+    words = set(re.findall(r"[a-z]+|[一-鿿]", text.casefold())) - _GENERIC
+    return words | {"#" + key for key in metric_labels(text)}
+
+
+def _similarity(a: set[str], b: set[str]) -> float:
+    a_metrics, b_metrics = ({word for word in words if word.startswith("#")} for words in (a, b))
+    if a_metrics and b_metrics and a_metrics.isdisjoint(b_metrics):
+        return 0
+    return 2 * len(a & b) / max(1, len(a) + len(b))
 
 
 class RevisionCheckpoint:
@@ -150,7 +167,7 @@ def _pair(
             (
                 item,
                 bool(re.search(r"\d", item[1])),
-                set(re.findall(r"[a-z]+|[一-鿿]", item[1].casefold())),
+                _terms(item[1]),
             )
             for item in ranked
         ]
@@ -162,8 +179,7 @@ def _pair(
     return max(
         (
             (
-                (2 * len(a & b) / max(1, len(a) + len(b)))
-                + (0.15 if section == "results" and a_num and b_num else 0),
+                _similarity(a, b) + (0.15 if section == "results" and a_num and b_num else 0),
                 (before, after),
             )
             for before, a_num, a in left
@@ -188,7 +204,7 @@ def _sample(section: str, old: _Sections, new: _Sections) -> dict[str, Any]:
         return row
 
     def index(values: list[tuple[int, str]]) -> dict[str, tuple[int, str]]:
-        return {re.sub(r"\s+", "", text): (page, text) for page, text in values}
+        return {" ".join(text.split()): (page, text) for page, text in values}
 
     left, right = index(old[section]), index(new[section])
     old_lines = [v for k, v in left.items() if k not in right]
@@ -199,6 +215,8 @@ def _sample(section: str, old: _Sections, new: _Sections) -> dict[str, Any]:
         before, after = left[key], right[key]
     else:
         before, after = _pair(section, old_lines, new_lines)
+        if before[0] and after[0] and _similarity(_terms(before[1]), _terms(after[1])) < 0.5:
+            row["status"] = "unverified"
     focus = 0
     for a, b in zip(before[1], after[1], strict=False):
         if a != b:
@@ -347,7 +365,7 @@ def load_comparison(root: Path | None, record: dict[str, Any]) -> dict[str, Any]
                     return None
                 if not isinstance(entry[side], str) or len(entry[side]) > 241:
                     return None
-            if entry["status"] == "unverified":
+            if entry["status"] == "unverified" and not entry["before"] and not entry["after"]:
                 before, after = prior[section], _short(_summary(record, section))
                 if isinstance(before, str) and before and after:
                     entry.update(source="analysis", before=_short(before), after=after)
@@ -378,8 +396,10 @@ def comparison_markdown(root: Path, report: dict[str, Any], *, wiki: bool) -> st
             lines.append("在已提取的段落中未发现文字差异。")
             continue
         elif row["status"] == "unverified":
-            lines.append("缺少可对照的原文段落，请人工核对。")
-            continue
+            if not row["before"] and not row["after"]:
+                lines.append("缺少可对照的原文段落，请人工核对。")
+                continue
+            lines.append("两侧摘录缺少共同语境，请分别核对，不宜直接比较。")
         for side, version in (("before", old), ("after", new)):
             number = row[side + "_page"]
             page = f" · 第 {number} 页" if number else ""

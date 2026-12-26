@@ -380,11 +380,13 @@
         await adapter.send({ attachmentID: attachment.id, job, prompt, current, markSending: () => markSending(job.sourceVersion),
           progress: label => this.stageLabel(job, label),
           verify: () => this.verify(job, parent, attachment) });
-      });
+      }, { job });
     }
 
     async reconcile(job) {
-      const request = this.router?.pendingFor(job.uid);
+      const request = this.router?.pendingReading
+        ? this.router.pendingReading(job, await this.vaultKey?.())
+        : this.router?.pendingFor(job.uid);
       if (request) {
         if (request.scope !== "library:" + job.libraryID + ":attachment:" + job.attachmentKey ||
             request.since < job.sentAt - 1000) return "review";
@@ -400,8 +402,12 @@
     }
 
     async confirm(job, receipt) {
+      const vaultKey = this.router ? await this.vaultKey?.() : null;
       if (this.closed || !this.valid() || !this.queue.complete({ ...receipt, id: job.id,
         uid: job.uid, sha256: job.sha256, provider: job.provider })) return false;
+      // A verified manual import may complete the job after the original
+      // browser tab closed. Do not require that stale tab on the next turn.
+      this.router?.releaseReading?.(job, vaultKey);
       // Only the code path that committed the matching receipt may attach
       // Markdown, even when the clipboard, history and timer finish together.
       await this.project(job);
@@ -446,7 +452,8 @@
       const state = await this.workspace(target);
       const report = state.reading_status?.review;
       if (review && !(Number.isInteger(target.page) && target.page > 0 && target.page <= report?.page_count &&
-          [...(report.issues || []), ...(report.supplements || [])].some(issue => issue.page === target.page)))
+          ([...(report.issues || []), ...(report.supplements || [])].some(issue => issue.page === target.page) ||
+            report.coverage?.some(section => section.pages?.includes(target.page)))))
         throw Error("复核页码不可用，请刷新。");
       await this.verify({ ...target, sha256: state.paper.system_content_hash, attachmentKey: pdf.key,
         sourceVersion: state.paper.paper_arxiv_version }, item, pdf);

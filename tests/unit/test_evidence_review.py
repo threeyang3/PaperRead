@@ -7,7 +7,7 @@ from typing import Any
 import pymupdf
 import pytest
 
-from paperflow.ai.evidence_review import load_review, review_markdown, save_review
+from paperflow.ai.evidence_review import _check, load_review, review_markdown, save_review
 from paperflow.utils import sha256_file
 
 
@@ -47,13 +47,25 @@ def test_evidence_review_is_bound_to_exact_local_result_and_never_reopens_pdf(
     monkeypatch.setattr(pymupdf, "open", lambda *_a, **_kw: pytest.fail("unexpected read"))
     save_review(tmp_path, paper, pdf)
     review = load_review(tmp_path, paper)
-    assert review == {
+    assert review
+    assert {k: v for k, v in review.items() if k != "coverage"} == {
         "status": "matched",
         "page_count": 4,
         "pages": [1, 2, 3, 4],
         "issues": [],
         "suggestion": "",
     }
+    coverage = {row["section"]: row for row in review["coverage"]}
+    assert coverage["method"]["status"] == coverage["results"]["status"] == "evidence"
+    assert coverage["results"]["pages"] == [3]
+    assert coverage["limitations"]["status"] == "missing"
+    assert coverage["appendix"]["status"] == "unknown"
+    assert coverage["figures"]["status"] == "unverified"
+    assert not coverage["method"]["question"] and not coverage["appendix"]["question"]
+    assert coverage["limitations"]["prompt_version"] == "paperflow-coverage-followup-v1"
+    assert "失败" in coverage["limitations"]["question"]
+    assert coverage["limitations"]["question"] and not coverage["figures"]["question"]
+    assert "全文引用覆盖" in review_markdown(review, "sample.pdf", wiki=True)
     for key, value in (
         ("paper_uid", "different-paper"),
         ("paper_arxiv_version", 1),
@@ -65,6 +77,14 @@ def test_evidence_review_is_bound_to_exact_local_result_and_never_reopens_pdf(
     (stored,) = (tmp_path / ".paperflow/data/derived/evidence").glob("*.json")
     data = json.loads(stored.read_bytes())
     assert "Private fixture" not in str(data) and "方法见" not in str(data)
+    for key, bad in (
+        ("results", ["private instructions", []]),
+        ("method", ["evidence", [True]]),
+        ("appendix", ["missing", [708]]),
+        ("figures", ["evidence", [1]]),
+    ):
+        stored.write_text(json.dumps({**data, "coverage": {**data["coverage"], key: bad}}))
+        assert load_review(tmp_path, paper) is None
     data["problems"] = {"number": [1, "private notes and untrusted commands"]}
     stored.write_text(json.dumps(data), encoding="utf-8")
     assert load_review(tmp_path, paper) is None
@@ -140,6 +160,7 @@ def test_text_only_supplements_locate_equations_and_tables_without_copying_sourc
     review = load_review(tmp_path, paper)
     assert review and review["status"] == "unverified"
     supplements = review["supplements"]
+    assert next(row for row in review["coverage"] if row["section"] == "figures")["question"]
     assert all(item["prompt_version"] == "paperflow-visual-followup-v1" for item in supplements)
     by_label = {item["label"]: item for item in supplements}
     for label, page, term in (
@@ -192,24 +213,31 @@ def test_supplements_balance_kinds_and_prioritize_mismatches(tmp_path: Path):
     }
 
 
-def test_legacy_report_remains_readable_and_refreshes_on_reimport(tmp_path: Path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_report_remains_readable_and_refreshes_on_reimport(tmp_path: Path, version: int):
     pdf, paper = _pdf(tmp_path)
     paper["sections"]["results"] = "97.2%（第 3 页），83.5%（第 4 页）"
     save_review(tmp_path, paper, pdf)
     (stored,) = (tmp_path / ".paperflow/data/derived/evidence").glob("*.json")
     legacy = json.loads(stored.read_bytes())
-    legacy.pop("review_version")
-    legacy.pop("targets")
-    legacy.pop("extra")
+    legacy.pop("coverage")
+    if version == 1:
+        legacy.pop("review_version")
+        legacy.pop("targets")
+        legacy.pop("extra")
+    else:
+        legacy["review_version"] = version
+        legacy["extra"] = []
     legacy["problems"] = {}
     stored.write_text(json.dumps(legacy))
-    assert load_review(tmp_path, paper) is not None
+    prior = load_review(tmp_path, paper)
+    assert prior and "coverage" not in prior
     save_review(tmp_path, paper, pdf)
     current = load_review(tmp_path, paper)
     assert current and current["status"] == "needs_review"
     assert [issue["page"] for issue in current["issues"]] == [4, 3]
     assert "97.2%" in current["suggestion"] and "83.5%" in current["suggestion"]
-    assert json.loads(stored.read_bytes())["review_version"] == 2
+    assert json.loads(stored.read_bytes())["review_version"] == 3 and current["coverage"]
 
 
 def test_unverified_inputs_and_incomplete_coverage(tmp_path: Path):
@@ -254,3 +282,83 @@ def test_summary_numbers_and_extraction_failures_are_not_silently_accepted(
     review = load_review(tmp_path, paper)
     assert review and review["status"] == "unverified"
     assert "private path" not in str(review)
+
+
+@pytest.mark.parametrize(
+    ("source", "claim", "issue"),
+    [
+        ("Baseline 70%\nOurs 90%", "基线是 70%，本文是 90%", None),
+        ("Baseline 70%\nOurs 90%", "基线是 90%，本文是 70%", "attribution"),
+        ("Baseline 70\nOurs 90", "基线是 90，本文是 70", "attribution"),
+        ("Model A 71.3%\nModel B 82.1%", "模型 A 是 82.1%", "attribution"),
+        ("Baseline 70%\nOurs 90%", "两者分别为 70% 和 90%", "attribution_unclear"),
+        ("ResNet 70%\nViT 90%", "基线是 90%，本文是 70%", "attribution_unclear"),
+        ("Model Accuracy Recall\nBaseline 70% 90%", "基线准确率为 70%", None),
+        ("Model Accuracy Recall\nBaseline 70% 90%", "基线准确率为 90%", "attribution"),
+        ("Baseline 70% 90%", "基线准确率为 90%", "attribution_unclear"),
+        ("Baseline 70%\nOurs 90%", "|本文|70%|", "attribution"),
+    ],
+)
+def test_same_page_attribution(source: str, claim: str, issue: str | None):
+    report = _check(["Table 1. Evaluation\n" + source], {"results": f"第 1 页，表 1，{claim}。"})
+    if issue:
+        assert report["problems"][issue][0] == 1
+        assert report["coverage"]["results"] == ["unverified", [1]]
+        assert ("table", "1", 1) in report["targets"]
+    else:
+        assert not report["problems"]
+        assert report["coverage"]["results"] == ["evidence", [1]]
+
+
+def test_no_credit_for_references_or_page_only_citations_and_recover_appendix():
+    pages = [
+        "Table 1. Our model reached 90% accuracy.",
+        "Experiments with new evaluation data.",
+        "5 References\n[1] Figure 7. Baseline reached 80%.",
+        "[2] Ours: The original publication. Figure 8.",
+    ]
+    for tail in ["第 4 页。", "图 7（第 3 页）", "图 8（第 4 页）"]:
+        report = _check(pages, {"results": "表 1 见第 1 页。", "limitations": tail})
+        assert "later_pages" in report["problems"]
+        assert report["coverage"]["limitations"][0] == "unverified"
+        assert not report["coverage"]["limitations"][1]
+        assert report["coverage"]["figures"] == ["unknown", []]
+    report = _check(
+        pages + ["Appendix A. More results\nTable 9. Controls."],
+        {"limitations": "附录表 9 见第 5 页。"},
+    )
+    assert report["coverage"]["appendix"] == ["evidence", [5]]
+    assert report["coverage"]["limitations"] == ["evidence", [5]]
+    assert "later_pages" not in report["problems"]
+
+
+def test_coverage_accepts_exact_short_prose_evidence_without_storing_it():
+    report = _check(
+        ["Limitations\nThe policy fails on unseen objects."],
+        {"limitations": "作者写道“fails on unseen objects”（第 1 页）。"},
+    )
+    assert report["coverage"]["limitations"] == ["evidence", [1]]
+    assert "unseen objects" not in str(report)
+
+
+def test_unverified_columns_and_missing_appendix_produce_bounded_prompts(tmp_path: Path):
+    pdf, paper = _pdf(tmp_path)
+    with pymupdf.open(pdf) as doc:
+        doc[2].insert_text((35, 100), "Table 8. Private measurement\nBaseline 27% 55%")
+        doc[3].insert_text((35, 180), "Appendix B. Additional evidence")
+        doc.saveIncr()
+    paper["system_content_hash"] = sha256_file(pdf)
+    paper["sections"] = {"results": "表 8 中基线为 55%（第 3 页）。"}
+    save_review(tmp_path, paper, pdf)
+    review = load_review(tmp_path, paper)
+    assert review and review["status"] == "unverified"
+    assert "归属待核" in review["suggestion"]
+    coverage = {row["section"]: row for row in review["coverage"]}
+    assert coverage["results"]["status"] == "unverified"
+    assert coverage["appendix"]["status"] == "missing" and coverage["appendix"]["pages"] == [4]
+    assert "Private measurement" not in str(review)
+    for wiki in (True, False):
+        md = review_markdown(review, "sample.pdf", wiki=wiki)
+        assert "全文引用覆盖" in md and "sample.pdf#page=4" in md
+        assert coverage["results"]["question"] in md and "实验设置" in md
+        assert "附录" in md and "第 4 页" in md
