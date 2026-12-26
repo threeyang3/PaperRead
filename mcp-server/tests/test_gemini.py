@@ -38,7 +38,6 @@ if __name__ == "__main__" and os.environ.get("PAPERFLOW_GEMINI") == "1":
             self.source = root / "archive"
             self.receipts = root / "receipts"
             self.outbox = self.source / "outbox"
-            self.enterContext(patch("notes_tools.WAIT", 0))
             for directory in (self.base, self.source, self.receipts, self.outbox):
                 directory.mkdir()
             catalog, analysis = fixtures.dataset()
@@ -99,9 +98,10 @@ if __name__ == "__main__" and os.environ.get("PAPERFLOW_GEMINI") == "1":
             tools = self.rpc(tokens).json()["result"]["tools"]
             expected = fixtures.PUBLIC | {"list_records", "get_record", "record_history", "publication_status"}
             if publish:
-                expected |= {"prepare_record", "publish_record", "retry_publication"}
+                expected |= {"preview_new_record", "preview_record_edit", "preview_record_restore",
+                             "publish_record", "retry_publication"}
             self.assertEqual({t["name"] for t in tools}, expected)
-            self.assertEqual(len(tools), 12 if publish else 9)
+            self.assertEqual(len(tools), 14 if publish else 9)
             for tool in tools:
                 self.assertEqual(tool["_meta"]["securitySchemes"], [{"type": "oauth2", "scopes": ["notes"]}])
 
@@ -110,6 +110,72 @@ if __name__ == "__main__" and os.environ.get("PAPERFLOW_GEMINI") == "1":
             self.assertFalse(result["isError"], result)
             return result["structuredContent"]
 
+        def test_preview_schemas_and_logging(self):
+            writer = self.connect(self.register_google(), allow_publish=True)
+            tools = {t["name"]: t for t in self.rpc(writer).json()["result"]["tools"]}
+            for name, required in {
+                "preview_new_record": {"paper_uid", "kind", "title", "text"},
+                "preview_record_edit": {"note_id", "expected_revision", "mode", "text"},
+                "preview_record_restore": {"note_id", "expected_revision", "restore_revision"},
+            }.items():
+                tool = tools[name]
+                schema = tool["inputSchema"]
+                self.assertEqual(set(schema["required"]), required)
+                self.assertNotIn("anyOf", json.dumps(schema))
+                self.assertTrue(all(p.get("description") for p in schema["properties"].values()))
+                for field in ("readOnlyHint", "openWorldHint", "destructiveHint"):
+                    self.assertFalse(tool["annotations"][field])
+            with self.assertLogs("paperflow", level="INFO") as logs:
+                plan = self.use(writer, "preview_new_record", **fixtures.PREVIEW)
+            self.assertEqual(plan["status"], "preview")
+            self.assertIn("tool=preview_new_record outcome=ok", str(logs.output))
+            for value in [plan["plan_id"], writer["access_token"], fixtures.PREVIEW["text"]]:
+                self.assertNotIn(value, str(logs.output))
+            self.assertFalse(list(self.outbox.iterdir()))
+            self.assertEqual(self.read(writer)["total"], 1)
+
+        def test_quick_reads_and_private_timing(self):
+            reader = self.connect(self.register_google())
+            with self.assertLogs("paperflow", level="INFO") as out:
+                listing = self.rpc(reader).json()["result"]["tools"]
+                status = self.use(reader, "library_status")
+                hits = self.use(reader, "search_papers", query=fixtures.UID, include_analysis=True)
+                paper = self.use(reader, "fetch", id=fixtures.UID)
+                full = self.use(reader, "fetch", id=fixtures.UID, full=True)
+                saved = self.use(reader, "list_records", include_excerpt=True)
+                fail = self.call(reader, "fetch", {"id": "nonexistent_marker"}).json()["result"]
+            self.assertTrue(fail["isError"])
+            self.assertEqual(len(listing), 9)
+            for t in listing:
+                self.assertNotIn("anyOf", json.dumps(t["inputSchema"]))
+                self.assertTrue(t["annotations"]["readOnlyHint"])
+            self.assertEqual(status["revision"], fixtures.REV)
+            self.assertIn("paper_count", status)
+            self.assertNotIn("source", status)
+            self.assertNotIn("text", paper)
+            self.assertIn("text", full)
+            original = full["metadata"]["entries"][0]
+            entry = paper["metadata"]["entries"][0]
+            self.assertEqual(entry["section_count"], len(original["sections"]))
+            self.assertEqual(entry["entry_id"], original["entry_id"])
+            self.assertNotIn("sections", entry)
+            hit = hits["results"][0]
+            self.assertEqual(hit["id"], fixtures.UID)
+            section = self.use(reader, "read_analysis", paper_uid=hit["id"], entry_id=hit["entry_id"],
+                               section=hit["section"], max_chars=1200)
+            self.assertEqual(hit["analysis"], {k: section[k] for k in hit["analysis"]})
+            basic = self.use(reader, "search_papers", query=fixtures.UID)
+            self.assertNotIn("analysis", basic["results"][0])
+            self.assertEqual(saved["items"][0]["excerpt"], fixtures.PREVIEW["text"])
+            self.assertFalse(saved["items"][0]["excerpt_truncated"])
+            logs = "\n".join(out.output)
+            self.assertRegex(logs, r"tools/list profile=gemini count=9 ms=\d+\.\d+")
+            for name in ("search_papers", "library_status", "list_records"):
+                self.assertRegex(logs, rf"tool={name} outcome=ok profile=gemini ms=\d+\.\d+")
+            self.assertIn("tool=fetch outcome=error profile=gemini", logs)
+            for value in (fixtures.UID, self.note, fixtures.PREVIEW["text"], reader["access_token"], "nonexistent_marker"):
+                self.assertNotIn(value, logs)
+
         def test_read_only_tools(self):
             client = self.register_google()
             tokens = self.connect(client)
@@ -117,6 +183,9 @@ if __name__ == "__main__" and os.environ.get("PAPERFLOW_GEMINI") == "1":
             self.assertEqual(self.read(tokens)["items"][0]["note_id"], self.note)
             writes = {
                 "prepare_record": fixtures.PREVIEW,
+                "preview_new_record": fixtures.PREVIEW,
+                "preview_record_edit": dict(note_id=self.note, expected_revision=1, mode="append", text="test"),
+                "preview_record_restore": dict(note_id=self.note, expected_revision=2, restore_revision=1),
                 "publish_record": {"plan_id": "a" * 64},
                 "retry_publication": {"note_id": self.note, "revision": 1},
             }
@@ -168,11 +237,17 @@ if __name__ == "__main__" and os.environ.get("PAPERFLOW_GEMINI") == "1":
 
             def submit(*, fail_once=False, **args):
                 before = set(self.outbox.iterdir())
-                plan = self.use(writer, "prepare_record", **args)
+                tool = "preview_record_edit" if "note_id" in args else "preview_new_record"
+                plan = self.use(writer, tool, **args)
                 self.assertEqual(plan["status"], "preview")
                 self.assertEqual(set(self.outbox.iterdir()), before)
-                row = self.use(writer, "publish_record", plan_id=plan["plan_id"])
+                with patch("notes_tools.asyncio.sleep", side_effect=AssertionError("waited for Git")):
+                    row = self.use(writer, "publish_record", plan_id=plan["plan_id"])
                 self.assertEqual(row["status"], "pending")
+                self.assertIs(row["saved"], True)
+                self.assertIn("已加入发布队列", row["message"])
+                self.assertNotIn("url", row)
+                self.assertEqual(row, self.use(writer, "publish_record", plan_id=plan["plan_id"]))
                 self.assertEqual(row["revision"], plan["next_revision"])
                 self.assertEqual(set(self.outbox.iterdir()) - before, {self.outbox / publication.key(row)})
                 ref = {"note_id": row["note_id"], "revision": row["revision"]}

@@ -92,7 +92,47 @@ def build(store: Store) -> MCPServer:
     return mcp
 
 
-def register_read(mcp: MCPServer, store: Store, meta=NOAUTH):
+def _gemini_catalog(mcp, store, meta):
+    @mcp.tool(annotations=READ, meta=meta)
+    def fetch(id: Annotated[str, Field(min_length=1, max_length=512)],
+              full: Annotated[bool, Field(strict=True)] = False) -> CallToolResult:
+        """Paper metadata and analysis directory. Set full for hashes and the complete section index."""
+        def run():
+            paper = store.get().library.fetch(id)
+            if full:
+                return paper
+            # A new response object is built by Library.fetch for each request.
+            # Keep provenance, URLs and entry IDs, not a second copy of the directory.
+            meta = paper["metadata"]
+            for entry in meta["entries"]:
+                entry["section_count"] = len(entry.pop("sections"))
+                entry.pop("sha256", None)
+                entry.pop("pdf_sha256", None)
+            paper.pop("text")
+            return paper
+        return result("fetch", run)
+
+    @mcp.tool(annotations=READ, meta=meta)
+    def search_papers(query: Annotated[str, Field(max_length=256)] = "",
+                      limit: Annotated[int, Field(ge=1, le=10)] = 3,
+                      offset: Annotated[int, Field(ge=0, le=100000)] = 0,
+                      include_analysis: Annotated[bool, Field(strict=True)] = False) -> CallToolResult:
+        """Search papers. include_analysis returns the matching section's first 1200 characters per hit, up to 3 hits."""
+        def run():
+            # Use one immutable revision even if a refresh arrives between the two lookups.
+            lib = store.get().library
+            page = lib.search(query, min(3, limit) if include_analysis else limit, offset)
+            if include_analysis:
+                for hit in page["results"]:
+                    section = lib.read_analysis(hit["id"], hit["entry_id"], hit["section"], 0, 1200)
+                    hit["analysis"] = {k: section[k] for k in (
+                        "text", "chars", "next_offset", "next_section", "model", "provider",
+                    )}
+            return page
+        return result("search_papers", run)
+
+
+def register_read(mcp: MCPServer, store: Store, meta=NOAUTH, *, gemini=False):
     """Register the same five lookups without coupling their authorization schemes."""
     @mcp.tool(annotations=READ, meta=meta)
     def search(query: Annotated[str, Field(max_length=256)]) -> CallToolResult:
@@ -102,24 +142,27 @@ def register_read(mcp: MCPServer, store: Store, meta=NOAUTH):
             return {"results": [{key: item[key] for key in ("id", "title", "url")} for item in hits]}
         return result("search", run)
 
-    @mcp.tool(annotations=READ, meta=meta)
-    def fetch(id: Annotated[str, Field(min_length=1, max_length=512)]) -> CallToolResult:
-        """Read a public paper record, its citable URL and the analysis directory. Pass the exact id returned by search."""
-        return result("fetch", lambda: store.get().library.fetch(id))
+    if gemini:
+        _gemini_catalog(mcp, store, meta)
+    else:
+        @mcp.tool(annotations=READ, meta=meta)
+        def fetch(id: Annotated[str, Field(min_length=1, max_length=512)]) -> CallToolResult:
+            """Read a public paper record, its citable URL and the analysis directory. Pass the exact id returned by search."""
+            return result("fetch", lambda: store.get().library.fetch(id))
 
-    @mcp.tool(annotations=READ, meta=meta)
-    def search_papers(query: Annotated[str, Field(max_length=256)] = "",
-                      limit: Annotated[int, Field(ge=1, le=10)] = 5,
-                      offset: Annotated[int, Field(ge=0, le=100000)] = 0) -> CallToolResult:
-        """Browse the public catalog with snippets and pagination. Empty query lists papers. Use next_offset to continue."""
-        return result("search_papers", lambda: store.get().library.search(query, limit, offset))
+        @mcp.tool(annotations=READ, meta=meta)
+        def search_papers(query: Annotated[str, Field(max_length=256)] = "",
+                          limit: Annotated[int, Field(ge=1, le=10)] = 5,
+                          offset: Annotated[int, Field(ge=0, le=100000)] = 0) -> CallToolResult:
+            """Browse the public catalog with snippets and pagination. Empty query lists papers. Use next_offset to continue."""
+            return result("search_papers", lambda: store.get().library.search(query, limit, offset))
 
     @mcp.tool(annotations=READ, meta=meta)
     def read_analysis(paper_uid: Annotated[str, Field(min_length=1, max_length=512)],
                       entry_id: Annotated[str, Field(min_length=1, max_length=1024)],
                       section: Annotated[int, Field(ge=0, le=100000)] = 0,
                       offset: Annotated[int, Field(ge=0, le=10000000)] = 0,
-                      max_chars: Annotated[int, Field(ge=1, le=8000)] = 4000) -> CallToolResult:
+                      max_chars: Annotated[int, Field(ge=1, le=8000)] = 1600 if gemini else 4000) -> CallToolResult:
         """Read one public analysis or reading-note section. Use a paper id and metadata.entries entry_id from fetch.
         Section and character offset are zero based. Follow next_offset within a section, then next_section. Cite the note URL."""
         return result("read_analysis", lambda: store.get().library.read_analysis(
@@ -130,7 +173,8 @@ def register_read(mcp: MCPServer, store: Store, meta=NOAUTH):
         """Check public catalog counts, GitHub revision and retrieval time. No private records are indexed."""
         index = store.get()
         return result("library_status", lambda: {
-            "source": PROJECT + "/tree/" + index.revision, "revision": index.revision,
+            **({} if gemini else {"source": PROJECT + "/tree/" + index.revision}),
+            "revision": index.revision,
             "fetched_at": index.fetched_at, "paper_count": index.library.paper_count,
             "entry_count": index.library.entry_count, "scope": "public ReadPaper indexes only",
         })
