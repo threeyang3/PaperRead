@@ -3,12 +3,11 @@
 Desktop release builds require Go 1.22+ on the packaging machine to cross-compile the launchers. The Go build uses only the standard library. Platform downloads and SHA-256 digests are pinned in `scripts/desktop/launcher/assets.json`. Update pins against the upstream release assets. [Python distributions](https://github.com/astral-sh/python-build-standalone/releases) · [Portable Git distributions](https://github.com/desktop/dugite-native/releases)
 
 
-## 1.5 post-audit Release Candidate gate
+## Release candidate checks
 
-CI and tag-triggered Release call `.github/workflows/quality-gates.yml`. Routine CI
-uses a reduced platform matrix; **Release explicitly requests the full gate**.
+CI and tag-triggered Release call `.github/workflows/quality-gates.yml`. Routine CI selects jobs by path. **Release always requests the full gate**.
 The release gate still covers Python 3.11–3.13 on Windows, Ubuntu and macOS,
-locked/latest-compatible dependencies, all Python tests, nine Node integration
+locked/latest-compatible dependencies, all Python tests, thirteen Node integration
 entries, Ruff, format, Mypy, coverage, pip-audit, Feed/migration contracts,
 build, packaging, wheel install, initialized-workspace/Doctor smoke and the
 real Windows Offline Installer smoke. Ubuntu/Python 3.13 is covered by the
@@ -21,7 +20,7 @@ quality/coverage job instead of a second identical full pytest job.
   Release has no cancellation group and still waits for all quality gates.
 - Routine application, test, schema, template and prompt changes run Linux
   Python 3.13 full pytest/coverage, static checks, version checks, dependency
-  audit and the nine Linux Node integration entries. The full pytest includes
+  audit and the thirteen Linux Node integration entries. The full pytest includes
   the golden workflow, Feed, migrations, compatibility and packaging tests.
 - OS/path/storage integration, dependencies, installers/build tooling,
   workflows and unknown files additionally run the full compatibility matrix
@@ -94,13 +93,31 @@ Feed must still declare its independent data licence; the current public data
 repository uses CC BY 4.0. PyPI upload and remote publication require explicit
 owner authorization.
 
-Every PaperFlow 1.5 Release includes both reader integrations:
+Reader assets include
 
 - `PaperFlow-Zotero-<version>.xpi` and `zotero-update.json`;
 - `PaperFlow-Obsidian-<version>.zip`, containing the complete
   `paperflow-automation/` plugin directory;
 - exact `main.js`, `manifest.json`, and `styles.css` assets for Obsidian
   release installers such as BRAT.
+
+## Server package (since 1.8.0)
+
+`PaperFlow-Server-<version>.zip` contains the optional MCP and cloud services.
+Review `scripts/server-files.txt` when adding modules or tests. Package only
+reviewed sources and deployment templates. The Windows builder normalizes
+line endings for Linux. Check the extracted server bundle with Python 3.12,
+using the locked MCP environment and a disposable working directory.
+
+```sh
+(cd mcp-server && PYTHONPATH=src python -B -m unittest discover -s tests)
+PYTHONPATH=mcp-server/src:src/paperflow python -B -m unittest discover -s cloud-worker
+```
+
+An audited local clone of the public archive can be passed as
+`READPAPER_TEST_DIR` to exercise both clients against a temporary Git remote.
+Never supply live credentials. The desktop bundle includes the two service
+guides for reference. Server deployment and authorization remain separate.
 
 All of these files must appear in `dist/SHA256SUMS` and pass the packaging
 audit before a tag is pushed.
@@ -111,6 +128,6 @@ software artifacts. An ArXiv-data push validates the Feed and builds the
 PaperRead software version.
 
 Normal feature-branch commits and draft PR updates do not create a release.
-Do not create a `v1.5.1` tag until the owner separately authorizes the public
+Do not create a release tag until the owner separately authorizes the public
 GitHub Release. Never stage `.paperflow`, PDFs, current Vault notes, backups,
 logs, databases, Community outbox content, or subscription caches.

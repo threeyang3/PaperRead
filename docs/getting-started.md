@@ -2,13 +2,15 @@
 
 ## 图形安装
 
-从[正式发布页](https://github.com/threeyang3/PaperRead/releases/latest)下载桌面安装包。示例使用 1.8.0 文件名，实际版本以下载页为准。已有库请先读[升级和回退步骤](stability-1.8.md)。
+下载 [PaperFlow-Offline-Installer-1.8.0.zip](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/PaperFlow-Offline-Installer-1.8.0.zip) 和 [SHA256SUMS](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/SHA256SUMS)。[校验安装包](#download-paperflow)后再解压。已有库请先读[升级和回退步骤](stability-1.8.md)。
+
+使用已有的 MCP 服务时，无需安装服务器。自行部署时另取 [PaperFlow-Server-1.8.0.zip](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/PaperFlow-Server-1.8.0.zip)，解压后按包内的 `mcp-server/README.md` 和 `cloud-worker/README.md` 配置。桌面安装器只在本机配置阅读环境，不会部署 MCP 或授予网页 AI 写入权限。[网页 AI 与公开记录](stability-1.8.md#网页-ai-与公开记录)
 
 macOS 安装器同时准备 Edge 阅读助手和本机连接程序。首次使用按论文续聊时，在 Edge 的扩展管理中加载安装好的目录，再在 Zotero 启用 ChatGPT 论文模式。[首次设置步骤](web-analysis-exchange.md#mac-按论文切换-chatgpt-对话)
 
 准备 Obsidian Desktop 并至少启动一次 Zotero。首次安装请保持联网。安装器按平台自动下载并校验专用 Python 和 Git，存入当前用户的 PaperFlow 目录。以后打开客户端或再次安装时会复用。
 
-1. 解压整个安装包。macOS 双击 **Install PaperFlow.app**，Windows 双击 **Install-PaperFlow.exe**。
+1. 解压整个桌面安装包。macOS 双击 **Install PaperFlow.app**，Windows 双击 **Install-PaperFlow.exe**，Linux 运行 **Install-PaperFlow.sh**。
 2. 选择一个新建的文件夹，或选择已有的 Obsidian 论文库。安装器会安装独立 Core、两个 PaperFlow 插件，初始化论文库并开启 ReadPaper 自动同步。
 3. 在 Obsidian 打开所选文件夹。若应用提示信任社区插件，请确认。重新打开 Zotero。首次使用时，进入 **工具 → 插件**，打开 **PaperFlow for Zotero** 开关。启用后会自动连接所选库，无需填写令牌。可在 **设置 → PaperFlow → 检查连接** 查看状态。
 
@@ -23,9 +25,15 @@ maintainers, see [PaperFlow 用户与维护者指南](维护者与用户指南.m
 
 ## Download PaperFlow
 
-Download `PaperFlow-Offline-Installer-<version>.zip` and `SHA256SUMS`, verify
-the ZIP, then extract the entire bundle. Open the installer for your platform and
-select your vault. [Release and checksums](https://github.com/threeyang3/PaperRead/releases/latest) · [Windows](installation/windows.md) · [macOS](installation/macos.md) · [Linux](installation/linux.md)
+在下载目录打开终端，按下表计算 SHA-256。将输出的 64 位十六进制摘要与 [SHA256SUMS](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/SHA256SUMS) 中**同名文件**的摘要逐位核对，忽略大小写。若不一致，停止安装。校验服务器包时将命令中的文件名换成 `PaperFlow-Server-1.8.0.zip`。
+
+| 系统 | 校验命令 |
+|---|---|
+| Windows PowerShell | `(Get-FileHash -Algorithm SHA256 .\PaperFlow-Offline-Installer-1.8.0.zip).Hash` |
+| macOS | `shasum -a 256 PaperFlow-Offline-Installer-1.8.0.zip` |
+| Linux | `sha256sum PaperFlow-Offline-Installer-1.8.0.zip` |
+
+[PaperFlow 1.8.0](https://github.com/threeyang3/PaperRead/releases/tag/v1.8.0) · [Windows](installation/windows.md) · [macOS](installation/macos.md) · [Linux](installation/linux.md)
 
 ## Initialize a Vault
 

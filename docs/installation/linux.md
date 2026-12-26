@@ -1,6 +1,6 @@
 # Linux installation
 
-Extract the [PaperFlow desktop installer](https://github.com/threeyang3/PaperRead/releases/latest) and open **Install-PaperFlow.sh** on a 64-bit glibc desktop (x86-64 or ARM64). Select the Vault once. The installer downloads verified Python and Git into your user data directory. Have Obsidian Desktop installed and start Zotero once first.
+Download [PaperFlow-Offline-Installer-1.8.0.zip](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/PaperFlow-Offline-Installer-1.8.0.zip) and [SHA256SUMS](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/SHA256SUMS). [Verify the archive](../getting-started.md#download-paperflow), extract it and open **Install-PaperFlow.sh** on a 64-bit glibc desktop (x86-64 or ARM64). Select the Vault once. The installer downloads verified Python and Git into your user data directory. Have Obsidian Desktop installed and start Zotero once first.
 
 ## Manual installation with Python
 

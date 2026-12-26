@@ -110,6 +110,46 @@ def audit_archive(path: Path, *, template_vault: bool = False) -> None:
         raise SystemExit(f"Release archive contains forbidden user data: {forbidden[:10]}")
 
 
+def build_server_archive(output: Path, root: Path = ROOT) -> None:
+    """Ship only explicitly reviewed text sources, never a live service directory."""
+    manifest = (root / "scripts/server-files.txt").read_text(encoding="utf-8").splitlines()
+    if not manifest or len(set(manifest)) != len(manifest):
+        raise ValueError("Empty or duplicate server release entries")
+    prefix = f"PaperFlow-Server-{VERSION}/"
+    source = root.resolve()
+    with zipfile.ZipFile(output, "x", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(prefix + "VERSION", VERSION + "\n")
+        archive.writestr(
+            prefix + "README.md",
+            f"# PaperFlow Server {VERSION}\n\n"
+            "[MCP 与 Gemini](mcp-server/README.md) · [云端任务](cloud-worker/README.md)"
+            " · [系统架构](docs/architecture.md)\n\n"
+            "本包仅含服务端源码、配置模板、依赖清单与测试。先备份授权库、记录、待发布队列及回执。"
+            "在独立目录核对入口域名与部署差异，保留现有权限。请勿在源码目录存放密钥或个人文库。\n",
+        )
+        for name in manifest:
+            relative = Path(name)
+            allowed = name in {"LICENSE", "docs/architecture.md", "src/paperflow/cloud_turn.py"}
+            if (
+                not relative.parts
+                or relative.is_absolute()
+                or relative.as_posix() != name
+                or "\\" in name
+                or any(part.startswith(".") for part in relative.parts)
+                or (not allowed and relative.parts[0] not in {"mcp-server", "cloud-worker"})
+                or (not allowed and relative.suffix not in {
+                    ".py", ".md", ".lock", ".caddy", ".timer", ".service", ".path", ".sh",
+                })
+            ):
+                raise ValueError("Unexpected server release path")
+            path = source / relative
+            if not path.is_file() or path.resolve() != path:
+                raise ValueError("Missing or linked server release file")
+            # The release builder runs on Windows. Linux scripts need LF endings.
+            archive.writestr(prefix + name, path.read_text(encoding="utf-8"))
+    audit_archive(output)
+
+
 def build_desktop_launchers(stage: Path) -> None:
     """Cross-compile self-contained entry points. End users need no compiler."""
     mac = stage / "Install PaperFlow.app/Contents/MacOS"
@@ -150,6 +190,7 @@ def main() -> None:
         "PaperFlow-portable-*.zip",
         "PaperFlow-Offline-Installer-*.zip",
         "PaperFlow-Template-Vault-*.zip",
+        "PaperFlow-Server-*.zip",
         "PaperFlow-Obsidian-*.zip",
         "PaperFlow-Edge-Reader-*.zip",
         "schemas-*.zip",
@@ -173,6 +214,7 @@ def main() -> None:
         cwd=ROOT,
         check=True,
     )
+    build_server_archive(DIST / f"PaperFlow-Server-{VERSION}.zip")
     offline_stage = DIST / f"PaperFlow-Offline-Installer-{VERSION}"
     if offline_stage.exists():
         shutil.rmtree(offline_stage)
@@ -191,6 +233,8 @@ def main() -> None:
             "integrations",
             "examples/minimal-config",
             "docs",
+            "mcp-server/README.md",
+            "cloud-worker/README.md",
             "README.md",
             "CHANGELOG.md",
             "LICENSE",
@@ -239,6 +283,9 @@ def main() -> None:
         "The clients/ folder contains the matching Obsidian plugin ZIP and "
         "Zotero XPI and Edge reader extension ZIP. On macOS, load the unpacked extension once from "
         "~/Library/Application Support/PaperFlow/EdgeReader/extension and enable ChatGPT paper mode in Zotero. "
+        f"Optional MCP and Gemini sources are in PaperFlow-Server-{VERSION}.zip. "
+        "Installing the desktop clients does not start a public service.\n"
+        "Before upgrading, read docs/stability-1.8.md and back up the Vault and Zotero data.\n"
         "For an existing Vault, follow docs/installation/move-workspace.md.\n\n"
         "After installation, run the installed `paperflow` console script "
         "directly. This bundle intentionally contains no same-name command "
@@ -352,6 +399,14 @@ def main() -> None:
     notes = DIST / "migration-notes.md"
     notes.write_text(
         f"# PaperFlow {VERSION} migration notes\n\n"
+        "## Upgrade from 1.7.x\n\n"
+        "Back up your Vault, Zotero data and publication receipts. Pause new public writes and "
+        "check outstanding deliveries. If self-hosting, update both publishers together. "
+        "Stop the old Core and install matching desktop clients. Check the active Core and "
+        "queue via `paperflow readpaper health --vault <Vault> --summary`. "
+        "Keep the old publication settings disabled after the v2 queue migration. "
+        f"[Upgrade and recovery](https://github.com/threeyang3/PaperRead/blob/v{VERSION}/docs/stability-1.8.md)\n\n"
+        "## Legacy workspaces only (before schema 3)\n\n"
         "Run `paperflow migrate workspace-v3 --dry-run`, review the zero-network "
         "plan, then run `paperflow migrate workspace-v3 --apply` and "
         "`paperflow migrate verify-workspace-v3`.\n\n"

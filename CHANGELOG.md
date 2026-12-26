@@ -6,7 +6,9 @@
 - ReadPaper can recheck a single paper without downloading it. A separate preview and repair command rebuilds local reading pages from verified snapshots, preserves user notes and backs up changed files. Historical analyses retain their provenance and receive no new scores.
 - Zotero tracks archive revisions, checks existing mappings and attachment hashes, and offers a read-only audit of the selected paper. Its preferences show sync and GPT Pro capture status.
 - The publication queue migrates to schema v2. Cloud-bound replies stay on the cloud publisher. Terminal failures require an explicit retry of the original authorized reply after review.
-- The optional cloud worker and MCP publisher coordinate repository writes, reconcile uncertain Git responses and check publication receipts. The Gemini endpoint adds paginated excerpts and separate preview operations.
+- The optional cloud worker and MCP publisher coordinate repository writes, reconcile uncertain Git responses and check publication receipts.
+- Gemini can return analysis snippets with paper searches and excerpts with record listings. Separate previews cover new records, edits and restores. After explicit approval, a `pending` receipt means the record is saved and queued. Check `publication_status` for `published`, a commit and a link. The main endpoint retains its existing tool contract.
+- The [desktop installer](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/PaperFlow-Offline-Installer-1.8.0.zip) and [optional server bundle](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/PaperFlow-Server-1.8.0.zip) ship separately. Verify downloads with [SHA256SUMS](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/SHA256SUMS).
 
 ## 1.7.6 - 2026-12-07
 

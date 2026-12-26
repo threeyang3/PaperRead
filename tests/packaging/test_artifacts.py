@@ -19,6 +19,7 @@ def test_fixed_release_artifacts_and_checksums(release_dist: Path) -> None:
         f"paperflow-{VERSION}-py3-none-any.whl",
         f"paperflow-{VERSION}.tar.gz",
         f"PaperFlow-Offline-Installer-{VERSION}.zip",
+        f"PaperFlow-Server-{VERSION}.zip",
         f"PaperFlow-Template-Vault-{VERSION}.zip",
         f"PaperFlow-Obsidian-{VERSION}.zip",
         f"PaperFlow-Edge-Reader-{VERSION}.zip",
@@ -244,3 +245,62 @@ def test_native_probe_reuses_extension_and_requires_a_fresh_report(tmp_path, mon
     assert phases == ["workflow", "renewal"] and extension.read_bytes() == initial
     with pytest.raises(RuntimeError, match="exited"):
         native.run_zotero(executable, profile, {"phase": "renewal"}, 1)
+
+
+def test_server_archive_is_complete_and_separate(release_dist: Path) -> None:
+    manifest = (ROOT / "scripts/server-files.txt").read_text(encoding="utf-8").splitlines()
+    prefix = f"PaperFlow-Server-{VERSION}/"
+    with zipfile.ZipFile(release_dist / f"PaperFlow-Server-{VERSION}.zip") as archive:
+        expected = {prefix + rel for rel in [*manifest, "VERSION", "README.md"]}
+        assert set(archive.namelist()) == expected and len(archive.namelist()) == len(expected)
+        assert archive.read(prefix + "VERSION").decode().strip() == VERSION
+        assert {
+            "mcp-server/src/server.py",
+            "mcp-server/src/notes_tools.py",
+            "mcp-server/src/records.py",
+            "mcp-server/requirements.lock",
+            "mcp-server/tests/test_gemini_roundtrip.py",
+            "mcp-server/ops/stage.py",
+            "cloud-worker/ops/pf-journal-check.service",
+            "cloud-worker/ops/prepare.sh",
+            "cloud-worker/turns.py",
+            "src/paperflow/cloud_turn.py",
+            "LICENSE",
+        } <= set(manifest)
+        for rel in manifest:
+            assert archive.read(prefix + rel) == (ROOT / rel).read_text(encoding="utf-8").encode()
+        assert b"preview_record_restore" in archive.read(prefix + "mcp-server/src/notes_tools.py")
+        assert b"include_analysis" in archive.read(prefix + "mcp-server/src/server.py")
+    with zipfile.ZipFile(release_dist / f"PaperFlow-Offline-Installer-{VERSION}.zip") as desktop:
+        root = f"PaperFlow-Offline-Installer-{VERSION}/"
+        assert {n for n in desktop.namelist() if n.startswith((root + "mcp-server/", root + "cloud-worker/"))} == {
+            root + "mcp-server/README.md", root + "cloud-worker/README.md",
+        }
+
+
+def test_server_zip_ignores_local_state_and_rejects_redirects(tmp_path: Path) -> None:
+    from scripts.build_release import build_server_archive
+
+    (tmp_path / "scripts").mkdir()
+    manifest = tmp_path / "scripts/server-files.txt"
+    files = tmp_path / "mcp-server"
+    files.mkdir()
+    (files / "README.md").write_bytes(b"example\r\n")
+    for name in (".env", "oauth.sqlite3", "preview.json", "local.py"):
+        (files / name).write_bytes(b"excluded fixture")
+    manifest.write_text("mcp-server/README.md\n", encoding="utf-8")
+    build_server_archive(tmp_path / "safe.zip", tmp_path)
+    with zipfile.ZipFile(tmp_path / "safe.zip") as archive:
+        assert len(archive.namelist()) == 3
+        assert archive.read(f"PaperFlow-Server-{VERSION}/mcp-server/README.md") == b"example\n"
+    for i, name in enumerate(("mcp-server/../outside.py", "mcp-server/.env", "mcp-server/oauth.sqlite3")):
+        manifest.write_text(name, encoding="utf-8")
+        with pytest.raises(ValueError, match="Unexpected server release path"):
+            build_server_archive(tmp_path / f"invalid{i}.zip", tmp_path)
+    try:
+        (files / "redirect.py").symlink_to(files / "local.py")
+    except OSError:
+        return  # Creating a symlink needs extra privileges on some Windows machines.
+    manifest.write_text("mcp-server/redirect.py", encoding="utf-8")
+    with pytest.raises(ValueError, match="linked server"):
+        build_server_archive(tmp_path / "linked.zip", tmp_path)

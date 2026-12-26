@@ -2,13 +2,13 @@
 
 ## 图形安装
 
-从[正式发布页](https://github.com/threeyang3/PaperRead/releases/latest)下载对应版本的桌面安装包，并核对 SHA256SUMS。下面以 1.8.0 文件名为例，实际版本以已下载的安装包为准。已有库请先阅读[升级与回退步骤](../stability-1.8.md)。
+下载 [PaperFlow-Offline-Installer-1.8.0.zip](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/PaperFlow-Offline-Installer-1.8.0.zip) 和 [SHA256SUMS](https://github.com/threeyang3/PaperRead/releases/download/v1.8.0/SHA256SUMS)，按[校验说明](../getting-started.md#download-paperflow)核对摘要。已有库请先阅读[升级与回退步骤](../stability-1.8.md)。
 
 macOS 安装器同时准备 Edge 阅读助手和本机连接程序。首次使用按论文续聊时，在 Edge 的扩展管理中加载安装好的目录，再在 Zotero 启用 ChatGPT 论文模式。[首次设置步骤](../web-analysis-exchange.md#mac-按论文切换-chatgpt-对话)
 
 准备 Obsidian Desktop 并至少启动一次 Zotero。首次安装请保持联网。安装器按平台自动下载并校验专用 Python 和 Git，存入当前用户的 PaperFlow 目录。以后打开客户端或再次安装时会复用。
 
-1. 解压整个安装包。macOS 双击 **Install PaperFlow.app**，Windows 双击 **Install-PaperFlow.exe**。
+1. 解压整个安装包，双击 **Install PaperFlow.app**。
 2. 选择一个新建的文件夹，或选择已有的 Obsidian 论文库。安装器会安装独立 Core、两个 PaperFlow 插件，初始化论文库并开启 ReadPaper 自动同步。
 3. 在 Obsidian 打开所选文件夹。若应用提示信任社区插件，请确认。重新打开 Zotero。首次使用时，进入 **工具 → 插件**，打开 **PaperFlow for Zotero** 开关。启用后会自动连接所选库，无需填写令牌。可在 **设置 → PaperFlow → 检查连接** 查看状态。
 
