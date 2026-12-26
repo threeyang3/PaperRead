@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for changed public papers every five minutes
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=5min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

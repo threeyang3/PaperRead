@@ -1,0 +1,29 @@
+[Unit]
+Description=PaperFlow public research and arXiv version checks
+After=network-online.target pf-plan.service
+ConditionPathExists=/var/lib/pf-cloud/public/catalog.json
+
+[Service]
+Type=oneshot
+User=pf-discover
+Group=pf-index
+WorkingDirectory=/opt/pf-cloud/bin
+ExecStart=/usr/bin/python3 -sB discovery.py --repo /var/lib/pf-cloud/public --output /var/lib/pf-cloud/discovery/discovery.json
+ReadWritePaths=/var/lib/pf-cloud/discovery
+InaccessiblePaths=-/etc/paperflow-publish -/var/lib/paperflow-write -/var/lib/paperflow-publish -/var/lib/paperflow-gemini -/var/lib/pf-cloud/turns
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0027
+Nice=10
+CPUQuota=35%
+MemoryMax=192M
+TasksMax=16
+TimeoutStartSec=190

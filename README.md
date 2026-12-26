@@ -13,6 +13,7 @@ reuse analyses already produced in a browser or saved in a ReadPaper archive.
 - **Mac 上的 ChatGPT 可以按论文续聊。** 在 Zotero 的 GPT Pro 侧栏提问，PaperFlow 阅读助手会在日常 Edge 的后台打开这篇论文的对话，确认连接后发送。切回时继续原对话。[首次启用阅读助手](docs/web-analysis-exchange.md#mac-按论文切换-chatgpt-对话)
 
 - **可为每个论文库开启 GPT Pro 追问自动发布。** Zotero 的新回复会自动更新精读、讨论日志和索引。从 1.7.5 开始，在开启或恢复发布时还会核对历史问答，补齐阅览室缺少的记录。[自动发布设置](docs/readpaper.md#自动发布-zotero-gpt-pro-追问到阅览室)
+- **开发版可选服务器同步。** 服务器检查公开资料更新、生成每日发现清单，并接收已授权的公开追问。本机负责离线阅读、私有 PDF、文库与标注。[部署与数据范围](cloud-worker/README.md) · [使用说明](docs/readpaper.md)
 - 新的公开论文分析统一写入 **ReadPaper**。在档案根目录按 `paper_uid` 查 `analysis-index.json`，可以找到精读笔记、历史 Feed 分析和网页 AI 结果。日常使用可以关闭 Feed 订阅和发布。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 The application and each Vault are separate:

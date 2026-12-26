@@ -1,0 +1,28 @@
+[Unit]
+Description=PaperFlow public delivery queue
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pf-plan
+Group=pf-index
+WorkingDirectory=/opt/pf-cloud/bin
+ExecStart=/usr/bin/python3 -sB planner.py /var/lib/pf-cloud/public
+ReadWritePaths=/var/lib/pf-cloud/public
+InaccessiblePaths=-/etc/paperflow-publish -/var/lib/paperflow-write -/var/lib/paperflow-publish -/var/lib/paperflow-gemini -/var/lib/pf-cloud/turns
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0027
+Nice=10
+CPUQuota=35%
+MemoryMax=192M
+TasksMax=16
+TimeoutStartSec=190

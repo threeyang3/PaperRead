@@ -1,0 +1,10 @@
+[Unit]
+Description=Drain the PaperFlow public reply queue when there is work
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

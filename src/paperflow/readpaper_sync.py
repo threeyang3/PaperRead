@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from paperflow import cloud_bridge
 from paperflow.git_runtime import git_runtime
 from paperflow.ai.web_exchange import MAX_RESULT_BYTES, WEB_PROVIDERS, parse_web_packet
 from paperflow.application import PaperApplicationService
@@ -178,31 +179,73 @@ class _Downloads:
         self.failed[uid] = {"source": source, "attempts": count + 1}
 
 
-def _sync_papers(repo: Path, vault: Path, current: dict, state: dict, *, rescan: bool) -> None:
+def _sync_papers(
+    repo: Path,
+    vault: Path,
+    current: dict,
+    state: dict,
+    *,
+    rescan: bool,
+    delivery: dict | None = None,
+) -> None:
     previous = current["papers"]
     papers = {}
     queue = _Downloads(current, state)
     entries = list(_catalog(repo).values())
-    # In a large backfill, papers with active MCP conversations come first.
-    priority = set()
-    for entry in entries:
-        if entry.get("pdf_state") != "link-only":
-            continue
-        try:
-            folder = _paper_folder(repo, entry)
-            if any(
-                b"<!-- paperflow-mcp-"
-                in _entry_file(repo, name, folder / "notes", ".md").read_bytes()
-                for name in entry.get("notes", [])
-            ):
-                priority.add(entry["paper_uid"])
-        except (ValueError, OSError, TypeError):
-            pass  # Report bad sources individually in the import pass.
+    if delivery is not None:
+        catalog = {e["paper_uid"]: e for e in entries}
+        jobs = delivery["jobs"]
+        if set(catalog) != {j["uid"] for j in jobs}:
+            raise ValueError("Cloud jobs do not describe the selected ReadPaper revision")
+        entries = [catalog[j["uid"]] for j in jobs]
+        priority = {j["uid"] for j in jobs if j["priority"]}
+        pending = set(delivery["pending"])
+        tokens = {j["uid"]: j["token"] for j in jobs}
+        delivery_pdf = {
+            j["uid"]: j["local_pdf"] or catalog[j["uid"]].get("pdf_state") == "archived"
+            for j in jobs
+        }
+        done = {}
+        paused = {}
+        retry = {}
+        initial = not current.get("cloud_done") and not rescan
+    else:
+        # In a large backfill, papers with active MCP conversations come first.
+        priority = set()
+        for entry in entries:
+            if entry.get("pdf_state") != "link-only":
+                continue
+            try:
+                folder = _paper_folder(repo, entry)
+                if any(
+                    b"<!-- paperflow-mcp-"
+                    in _entry_file(repo, name, folder / "notes", ".md").read_bytes()
+                    for name in entry.get("notes", [])
+                ):
+                    priority.add(entry["paper_uid"])
+            except (ValueError, OSError, TypeError):
+                pass  # Report bad sources individually in the import pass.
 
     for entry in sorted(entries, key=lambda item: item["paper_uid"] not in priority):
         uid = entry["paper_uid"]
         args = (repo, vault, uid, current["provider"], previous.get(uid, {}))
-        if not rescan and uid in previous and uid not in current.get("errors", {}):
+        if delivery is not None:
+            token = tokens[uid]
+            if not rescan and current.get("cloud_paused", {}).get(uid) == token:
+                paused[uid] = token
+                state["errors"][uid] = current.get("errors", {}).get(uid, "Review paused delivery")
+                if uid in previous:
+                    papers[uid] = previous[uid]
+                continue
+            if uid not in current.get("errors", {}) and (
+                (not rescan and (token not in pending or initial) and uid in previous)
+                or (not rescan and token not in pending and not delivery_pdf[uid])
+            ):
+                if uid in previous:
+                    papers[uid] = previous[uid]
+                done[uid] = token
+                continue
+        elif not rescan and uid in previous and uid not in current.get("errors", {}):
             papers[uid] = previous[uid]
             continue
         try:
@@ -214,8 +257,14 @@ def _sync_papers(repo: Path, vault: Path, current: dict, state: dict, *, rescan:
                         *args, reserve=lambda source, uid=uid: queue.reserve(uid, source)
                     )
                 except NoLocalPDF as exc:
-                    if uid in priority:
+                    notes_only = delivery is not None and not uid.startswith("arxiv:")
+                    if uid in priority or notes_only:
                         sync_notes_without_pdf(repo, vault, entry)
+                    if notes_only:
+                        if uid in previous:
+                            papers[uid] = previous[uid]
+                        done[uid] = tokens[uid]
+                        continue
                     if queue.failed.get(uid, {}).get("attempts", 0) >= 2:
                         raise ValueError(current.get("errors", {}).get(uid) or str(exc)) from exc
                     continue
@@ -226,23 +275,83 @@ def _sync_papers(repo: Path, vault: Path, current: dict, state: dict, *, rescan:
             elif entry.get("pdf_state") == "missing":
                 sync_notes_without_pdf(repo, vault, entry)
             queue.failed.pop(uid, None)
+            if delivery is not None:
+                done[uid] = tokens[uid]
         except Exception as exc:
             state["errors"][uid] = str(exc)
+            if delivery is not None:
+                last = current.get("cloud_retry", {}).get(uid, {})
+                attempts = 1 + (last.get("attempts", 0) if last.get("token") == tokens[uid] else 0)
+                retry[uid] = {"token": tokens[uid], "attempts": attempts}
+                if attempts >= 2 or queue.failed.get(uid, {}).get("attempts", 0) >= 2:
+                    paused[uid] = tokens[uid]
             if uid in previous:
                 papers[uid] = previous[uid]
     state["papers"] = papers
     sync_catalog(repo, vault)
+    if delivery is not None:
+        state.update(cloud_done=done, cloud_paused=paused, cloud_retry=retry)
 
 
-def refresh(vault: Path, *, force: bool = False) -> None:
+def _deliver(repo: Path, vault: Path, current: dict, state: dict, force: bool) -> None:
+    # Retain a verified local mirror and its failures on any cloud/network error.
+    for field in ("cloud_done", "cloud_paused", "cloud_retry", "revision", "policy", "errors"):
+        if field in current:
+            state[field] = (
+                dict(current[field]) if isinstance(current[field], dict) else current[field]
+            )
+    if (
+        current["branch"] != "main"
+        or current["upstream"] != "origin/main"
+        or _git(repo, "remote", "get-url", "origin")
+        not in (cloud_bridge.ORIGIN, cloud_bridge.ORIGIN + ".git")
+    ):
+        raise ValueError("Cloud sync requires the public ReadPaper origin/main")
+    delivery = cloud_bridge.plan(vault, current)
+    state["cloud_checked_at"] = delivery["checked_at"]
+    state["git"] = "cloud-current"
+    try:
+        state["discovery"] = cloud_bridge.report(vault, delivery.get("discovery"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        state["discovery"] = "report-error"
+    revision = delivery["revision"]
+    local = _git(repo, "rev-parse", "HEAD")
+    if local != revision:
+        # Only fetch the configured main branch. A newer local checkout is never rewound.
+        _git(repo, "fetch", "--no-tags", "--no-recurse-submodules", "origin", "refs/heads/main")
+        if _git(repo, "rev-parse", "FETCH_HEAD") != revision:
+            raise ValueError("Waiting for matching public main and cloud revision")
+        _git(repo, "merge", "--ff-only", "--no-autostash", revision)
+        if _git(repo, "rev-parse", "HEAD") != revision:
+            raise ValueError("Cloud delivery cannot overwrite a newer local revision")
+        state["git"] = "cloud-fast-forward"
+    _, settings = load_workspace_settings(vault)
+    policy = [SYNC_VERSION, settings.downloads.enabled, settings.downloads.max_pdf_size_mb]
+    rescan = (
+        force
+        or policy != current.get("policy")
+        or (revision != current.get("revision") and not current.get("cloud_done"))
+    )
+    state["errors"].pop("checkout", None)
+    if rescan or revision != current.get("revision") or delivery["pending"]:
+        state["errors"] = {}
+        _sync_papers(repo, vault, current, state, rescan=rescan, delivery=delivery)
+    state.update(revision=revision, policy=policy)
+
+
+def refresh(vault: Path, *, force: bool = False, catch_up: bool = False) -> None:
     if not _file(vault, "config.json").is_file():
         return
     current = status(vault)
-    if not current["enabled"] or (not force and time.time() < current.get("next_check", 0)):
+    if not current["enabled"] or (
+        not force and not catch_up and time.time() < current.get("next_check", 0)
+    ):
         return
     with FileLock(_file(vault, "sync.lock")):
         current = status(vault)
-        if not current["enabled"] or (not force and time.time() < current.get("next_check", 0)):
+        if not current["enabled"] or (
+            not force and not catch_up and time.time() < current.get("next_check", 0)
+        ):
             return
         repo = Path(current["repository"])
         previous = current["papers"]
@@ -257,6 +366,8 @@ def refresh(vault: Path, *, force: bool = False) -> None:
             "pending_pdfs": current.get("pending_pdfs", []),
         }
         try:
+            if catch_up and not cloud_bridge.active(vault):
+                raise ValueError("Catch-up requires an active cloud binding")
             if (
                 _git(repo, "symbolic-ref", "--short", "HEAD") != current["branch"]
                 or _git(repo, "rev-parse", "--abbrev-ref", "@{upstream}") != current["upstream"]
@@ -265,7 +376,11 @@ def refresh(vault: Path, *, force: bool = False) -> None:
             dirty = _git(repo, "status", "--porcelain")
             if dirty:
                 state["git"] = "local-changes"
-            else:
+            if cloud_bridge.active(vault):
+                if dirty:
+                    raise ValueError("Local changes prevent cloud delivery")
+                _deliver(repo, vault, current, state, force)
+            elif not dirty:
                 try:
                     _git(
                         repo,
@@ -278,21 +393,36 @@ def refresh(vault: Path, *, force: bool = False) -> None:
                     state["git"] = "up-to-date"
                 except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                     state["git"] = f"local-cache: {exc}"
-            # A dirty checkout has no stable commit identity for its reading material.
-            revision = "" if dirty else _git(repo, "rev-parse", "HEAD")
-            _, settings = load_workspace_settings(vault)
-            policy = [SYNC_VERSION, settings.downloads.enabled, settings.downloads.max_pdf_size_mb]
-            rescan = (
-                force
-                or not revision
-                or revision != current.get("revision")
-                or policy != current.get("policy")
-            )
-            if rescan or current.get("errors") or current.get("pending_pdfs"):
-                _sync_papers(repo, vault, current, state, rescan=rescan)
-            state["policy"] = policy
-            state["revision"] = revision
+            if not cloud_bridge.active(vault):
+                # A dirty checkout has no stable commit identity for its reading material.
+                revision = "" if dirty else _git(repo, "rev-parse", "HEAD")
+                _, settings = load_workspace_settings(vault)
+                policy = [
+                    SYNC_VERSION,
+                    settings.downloads.enabled,
+                    settings.downloads.max_pdf_size_mb,
+                ]
+                rescan = (
+                    force
+                    or not revision
+                    or revision != current.get("revision")
+                    or policy != current.get("policy")
+                )
+                if rescan or current.get("errors") or current.get("pending_pdfs"):
+                    _sync_papers(repo, vault, current, state, rescan=rescan)
+                state["policy"] = policy
+                state["revision"] = revision
         except Exception as exc:
+            if cloud_bridge.active(vault):
+                state = {
+                    **(_read(_file(vault, "state.json")) if current.get("checked_at") else {}),
+                    "download_failures": state["download_failures"],
+                    "id": current["id"],
+                    "papers": previous,
+                    "errors": dict(current.get("errors", {})),
+                    "checked_at": state["checked_at"],
+                    "git": "cloud-unavailable",
+                }
             state["errors"]["checkout"] = str(exc)
         state["next_check"] = time.time() + INTERVAL
         atomic_json(_file(vault, "state.json"), state)

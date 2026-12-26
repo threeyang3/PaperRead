@@ -65,3 +65,6 @@ jobs:
       - run: python -m pip install --require-hashes -r requirements.lock
       - name: Test MCP, OAuth and local publication
         run: PYTHONPATH=src python -B -m unittest discover -s tests
+      - name: Test public cloud worker and desktop protocol
+        working-directory: .
+        run: PYTHONPATH=mcp-server/src:src/paperflow python -B -m unittest discover -s cloud-worker

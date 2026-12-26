@@ -10,6 +10,7 @@ from pathlib import Path
 def is_document(path):
     return path.startswith("docs/") or path in {
         "mcp-server/README.md",
+        "cloud-worker/README.md",
         "README.md",
         "CHANGELOG.md",
         "AGENTS.md",
@@ -39,7 +40,8 @@ def needs_native_reading(paths):
 def needs_mcp(paths):
     return any(
         path in (".github/workflows/ci.yml", ".github/ci_scope.py")
-        or (path.startswith("mcp-server/") and not path.endswith(".md"))
+        or path == "src/paperflow/cloud_turn.py"
+        or (path.startswith(("mcp-server/", "cloud-worker/")) and not path.endswith(".md"))
         for path in paths
     )
 
@@ -68,7 +70,7 @@ def classify(paths):
         "tests/packaging/",
         "integrations/",
     )
-    routine = ("mcp-server/", "src/", "tests/", "schemas/", "templates/", "prompts/", "taxonomy/", "examples/")
+    routine = ("cloud-worker/", "mcp-server/", "src/", "tests/", "schemas/", "templates/", "prompts/", "taxonomy/", "examples/")
     full = any(path.startswith(compatibility) or not path.startswith(routine) for path in code)
     return {"code": bool(code), "full": full, "docs": bool(paths) and not code}
 

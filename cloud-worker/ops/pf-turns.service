@@ -1,0 +1,33 @@
+[Unit]
+Description=PaperFlow opted-in public replies to ReadPaper
+After=network-online.target
+ConditionPathExistsGlob=/var/lib/pf-cloud/turns/outbox/*.json
+
+[Service]
+Type=oneshot
+User=paperflow-publish
+Group=paperflow-publish
+SupplementaryGroups=pf-turns
+WorkingDirectory=/opt/pf-cloud/bin
+Environment=PYTHONPATH=/opt/pf-cloud/publish
+Environment=HOME=/var/lib/pf-cloud/turns/publisher
+Environment="GIT_SSH_COMMAND=/usr/bin/ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/paperflow-publish/known_hosts -o ConnectTimeout=12 -i /etc/paperflow-publish/github"
+ExecStart=/usr/bin/python3 -sB turns.py --publish /var/lib/pf-cloud/turns
+ReadWritePaths=/var/lib/pf-cloud/turns/publisher /var/lib/pf-cloud/turns/receipts -/var/lib/paperflow-publish/refresh
+InaccessiblePaths=-/var/lib/paperflow-write -/var/lib/paperflow-gemini -/var/lib/paperflow-publish/readpaper.git
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+Nice=10
+CPUQuota=40%
+MemoryMax=384M
+TasksMax=32
+TimeoutStartSec=240

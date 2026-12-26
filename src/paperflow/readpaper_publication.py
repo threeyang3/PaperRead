@@ -10,12 +10,13 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from paperflow import cloud_bridge, cloud_turn
 from paperflow.clock import parse_aware_datetime
 from paperflow.discussion import _validated_turn
 from paperflow.locking import FileLock
 from paperflow.paths.service import vault_paper_record_path
 from paperflow.pdf_resolver import resolve_pdf_version
-from paperflow.reading import reading_folder
+from paperflow.reading import nested_discussion_answer, reading_folder
 from paperflow.readpaper import _catalog, _object
 from paperflow.readpaper_discussion import export_discussion
 from paperflow.readpaper_history import missing_history
@@ -30,7 +31,11 @@ def _settings(vault: Path) -> Path:
 
 def _outbox(vault: Path, config: dict) -> Path:
     folder = resolve_under(
-        vault, ".paperflow", "state", "readpaper-publication", sha256_bytes(config["remote"].encode())
+        vault,
+        ".paperflow",
+        "state",
+        "readpaper-publication",
+        sha256_bytes(config["remote"].encode()),
     )
     if (folder / "pending").is_symlink():
         raise ValueError("Expected a regular publication queue directory")
@@ -62,6 +67,14 @@ def configure_publication(vault: Path, action: str, repo: Path | None = None) ->
     with nullcontext() if action == "status" else FileLock(path.with_suffix(".lock")):
         config = _object(path) if path.is_file() else {"enabled": False}
         if action in {"enable", "resume"}:
+            if cloud_bridge.active(vault):
+                config["cloud_only"] = True
+            elif config.get("cloud_only"):
+                if action == "resume":
+                    raise ValueError("Restore the cloud binding before resuming queued replies")
+                # Explicitly enabling a destination after removing a binding is
+                # the only way to switch *new* work back to a local publisher.
+                config.pop("cloud_only")
             if repo is None and config.get("repository"):
                 repo = Path(config["repository"])
             if not (vault / ".paperflow/workspace.yaml").is_file() or repo is None:
@@ -174,6 +187,98 @@ def _remote_main(config: dict):
         yield stage
 
 
+def _cloud_checkout(config: dict) -> Path:
+    """Only trust a clean client mirror of the configured public archive."""
+    repo = Path(config["repository"])
+    trusted = {
+        "https://github.com/threeyang3/ReadPaper",
+        "https://github.com/threeyang3/ReadPaper.git",
+    }
+    if (
+        config["remote"] not in trusted
+        or _remote(repo) != config["remote"]
+        or _git(repo, "remote", "get-url", "origin") not in trusted
+        or _git(repo, "symbolic-ref", "--short", "HEAD") != "main"
+        or _git(repo, "status", "--porcelain")
+        or _git(repo, "rev-parse", "HEAD") != _git(repo, "rev-parse", "refs/remotes/origin/main")
+    ):
+        raise ValueError("Wait for a clean public ReadPaper checkout before publishing")
+    return repo
+
+
+class _ReviewRequired(ValueError):
+    """The archived turn is retained locally and needs a separate decision."""
+
+
+def _eligible(config: dict, vault: Path, turn: dict, catalog: dict) -> None:
+    # Prior consent for local publication does not authorize replaying the
+    # entire local discussion history to a newly bound cloud account.
+    since = max(
+        parse_aware_datetime(config["since"]),
+        parse_aware_datetime(cloud_bridge.bound_at(vault)),
+    )
+    if parse_aware_datetime(turn["discussed_at"]) < since:
+        raise _ReviewRequired("Reply predates cloud or publication consent; kept locally")
+    if turn["paper_uid"] not in catalog:
+        raise _ReviewRequired("Paper is absent from public ReadPaper; keeping the reply local")
+
+
+def _public_turn(config: dict, vault: Path, item: dict) -> dict:
+    turn, _ = _read_turn(vault, item)
+    # Existing public papers only. No private record, title, URL, exact
+    # timestamp, file path, credentials, source PDF or annotations on this wire.
+    _eligible(config, vault, turn, _catalog(_cloud_checkout(config)))
+    projection = {key: turn[key] for key in cloud_turn.FIELDS}
+    projection["answer"] = nested_discussion_answer(turn)
+    return projection
+
+
+def _cloud_publish(config: dict, vault: Path, job: Path, item: dict) -> str | None:
+    """A queued reply is not a publication. Wait for an exact commit receipt."""
+    key = item["id"]
+
+    def send(payload: dict, fingerprint: str) -> dict:
+        try:
+            response = cloud_bridge.request(vault, payload)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            raise ValueError("Public reply transport unavailable; kept in queue") from None
+        if (
+            not isinstance(response, dict)
+            or response.get("id") != key
+            or response.get("sha256") != fingerprint
+        ):
+            raise ValueError("Public reply receipt does not match")
+        return response
+
+    reply = {"status": "missing"}
+    if "cloud_sha256" in item:
+        fingerprint = cloud_turn.digest(item["cloud_sha256"])
+        reply = send({"op": "receipt", "id": key, "sha256": fingerprint}, fingerprint)
+    if reply["status"] == "missing":
+        turn = _public_turn(config, vault, item)
+        fingerprint = cloud_turn.validate(turn)
+        if item.get("cloud_sha256", fingerprint) != fingerprint:
+            raise ValueError("Local public reply changed during handoff")
+        # Persist intent before transport. A restart or uncertain result polls
+        # the existing job and never switches it back to a second Git writer.
+        item["cloud_sha256"] = fingerprint
+        atomic_json(job, item)
+        reply = send({"op": "publish", "turn": turn}, fingerprint)
+    if reply.get("status") == "queued":
+        item.pop("error", None)
+        item["retry_after"] = time.time() + 60
+        atomic_json(job, item)
+        return None
+    commit = reply.get("commit")
+    if (
+        reply.get("status") != "published"
+        or not isinstance(commit, str)
+        or not re.fullmatch("[a-f0-9]{40}", commit)
+    ):
+        raise ValueError("Cloud publisher did not confirm a commit; check the server queue")
+    return commit
+
+
 def _publish(config: dict, vault: Path, item: dict) -> str:
     turn, record = _read_turn(vault, item)
     with _remote_main(config) as stage:
@@ -200,10 +305,27 @@ def _publish(config: dict, vault: Path, item: dict) -> str:
 
 def _reconcile(vault: Path, config: dict, folder: Path) -> dict:
     try:
-        with _remote_main(config) as stage:
+        cloud = cloud_bridge.active(vault)
+        if config.get("cloud_only") and not cloud:
+            raise ValueError("Missing cloud binding; local Git fallback disabled")
+        source = nullcontext(_cloud_checkout(config)) if cloud else _remote_main(config)
+        with source as stage:
             missing, report = missing_history(vault, stage)
             report["checked_commit"] = _git(stage, "rev-parse", "HEAD")
+            if cloud:
+                catalog = _catalog(stage)
+                report["review_required"] = 0
         for item in missing:
+            if cloud:
+                try:
+                    turn, _ = _read_turn(vault, item)
+                    _eligible(config, vault, turn, catalog)
+                except _ReviewRequired:
+                    report["review_required"] += 1
+                    continue
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    report["errors"][item["id"]] = "Local source verification failed"
+                    continue
             _enqueue(folder, item)
         if not report["errors"]:
             return {**report, "state": "complete", "at": iso_utc()}
@@ -227,6 +349,9 @@ def publish_pending(vault: Path, *, startup: bool = False) -> None:
         config = _object(path)
         if not config.get("enabled"):
             return
+        if cloud_bridge.active(vault) and not config.get("cloud_only"):
+            config["cloud_only"] = True
+            atomic_json(path, config)
         folder = _outbox(vault, config)
         history = config.get("history")
         if (
@@ -244,7 +369,7 @@ def publish_pending(vault: Path, *, startup: bool = False) -> None:
                 if job.is_symlink() or not job.is_file():
                     raise ValueError("Expected a regular publication queue file")
                 item = _object(job)
-                if time.time() < item.get("retry_after", 0):
+                if item.get("review_required") or time.time() < item.get("retry_after", 0):
                     continue
                 item_id = item["id"]
                 paper_uid = item["paper_uid"]
@@ -255,7 +380,16 @@ def publish_pending(vault: Path, *, startup: bool = False) -> None:
                 if type(item.get("source_version")) is not int or item["source_version"] < 1:
                     raise ValueError("Invalid publication source version")
                 result["paper_uid"] = paper_uid
-                result["commit"] = _publish(config, vault, item)
+                if cloud_bridge.active(vault):
+                    commit = _cloud_publish(config, vault, job, item)
+                    if commit is None:
+                        result["status"] = "queued"
+                    else:
+                        result["commit"] = commit
+                elif config.get("cloud_only") or "cloud_sha256" in item:
+                    raise ValueError("Missing cloud binding; local Git fallback disabled")
+                else:
+                    result["commit"] = _publish(config, vault, item)
             except (
                 OSError,
                 ValueError,
@@ -266,6 +400,9 @@ def publish_pending(vault: Path, *, startup: bool = False) -> None:
             ) as exc:
                 if item is not None:
                     item.update(error=str(exc), retry_after=time.time() + 60)
+                    if isinstance(exc, _ReviewRequired):
+                        item["review_required"] = True
+                        result["status"] = "review-required"
                     atomic_json(job, item)
                 result["error"] = str(exc)
             atomic_json(folder / "last-result.json", result)

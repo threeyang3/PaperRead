@@ -47,6 +47,13 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(needs_mcp(mixed))
         self.assertTrue(classify(mixed)["full"])
 
+    def test_cloud_worker_shares_server_checks(self):
+        for path in ("cloud-worker/bridge.py", "cloud-worker/ops/pf-plan.service", "src/paperflow/cloud_turn.py"):
+            self.assertTrue(needs_mcp([path]))
+            self.assertFalse(classify([path])["full"])
+        self.assertFalse(needs_mcp(["cloud-worker/README.md"]))
+        self.assertTrue(classify(["cloud-worker/README.md"])["docs"])
+
     def test_native_reader_paths(self):
         for path in (
             "integrations/zotero-paperflow/bootstrap.js",
