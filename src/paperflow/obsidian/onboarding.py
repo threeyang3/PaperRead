@@ -202,4 +202,7 @@ def check_core(vault: Path) -> dict:
     except (OSError, ValueError) as exc:
         raise ValueError("Core connection could not be verified for this workspace") from exc
     return {"status": "verified", "base_url": base_url, "authenticated": True,
-            "version": health.get("version"), "scheduler": health.get("scheduler")}
+            "version": health.get("version"), "scheduler": health.get("scheduler"),
+            "build_id": health.get("build_id"), "queue_schema": health.get("queue_schema"),
+            "capabilities": health.get("capabilities", []),
+            "readpaper_workers": health.get("readpaper_workers", {})}

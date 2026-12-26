@@ -1,0 +1,10 @@
+[Unit]
+Description=Check PaperFlow journal delivery status every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=15min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

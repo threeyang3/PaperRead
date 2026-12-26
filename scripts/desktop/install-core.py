@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from zipfile import ZipFile
 from pathlib import Path
 
 
@@ -14,6 +15,22 @@ def run(args, *, cwd):
     env = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_INPUT="1", PYTHONUTF8="1")
     subprocess.run(args, stdin=subprocess.DEVNULL,
                    cwd=cwd, env=env, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def matches_wheel(candidate, wheel):
+    """Do not reuse a patched runtime just because its interpreter still exists."""
+    packages = list(candidate.glob("lib/python*/site-packages/paperflow"))
+    if os.name == "nt":
+        packages = [candidate / "Lib/site-packages/paperflow"]
+    if len(packages) != 1 or not packages[0].is_dir():
+        return False
+    root = packages[0]
+    with ZipFile(wheel) as archive:
+        paths = {p for p in archive.namelist() if p.startswith("paperflow/") and p.endswith(".py")}
+        actual = {"paperflow/" + p.relative_to(root).as_posix() for p in root.rglob("*.py")}
+        return bool(paths) and actual == paths and all(
+            (root.parent / p).read_bytes() == archive.read(p) for p in paths
+        )
 
 
 def install(vault, bundle, data, git_root):
@@ -31,7 +48,7 @@ def install(vault, bundle, data, git_root):
     if pointer.exists():
         recorded = json.loads(pointer.read_text(encoding="utf-8"))
         candidate = runtimes / Path(recorded).name
-        if (candidate / executable).is_file():
+        if (candidate / executable).is_file() and matches_wheel(candidate, wheel):
             runtime = candidate
     if runtime is None:
         runtime = Path(tempfile.mkdtemp(prefix=f"core-{version}-", dir=runtimes))

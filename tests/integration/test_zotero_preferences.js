@@ -71,7 +71,7 @@ function element() {
   store.set(`${prefix}eventDebounceMs`, 0);
   assert.equal(sandbox.prefGet(`${prefix}eventDebounceMs`, 10000), 0);
 
-  const fields = Object.fromEntries(["url", "token", "profile", "debounce", "status", "connect", "check", "save", "jobs"]
+  const fields = Object.fromEntries(["url", "token", "profile", "debounce", "status", "connect", "check", "save", "jobs", "archive-health", "archive-uid", "audit-result"]
     .map(id => [`paperflow-prefs-${id}`, element()]));
   const doc = { getElementById(id) { return fields[id]; }, createElementNS(ns, name) {
     assert.equal(ns, "http://www.w3.org/1999/xhtml");
@@ -97,13 +97,18 @@ function element() {
   const actionsScope = {
     Zotero_Preferences: { getScope() {
       return { PaperFlowPreferences: Object.fromEntries(
-        ["connect", "check", "save", "loadJobs", "importPaper", "openControlCenter"]
+        ["connect", "check", "save", "loadHealth", "auditArchive", "loadJobs", "importPaper", "openControlCenter"]
           .map(name => [name, () => calls.push(name)])
       ) };
     } },
   };
   for (const command of commands) vm.runInNewContext(command, actionsScope);
-  assert.deepEqual(calls, ["connect", "check", "save", "loadJobs", "importPaper", "openControlCenter"]);
+  assert.deepEqual(calls, ["connect", "check", "save", "loadHealth", "auditArchive", "loadJobs", "importPaper", "openControlCenter"]);
+  assert.match(prefs.field("archive-health").textContent, /等待首次检查/);
+  prefs.bridge().auditArchive = async uid => ({ ok: true, uid, figures: 4, notes: 2 });
+  prefs.field("archive-uid").value = "arxiv:2601.01234";
+  await prefs.auditArchive();
+  assert.match(prefs.field("audit-result").textContent, /2601.01234.*配图 4 张/);
   assert.equal(prefs.field("token").value, "", "never reveal saved tokens");
   prefs.field("debounce").value = "10";
   prefs.field("token").value = "valid-session-token";

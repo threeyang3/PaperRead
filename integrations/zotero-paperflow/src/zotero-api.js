@@ -382,6 +382,35 @@ class PaperFlowZoteroApi {
     } catch (_error) { return ""; }
   }
 
+  async archiveItem(key) {
+    const libraryID = this._libraryID();
+    const item = typeof this.Zotero.Items?.getByLibraryAndKeyAsync === "function"
+      ? await this.Zotero.Items.getByLibraryAndKeyAsync(libraryID, key)
+      : this.findItemByKey(key, libraryID);
+    return item?.key === key && item.libraryID === libraryID ? item : null;
+  }
+
+  async archiveDigests(parent) {
+    // Inspect stored files without creating a missing UID, collection, item
+    // or attachment. Never read an unrelated large linked document.
+    const files = [];
+    for (const id of verifiedList(parent.getAttachments?.(), "attachments")) {
+      const file = await this.getItemById(id);
+      if (!file || file.deleted || file.isLinkedURLAttachment?.()) continue;
+      const { isPdf, contentType, filename } = this._attachmentInfo(file);
+      const isMarkdown = contentType === "text/markdown" || /\.md$/i.test(filename)
+        || /\.analysis\.md$/i.test(this._field(file, "title"));
+      if (!(isPdf || isMarkdown)) continue;
+      const path = await this._attachmentPath(file);
+      let digest = "";
+      try {
+        if (path && (await IOUtils.stat(path)).size <= 100 * 1024 * 1024) digest = await this._sha256File(path);
+      } catch (_error) {}
+      files.push({ key: String(file.key), kind: isPdf ? "pdf" : "markdown", sha256: digest });
+    }
+    return files;
+  }
+
   async attachmentSnapshot(item) {
     const parent = item && typeof item === "object" ? item : await this.getItemByKey(item);
     if (!parent) return [];

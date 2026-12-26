@@ -1,11 +1,11 @@
-from __future__ import annotations
-
 """Independent Paper Workspace artifacts.
 
 The main paper note remains the stable Paper Hub path.  AI analysis and user
 prose are separate files so a public feed can never be changed by a local
 reader edit, and re-rendering generated content cannot overwrite user prose.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -227,16 +227,12 @@ def ingest_user_note(
     }
 
 
-def ensure_ai_analysis_note(
-    root: Path,
-    settings: Any,
+def analysis_projection(
     record: dict[str, Any],
     body: str,
     *,
     locale: str = "zh-CN",
-    mcp: str = "",
-) -> dict[str, Any]:
-    path = artifact_path(root, settings, record, "ai_analysis_note")
+) -> tuple[dict[str, Any], str]:
     scored = record.get("ai_analysis_status", "complete") == "complete"
     generated = _compact_generated_markdown(
         _without_hub_only_sections(USER_RE.sub("", body), include_quality=scored)
@@ -266,12 +262,37 @@ def ensure_ai_analysis_note(
     if scored:
         for key in ("ai_relevance_score", "ai_overall_score", "ai_novelty_score", "ai_completeness_score", "ai_reproducibility_score"):
             values[key] = record.get(key, 0)
+    return values, generated
+
+
+def ensure_ai_analysis_note(
+    root: Path,
+    settings: Any,
+    record: dict[str, Any],
+    body: str,
+    *,
+    locale: str = "zh-CN",
+    mcp: str = "",
+) -> dict[str, Any]:
+    path = artifact_path(root, settings, record, "ai_analysis_note")
+    values, generated = analysis_projection(record, body, locale=locale)
     if mcp:
         from paperflow.mcp_analysis import write_mcp_projection
 
         changed = write_mcp_projection(root, path, record, values, generated, mcp, locale)
         return {"path": path.relative_to(root).as_posix(), "status": "written" if changed else "unchanged"}
-    # AI artifacts are generated snapshots; never merge user prose into them.
+    expected = ExpectedFile.capture(path)
+    if path.exists():
+        old, previous = read_note(path)
+        if (old.get("type") != "paper-ai-analysis" or old.get("paper_uid") != record["paper_uid"]
+                or old.get("system_generated") is not True
+                or old.get("analysis_content_hash") != hashlib.sha256(previous.encode()).hexdigest()):
+            raise ValueError("Existing analysis has local edits or belongs to a different paper")
+        # Preserve additional properties, tags and all user fields on subsequent renders.
+        values = {**old, **values}
+        if previous == generated and {**values, "updated_at": old.get("updated_at")} == old:
+            return {"path": path.relative_to(root).as_posix(), "status": "unchanged"}
+    expected.assert_unchanged()
     write_note(path, values, generated)
     return {"path": path.relative_to(root).as_posix(), "status": "written"}
 
@@ -397,7 +418,7 @@ def apply_user_note_migration(root: Path, settings: Any) -> dict[str, Any]:
             conflicts.append({"source": item["source"], "target": item["target"], "reason": conflict or "target-missing"})
             continue
         link = f"\n## 用户笔记\n\n> 已迁移到 [[{target.relative_to(root).with_suffix('').as_posix()}]]。\n\n<!-- {MIGRATION_MARKER} source={item['source']} sha256={item['content_sha256']} -->\n"
-        new_body = USER_RE.sub(lambda _match: link, body, count=1)
+        new_body = USER_RE.sub(lambda _match, new=link: new, body, count=1)
         expected.assert_unchanged()
         atomic_write(source, dump_frontmatter(frontmatter) + "\n" + new_body.lstrip())
         changed += 1

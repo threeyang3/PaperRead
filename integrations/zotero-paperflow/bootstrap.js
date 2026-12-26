@@ -1360,30 +1360,149 @@ async function syncMigrationSnapshot() {
   }
 }
 
+const archiveReceiptPref = "extensions.paperflow-zotero.archiveReceipts";
+const archiveIssues = new Map();
+let archiveSummary = { state: "waiting", total: 0 };
+let archiveBinding = "";
+let readerHealth = { state: "waiting" };
+
+function archiveHealth() {
+  return {
+    ...archiveSummary, issueCount: archiveIssues.size,
+    issues: Array.from(archiveIssues, ([uid, entry]) => ({ uid, issue: entry.issue })).slice(0, 20),
+    reader: { ...readerHealth },
+  };
+}
+
+function archiveReceipts(id) {
+  const value = JSON.parse(prefGet(archiveReceiptPref, "{}"));
+  if (value?.id !== id) return { id, papers: {} };
+  if (!value.papers || typeof value.papers !== "object" || Array.isArray(value.papers)) {
+    throw Error("请检查本机归档回执。");
+  }
+  return value;
+}
+
+function archiveCheck(valid, issue) {
+  if (!valid) throw Object.assign(new Error(issue), { archiveIssue: issue });
+}
+
+function archiveProblem(uid, error) {
+  const issue = error?.archiveIssue || "同步未完成，请检查 Core 连接及附件";
+  archiveIssues.set(uid, { issue, at: Date.now() });
+  return issue;
+}
+
+async function inspectExisting(client, api, uid, source, old) {
+  const key = old.key || source.mapped_item;
+  archiveCheck(key && (!source.mapped_item || key === source.mapped_item), "已有条目与映射不一致");
+  const item = await api.archiveItem(key);
+  archiveCheck(item && !item.deleted && api.paperUid(item) === uid, "原条目已移除或身份变动，未自动新建");
+  archiveCheck(api.inCollection(item, "PaperFlow"), "已移出 PaperFlow 分类，未自动加回");
+  const status = await client.itemStatus(item.key);
+  const mapping = status?.mapping;
+  const zotero = mapping?.zotero;
+  archiveCheck(status?.linked && mapping.paper_uid === uid && zotero?.item_key === item.key &&
+    String(zotero.library_id) === String(item.libraryID), "请核对条目与文库映射");
+  const actual = await api.archiveDigests(item);
+  const recorded = zotero.attachments || [];
+  const check = (kind, hash) => {
+    const found = actual.filter(a => a.kind === kind && a.sha256 === hash);
+    archiveCheck(found.length === 1, found.length > 1 ? "有重复附件，请人工复核" :
+      (kind === "pdf" ? "PDF 缺失、变动或尚未下载" : "Markdown 缺失、已编辑或尚未下载"));
+    archiveCheck(recorded.some(a => (a.key || a.item_key) === found[0].key && a.sha256 === hash),
+      "附件与记录不一致，请核对映射");
+  };
+  check("pdf", old.pdf || source.pdf_sha256);
+  if (old.markdown) check("markdown", old.markdown);
+  else {
+    // A fresh profile may have no local receipt. Never assume a vanished
+    // managed document can be recreated simply because the receipt is absent.
+    for (const file of recorded) {
+      if (file.sha256 && (file.content_type === "text/markdown" || /\.md$/i.test(file.filename || ""))) {
+        check("markdown", file.sha256);
+      }
+    }
+  }
+  return item;
+}
+
+async function auditArchive(uid, client = coreClient, api) {
+  if (!uid) {
+    const Api = loadZoteroApi();
+    api ??= new Api(Zotero);
+    const selected = api.selectedItems();
+    if (selected.length === 1) uid = api.paperUid(selected[0].parentItem || selected[0]);
+  }
+  if (!uid) return { ok: false, issue: "请选中一篇论文，或输入完整论文编号。" };
+  try {
+    archiveCheck(client, "请先连接本机 Core");
+    const state = await client.readpaperSync(uid);
+    const source = state.papers?.[uid];
+    archiveCheck(state.enabled && source, "此论文尚未纳入自动同步，或同步已停用");
+    archiveCheck(source.source_integrity === "verified", "本机原文或阅读资料未通过核验，请检查文件和 Core 版本");
+    const old = archiveReceipts(state.id).papers[uid];
+    archiveCheck(old?.markdown && old.pdf === source.pdf_sha256, "缺少本版回执，请等待自动同步后再核对");
+    if (!api) api = new (loadZoteroApi())(Zotero);
+    await inspectExisting(client, api, uid, source, old);
+    archiveCheck(old.revision === source.projection_revision, "阅读资料已更新，请等待同步");
+    archiveIssues.delete(uid);
+    return { ok: true, uid, figures: source.resources?.figures?.length || 0,
+      notes: source.resources?.reading_notes?.length || 0 };
+  } catch (error) {
+    return { ok: false, issue: error.archiveIssue || "无法完成复核，请检查论文编号及连接。" };
+  }
+}
+
 async function syncArchivePapers(client, api, active = () => true) {
   const state = await client.readpaperSync();
   if (!active()) return;
   const papers = Object.entries(state.enabled ? state.papers || {} : {});
-  if (!papers.length) return;
-  const pref = "extensions.paperflow-zotero.archiveReceipts";
-  let receipts;
-  try { receipts = JSON.parse(prefGet(pref, "{}")); } catch (_error) {}
-  if (receipts?.id !== state.id || !receipts?.papers) receipts = { id: state.id, papers: {} };
+  if (archiveBinding !== state.id || !state.enabled) archiveIssues.clear();
+  archiveBinding = state.id;
+  for (const uid of archiveIssues.keys()) if (!state.papers?.[uid]) archiveIssues.delete(uid);
+  archiveSummary = { state: state.enabled ? "running" : "disabled", total: papers.length,
+    paused: state.paused || 0, errors: state.errors || 0, sourceCheckedAt: state.checked_at };
+  if (!state.enabled) return;
+  const receipts = archiveReceipts(state.id);
+  let auditBudget = 1;
   for (const [uid, source] of papers) {
     if (!active()) break;
     try {
       const old = receipts.papers[uid] || {};
-      let item = old.key && await api.findItemByKey(old.key);
-      let access;
-      if (item?.deleted) continue;
-      if (!item || api.paperUid(item) !== uid || old.pdf !== source.pdf_sha256) {
+      const revision = source.projection_revision;
+      archiveCheck(!source.source_integrity || source.source_integrity === "present", "本机原文或阅读资料待核对");
+      const unchanged = revision && old.key && old.markdown && old.pdf === source.pdf_sha256 &&
+        old.revision === revision && (!source.mapped_item || source.mapped_item === old.key);
+      if (unchanged) {
+        // Rotate through overdue items instead of hashing the library on every tick.
+        const due = archiveIssues.has(uid)
+          ? Date.now() - archiveIssues.get(uid).at > 15 * 60_000
+          : Date.now() - (old.checkedAt || 0) > 24 * 60 * 60_000;
+        if (!due || !auditBudget) continue;
+        auditBudget--;
+        const result = await auditArchive(uid, client, api);
+        if (!active()) return;
+        archiveCheck(result.ok, result.issue);
+        old.checkedAt = Date.now();
+        prefSet(archiveReceiptPref, JSON.stringify(receipts));
+        continue;
+      }
+      let item, access;
+      if (revision && (old.key || source.mapped_item)) {
+        item = await inspectExisting(client, api, uid, source, old);
+      } else if (old.key) {
+        item = await api.findItemByKey(old.key);
+        archiveCheck(item && !item.deleted && api.paperUid(item) === uid, "原条目已移除或身份变动，未自动新建");
+      }
+      if (!item || (old.pdf && old.pdf !== source.pdf_sha256)) {
         const { paper } = await client.getPaper(uid);
         if (paper?.paper_uid !== uid) throw new Error("Core paper identity changed");
         const pdf = await client.paperPdf(uid);
         if (pdf.sha256 !== source.pdf_sha256) throw new Error("Core PDF differs from archive");
         if (!active()) break;
         archiveWrites.add(uid);
-        item = (await api.createBibliographicItem(paper, "PaperFlow")).item;
+        if (!item) item = (await api.createBibliographicItem(paper, "PaperFlow")).item;
         if (api.paperUid(item) !== uid) throw new Error("Zotero paper identity differs from archive");
         access = await mappingAccess(client, item, uid);
         if (!active()) break;
@@ -1394,20 +1513,25 @@ async function syncArchivePapers(client, api, active = () => true) {
         throw new Error("Missing Markdown for archive paper");
       }
       if (!active()) break;
-      if (old.key === item.key && old.pdf === source.pdf_sha256 && old.markdown === rendered.content_sha256) continue;
-      access ??= await mappingAccess(client, item, uid);
-      if (!active()) break;
-      archiveWrites.add(uid);
-      await api.attachAiMarkdown(item, rendered.content, { filename: rendered.filename, sha256: rendered.content_sha256 });
-      await syncItemMapping(api, item, client, uid, { access });
-      receipts.papers[uid] = { key: item.key, pdf: source.pdf_sha256, markdown: rendered.content_sha256 };
-      prefSet(pref, JSON.stringify(receipts));
+      if (!(old.key === item.key && old.pdf === source.pdf_sha256 && old.markdown === rendered.content_sha256)) {
+        access ??= await mappingAccess(client, item, uid);
+        if (!active()) break;
+        archiveWrites.add(uid);
+        await api.attachAiMarkdown(item, rendered.content, { filename: rendered.filename, sha256: rendered.content_sha256 });
+        await syncItemMapping(api, item, client, uid, { access });
+      } else if (!revision) continue;
+      receipts.papers[uid] = { key: item.key, pdf: source.pdf_sha256, markdown: rendered.content_sha256,
+        ...(revision ? { revision, checkedAt: Date.now() } : {}) };
+      prefSet(archiveReceiptPref, JSON.stringify(receipts));
+      archiveIssues.delete(uid);
     } catch (error) {
-      Zotero.debug?.(`PaperFlow ReadPaper sync (${uid}): ${error}`);
+      const issue = archiveProblem(uid, error);
+      Zotero.debug?.(`PaperFlow ReadPaper sync (${uid}): ${issue}`);
     } finally {
       archiveWrites.delete(uid);
     }
   }
+  if (active()) archiveSummary = { ...archiveSummary, state: "checked", checkedAt: Date.now() };
 }
 
 function startArchivePolling() {
@@ -1428,7 +1552,8 @@ function startArchivePolling() {
         if (Api) await syncArchivePapers(client, new Api(Zotero), () => active() && client === coreClient);
       }
     } catch (error) {
-      Zotero.debug?.(`PaperFlow ReadPaper Core unavailable: ${error}`);
+      archiveSummary = { ...archiveSummary, state: "error" };
+      Zotero.debug?.("PaperFlow ReadPaper Core or receipts unavailable");
     } finally {
       if (active()) timer = timers.setTimeout(poll, 60_000);
     }
@@ -1469,6 +1594,7 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
         fingerprint = null;
         currentClient = client;
         readerStatusClient = client;
+        readerHealth = { state: "waiting" };
         refreshNeeded = readerStatuses.size > 0;
         readerStatuses.clear();
         let state = JSON.parse(prefGet(pref, "null") || "null");
@@ -1511,6 +1637,7 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
                 (discussion ? !receipt.discussion_id : typeof receipt.analysis_reused !== "boolean")) {
               throw Error("Core 未返回本篇论文的保存回执。");
             }
+            if (!closed && client === coreClient) readerHealth.lastSaved = Date.now();
             update(packet.paper_uid, discussion ? "已归档追问" : "已保存整篇分析", true);
             if (!discussion && !receipt.analysis_reused && !closed && readingWorkflow?.client === client) {
               try { await readingWorkflow.saved(packet, askedAt); }
@@ -1520,7 +1647,11 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
           },
         });
       }
-      if (!(await IOUtils.exists(path))) return;
+      if (!(await IOUtils.exists(path))) {
+        readerHealth = { ...readerHealth, state: "missing", checkedAt: Date.now() };
+        fingerprint = null;
+        return;
+      }
       const stamp = async file => {
         const stat = await IOUtils.stat(file);
         return String(stat.lastModified) + "/" + stat.size;
@@ -1530,9 +1661,20 @@ function startReaderDiscussions(win = Zotero.getMainWindow?.()) {
       if (revision === fingerprint) return;
       const { Sqlite } = win.ChromeUtils.importESModule("resource://gre/modules/Sqlite.sys.mjs");
       db = await Sqlite.openConnection({ path, readOnly: true });
-      if (!closed && await consumer.scan(db)) fingerprint = revision;
-    } catch (error) {
-      Zotero.debug?.("PaperFlow Reader: " + (error.message || error));
+      if (closed || client !== coreClient) return;
+      try { await consumer.checkSchema?.(db); }
+      catch (_error) {
+        readerHealth = { ...readerHealth, state: "incompatible", checkedAt: Date.now() };
+        return;
+      }
+      const complete = await consumer.scan(db);
+      if (closed || client !== coreClient) return;
+      if (complete) fingerprint = revision;
+      readerHealth = { ...readerHealth, state: complete ? "ready" : "partial", checkedAt: Date.now() };
+    } catch (_error) {
+      fingerprint = null;
+      readerHealth = { ...readerHealth, state: "unavailable", checkedAt: Date.now() };
+      Zotero.debug?.("PaperFlow Reader: automatic history check unavailable");
     } finally {
       try { if (db) await db.close(); }
       finally {
@@ -1775,6 +1917,8 @@ function startup(data = {}) {
     readerDiscussionStatus,
     installedVault: () => Boolean(configuredCore()?.localSession),
     status: authenticatedCoreStatus,
+    archiveHealth,
+    auditArchive: uid => auditArchive(uid),
     async jobs() {
       const client = configuredCore();
       if (!client) throw new Error("尚未配对");

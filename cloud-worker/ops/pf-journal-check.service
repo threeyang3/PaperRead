@@ -1,0 +1,29 @@
+[Unit]
+Description=PaperFlow read-only journal and delivery receipt reconciliation
+ConditionPathExists=/var/lib/paperflow-write/notes.sqlite3
+
+[Service]
+Type=oneshot
+User=paperflow-write
+Group=paperflow-write
+SupplementaryGroups=pf-delivery
+ExecStart=/usr/bin/python3 -IB /opt/pf-cloud/bin/journal_health.py
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/paperflow-write /var/lib/paperflow-publish/receipts
+InaccessiblePaths=-/etc/paperflow-publish -/var/lib/paperflow-gemini -/var/lib/pf-cloud/turns
+PrivateNetwork=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+Nice=10
+CPUQuota=20%
+MemoryMax=96M
+TasksMax=4
+TimeoutStartSec=90

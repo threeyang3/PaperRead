@@ -13,7 +13,7 @@ ROOT = Path("/var/lib/pf-cloud")
 
 def process(payload: dict, root: Path) -> dict:
     op = payload.get("op")
-    if op in {"publish", "receipt"}:
+    if op in {"publish", "receipt", "retry"}:
         from turns import handle
 
         return handle(payload, root / "turns")

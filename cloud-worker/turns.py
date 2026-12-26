@@ -52,35 +52,92 @@ def _save(path, value):
             tmp.unlink(missing_ok=True)
 
 
+def _receipt(path):
+    if not os.path.lexists(path):
+        return {}
+    saved = _load(path)
+    _check(digest(saved["id"]) == path.stem)
+    digest(saved["sha256"])
+    _check(saved["status"] in ("published", "failed", "retry"))
+    if saved["status"] == "published":
+        _check(
+            isinstance(saved.get("commit"), str) and re.fullmatch("[0-9a-f]{40}", saved["commit"])
+        )
+    if saved["status"] == "retry":
+        _check(type(saved["retry_after"]) in (int, float) and 0 < saved["retry_after"] < 10**12)
+    if "attempt" in saved:
+        digest(saved["attempt"])
+    return saved
+
+
+def _queued(path, saved, expected):
+    turn = _load(path)
+    retry_of = turn.pop("_retry_of", None)
+    _check(validate(turn) == expected and turn["id"] == path.stem)
+    # A retry must refer to this *specific* failure. The old failed receipt
+    # stays visible to the unprivileged bridge and is never overwritten by it.
+    pending_retry = (
+        saved.get("status") == "failed"
+        and retry_of is not None
+        and retry_of == saved.get("attempt", "legacy")
+    )
+    return turn, pending_retry
+
+
+def _capacity(queue, receipts):
+    # Reclaim bodies even if a client disconnected before taking its receipt.
+    # A corrupt/unmatched pair stays untouched for manual inspection.
+    paths = list(queue.glob("*.json"))
+    if len(paths) < 128:
+        return
+    active = len(paths)
+    for path in paths:
+        try:
+            saved = _receipt(receipts / path.name)
+            if saved.get("status") in ("published", "failed"):
+                _, pending = _queued(path, saved, saved["sha256"])
+                if not pending:
+                    path.unlink()
+                    active -= 1
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            continue
+    _check(active < 128)
+
+
 def handle(payload: dict, state: Path) -> dict:
     """Called only by the restricted SSH bridge. No access to Git or its key."""
-    if payload.get("op") == "publish":
+    op = payload.get("op")
+    if op in ("publish", "retry"):
         _check(set(payload) == {"op", "turn"})
         fingerprint = validate(payload["turn"])
         key = payload["turn"]["id"]
     else:
-        _check(payload.get("op") == "receipt" and set(payload) == {"op", "id", "sha256"})
+        _check(op == "receipt" and set(payload) == {"op", "id", "sha256"})
         key, fingerprint = digest(payload["id"]), digest(payload["sha256"])
     result = {"id": key, "sha256": fingerprint}
     queue = state / "outbox"
     path, receipt = queue / f"{key}.json", state / "receipts" / f"{key}.json"
     with (queue / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if receipt.exists():
-            saved = _load(receipt)
-            _check(saved["id"] == key and saved["sha256"] == fingerprint)
-            if saved["status"] == "published":
-                # Only keep the non-content receipt once the client has polled.
-                path.unlink(missing_ok=True)
-                return {**result, "status": "published", "commit": saved["commit"]}
-            if saved["status"] == "failed":
+        saved = _receipt(receipt)
+        if saved:
+            _check(saved["sha256"] == fingerprint)
+        pending = False
+        if os.path.lexists(path):
+            _, pending = _queued(path, saved, fingerprint)
+        if saved.get("status") == "published":
+            path.unlink(missing_ok=True)
+            return {**result, "status": "published", "commit": saved["commit"]}
+        if saved.get("status") == "failed" and not pending:
+            path.unlink(missing_ok=True)
+            if op != "retry":
                 return {**result, "status": "failed"}
-        if path.exists():
-            _check(validate(_load(path)) == fingerprint)
-        elif payload["op"] == "receipt":
-            return {**result, "status": "missing"}
-        else:
-            _check(sum(1 for _ in queue.glob("*.json")) < 128)
+            _capacity(queue, receipt.parent)
+            _save(path, {**payload["turn"], "_retry_of": saved.get("attempt", "legacy")})
+        elif not path.exists():
+            if op == "receipt" or (op == "retry" and not saved):
+                return {**result, "status": "missing"}
+            _capacity(queue, receipt.parent)
             _save(path, payload["turn"])
         return {**result, "status": "queued"}
 
@@ -168,7 +225,7 @@ def _publish(home, turn):
     import publisher as pub
 
     validate(turn)
-    with tempfile.TemporaryDirectory(dir=home, prefix="turn-") as tmp:
+    with pub.repository_lock(home), tempfile.TemporaryDirectory(dir=home, prefix="turn-") as tmp:
         work = Path(tmp) / "checkout"
         work.mkdir(mode=0o700)
 
@@ -206,16 +263,14 @@ def _publish(home, turn):
         staged = git("diff", "--cached", "--no-renames", "--name-only", "-z", base)
         _check({p.decode() for p in staged.split(b"\0") if p} == changed)
         if not changed:
-            _check(pub._main(git) == base)
+            pub._confirm(git, base)
             return base
         tree = pub.sha(git("write-tree"))
         pub._check_tree(git("ls-tree", "-rlz", tree))
         target = pub.sha(
             git("commit-tree", tree, "-p", base, "-m", "Archive approved GPT Pro follow-up")
         )
-        _check(pub._main(git) == base)
-        git("push", "--no-follow-tags", pub.REMOTE, f"{target}:{pub.REF}")
-        _check(pub._main(git) == target)
+        pub.push_checked(git, base, target)
         return target
 
 
@@ -229,26 +284,41 @@ def scan(state: Path):
             if not re.fullmatch(r"[a-f0-9]{64}\.json", path.name):
                 continue
             receipt = state / "receipts" / path.name
-            saved = _load(receipt) if receipt.exists() else {}
-            if saved and (saved["status"] != "retry" or saved["retry_after"] > time.time()):
-                continue
             try:
-                turn = _load(path)
-                fingerprint = validate(turn)
-                _check(turn["id"] == path.stem)
+                saved = _receipt(receipt)
+                if saved.get("status") == "published":
+                    continue
+                if saved.get("status") == "retry" and saved["retry_after"] > time.time():
+                    continue
                 if saved:
-                    _check(saved["sha256"] == fingerprint)
+                    turn, pending = _queued(path, saved, saved["sha256"])
+                    if saved["status"] == "failed" and not pending:
+                        continue
+                    fingerprint = saved["sha256"]
+                else:
+                    turn = _load(path)
+                    fingerprint = validate(turn)
+                    _check(turn["id"] == path.stem)
             except Exception:
                 # Never log client input or filesystem details.
                 print("Invalid public reply in queue", flush=True)
                 continue
-            result = {"id": path.stem, "sha256": fingerprint, "status": "failed"}
+            result = {
+                "id": path.stem,
+                "sha256": fingerprint,
+                "status": "failed",
+                "attempt": os.urandom(32).hex(),
+            }
             try:
                 result.update(commit=_publish(home, turn), status="published")
             except Exception:
-                if not saved:
+                if not saved or saved["status"] == "failed":
                     result.update(status="retry", retry_after=time.time() + 180)
-            _save(receipt, result)
+            try:
+                _save(receipt, result)
+            except OSError:
+                print("Public reply receipt needs review", flush=True)
+                continue
             if result["status"] == "published":
                 try:
                     Path("/var/lib/paperflow-publish/refresh").touch()

@@ -4,16 +4,22 @@ PaperFlow connects Zotero's PDF reader to an Obsidian Vault through a local Core
 You can read and annotate in Zotero, keep a private notebook in Obsidian, and
 reuse analyses already produced in a browser or saved in a ReadPaper archive.
 
+## 1.8.0 稳定性更新
+
+本分支的 1.8.0 支持在 Obsidian 检查文库和发布状态，在 Zotero 逐篇核对 PDF、分类和分析附件。已有精读可以直接整理为研究档案，无需重新调用模型。升级前先备份文库和发布队列。[升级、修复与回退指南](docs/stability-1.8.md)
+
+[GitHub 最新正式版](https://github.com/threeyang3/PaperRead/releases/latest) 可能早于本分支。请核对下载页的版本号，再使用对应功能。
+
 ## 本机阅读与换机
 
-- **PaperFlow 1.7.6 支持选目录安装。** 解压后双击安装器，选好 Obsidian 论文库，安装器会自动准备专用 Python 和 Git，安装 Core 和两个 PaperFlow 插件、初始化仓库并开启 ReadPaper 同步。首次重新打开 Zotero 后，在 **工具 → 插件** 中打开 **PaperFlow for Zotero** 开关，即可自动连接所选库，无需复制令牌。[图形安装与首次打开](docs/getting-started.md)
+- **PaperFlow 支持选目录安装。** 解压后双击安装器，选好 Obsidian 论文库，安装器会自动准备专用 Python 和 Git，安装 Core 和两个 PaperFlow 插件、初始化仓库并开启 ReadPaper 同步。首次重新打开 Zotero 后，在 **工具 → 插件** 中打开 **PaperFlow for Zotero** 开关，即可自动连接所选库，无需复制令牌。[图形安装与首次打开](docs/getting-started.md)
 - macOS 上的 Core 意外退出后会自动恢复。Zotero 保持打开，GPT Pro 在断线期间收到的回复会补入论文章节和讨论日志。开启自动发布的库会继续同步到 ReadPaper。[断线恢复](docs/installation/macos.md#已安装论文库的断线恢复)
-- 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。已有库保留原论文、PDF、分析和私人笔记，在新电脑运行安装器并选择已有库即可连接两个客户端。[下载 1.7.6 安装包](https://github.com/threeyang3/PaperRead/releases/download/v1.7.6/PaperFlow-Offline-Installer-1.7.6.zip) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
+- 首次安装或换机时，从同一构建安装 Core、Obsidian 插件和 Zotero 插件。已有库保留原论文、PDF、分析和私人笔记，在新电脑运行安装器并选择已有库即可连接两个客户端。[下载最新正式版](https://github.com/threeyang3/PaperRead/releases/latest) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md) · [搬迁已有库](docs/installation/move-workspace.md)
 - 在 Obsidian 控制中心的 **分析已有论文** 复制当前论文的提示词，通过 Zotero 的 GPT Pro 在 Edge 分析，再点 **导入已复制的 GPT Pro 回复**。已有结果也可直接选 JSON 文件。展开 **ReadPaper 仓库与其他分析后端** 可开启归档 PDF 和解读自动同步，之后在 Obsidian 的 Paper Hub 和 Zotero 的 PaperFlow 集合查看更新。[ReadPaper 目录与论文](docs/readpaper.md) · [GPT Pro 设置与日常用法](docs/web-analysis-exchange.md)
 - **Mac 上的 ChatGPT 可以按论文续聊。** 在 Zotero 的 GPT Pro 侧栏提问，PaperFlow 阅读助手会在日常 Edge 的后台打开这篇论文的对话，确认连接后发送。切回时继续原对话。[首次启用阅读助手](docs/web-analysis-exchange.md#mac-按论文切换-chatgpt-对话)
 
-- **可为每个论文库开启 GPT Pro 追问自动发布。** Zotero 的新回复会自动更新精读、讨论日志和索引。从 1.7.5 开始，在开启或恢复发布时还会核对历史问答，补齐阅览室缺少的记录。[自动发布设置](docs/readpaper.md#自动发布-zotero-gpt-pro-追问到阅览室)
-- **开发版可选服务器同步。** 服务器检查公开资料更新、生成每日发现清单，并接收已授权的公开追问。本机负责离线阅读、私有 PDF、文库与标注。[部署与数据范围](cloud-worker/README.md) · [使用说明](docs/readpaper.md)
+- **可为每个论文库开启 GPT Pro 追问自动发布。** Zotero 的新回复会自动更新精读、讨论日志和索引。本机发布模式会在开启或恢复时补发缺少的历史问答。绑定服务器后，仅处理符合当前公开授权的问答。[自动发布设置](docs/readpaper.md#自动发布-zotero-gpt-pro-追问到阅览室)
+- **可选服务器同步。** 服务器检查公开资料更新、生成每日发现清单，并接收已授权的公开追问。本机负责离线阅读、私有 PDF、文库与标注。[部署与数据范围](cloud-worker/README.md) · [使用说明](docs/readpaper.md)
 - 新的公开论文分析统一写入 **ReadPaper**。在档案根目录按 `paper_uid` 查 `analysis-index.json`，可以找到精读笔记、历史 Feed 分析和网页 AI 结果。日常使用可以关闭 Feed 订阅和发布。[公共论文档案](https://github.com/threeyang3/ReadPaper)
 
 The application and each Vault are separate:
@@ -39,7 +45,7 @@ ArXiv-data snapshot. [Repository guide](docs/repository-separation.md)
 
 Extract the desktop installer and select your Obsidian vault. It sets up Python,
 Git, Core and both client plugins. The first installation needs internet access.
-[Download PaperFlow 1.7.6](https://github.com/threeyang3/PaperRead/releases/tag/v1.7.6) · [Setup guide](docs/getting-started.md)
+[Latest PaperFlow release](https://github.com/threeyang3/PaperRead/releases/latest) · [Setup guide](docs/getting-started.md)
 
 If you installed the Core CLI manually, you can initialize a vault and check a first paper.
 
@@ -93,7 +99,7 @@ Direct PDF editing remains disabled.
 ## Zotero 主阅读前端
 
 PaperFlow 把 Zotero 作为论文管理和 PDF 阅读的主要前端，Obsidian PDF 功能保留为兼容模式。
-1.7.6 支持直接从 arXiv 保存到 Zotero 个人文库，可保留在未分类或放入任意分类。Core 自动建立论文主页，PDF 到齐后补上原文链接。打开当前 PDF，在 Zotero 的 GPT Pro 阅读侧栏提问；新网页回复会自动进入 Papers 的对应章节和讨论日志。需要完整结构化分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…** 准备提示词。[网页分析步骤](docs/web-analysis-exchange.md)
+可直接从 arXiv 保存到 Zotero 个人文库，可保留在未分类或放入任意分类。Core 自动建立论文主页，PDF 到齐后补上原文链接。打开当前 PDF，在 Zotero 的 GPT Pro 阅读侧栏提问；新网页回复会自动进入 Papers 的对应章节和讨论日志。需要完整结构化分析时，右键论文选择 **PaperFlow：使用 GPT Pro 分析…** 准备提示词。[网页分析步骤](docs/web-analysis-exchange.md)
 
 **本地开发版**可以在 Zotero 选择 **GPT Pro 精读…**，确认后通过 macOS 的 ChatGPT 论文模式精读当前 PDF。也可在 **控制中心 → 队列** 开启首次打开或新收藏时自动精读，默认关闭。GPT Pro 提供全文文本，需查看原始图表时可手动附上 PDF。精读后可在 Zotero 或 Obsidian 查看正文、核对疑点。原版 GPT Pro 可继续独立更新。[开发版操作与状态说明](docs/web-analysis-exchange.md#本地开发版的快速精读)
 

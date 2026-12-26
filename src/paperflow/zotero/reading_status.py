@@ -181,7 +181,11 @@ def reading_status(
     # Read the persisted settings directly. Importing the publication worker here
     # would load the entire analysis and PDF pipeline on the first pane refresh.
     runtime = root / ".paperflow/runtime"
-    settings = runtime / "readpaper-publication.json"
+    queue = "readpaper-publication-v2"
+    settings = runtime / (queue + ".json")
+    if not settings.exists() and not settings.is_symlink():
+        queue = "readpaper-publication"
+        settings = runtime / (queue + ".json")
     config = _object(root, settings)
     # Do not promise privacy when the on-disk setting could not be read.
     try:
@@ -210,7 +214,7 @@ def reading_status(
             root,
             ".paperflow",
             "state",
-            "readpaper-publication",
+            queue,
             sha256_bytes(config["remote"].encode()),
         )
     except (OSError, ValueError, RuntimeError):

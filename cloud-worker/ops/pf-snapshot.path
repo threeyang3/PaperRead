@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the public MCP snapshot when the delivery planner updates the catalog
+
+[Path]
+PathChanged=/var/lib/pf-cloud/public/catalog.json
+Unit=paperflow-refresh.service
+
+[Install]
+WantedBy=multi-user.target

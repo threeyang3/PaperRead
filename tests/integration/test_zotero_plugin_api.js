@@ -606,6 +606,7 @@ async function testAttachmentRetries() {
   const originalIO = sandbox.IOUtils;
   sandbox.IOUtils = {
     async write(path, data) { files.set(path, data); },
+    async stat(path) { return { size: files.get(path).byteLength }; },
     async read(path) { if (!files.has(path)) throw Error("missing"); return files.get(path); },
   };
   let failOnce = true;
@@ -651,6 +652,17 @@ async function testAttachmentRetries() {
     assert.equal(attachments.length, 4, "keep each distinct version once");
     assert.deepEqual(attachments[0].annotations, ["my highlight"]);
     assert.equal(files.get(1), pdf);
+    Object.assign(parent, { key: "PARENT01", libraryID: 1 });
+    runtime.Libraries = { userLibraryID: 1 };
+    runtime.Items.getByLibraryAndKeyAsync = async () => parent;
+    assert.equal(await api.archiveItem(parent.key), parent);
+    assert.equal(await api.archiveItem("OTHER001"), null);
+    const digests = await api.archiveDigests(parent);
+    assert.deepEqual(Array.from(digests, f => f.kind), ["pdf", "markdown", "markdown", "pdf"]);
+    assert.equal(digests[1].sha256, createHash("sha256").update(text).digest("hex"));
+    files.delete(2);
+    assert.equal((await api.archiveDigests(parent))[1].sha256, "");
+    assert.equal(attachments.length, 4, "audit never recreates a lost file");
   } finally { sandbox.IOUtils = originalIO; }
 }
 
@@ -1001,3 +1013,16 @@ main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
+
+async function testReadOnlyChatFormatCheck() {
+  const { PaperFlowReaderDiscussions } = require("../../integrations/zotero-paperflow/src/reader-discussions.js");
+  const state = { since: 100, conversations: {} };
+  const reader = new PaperFlowReaderDiscussions({ state });
+  const queries = [];
+  await reader.checkSchema({ async execute(sql) { queries.push(sql); } });
+  assert.equal(queries.length, 2);
+  assert.ok(queries.every(q => /^\s*SELECT/i.test(q) && /LIMIT 0$/.test(q)));
+  await assert.rejects(reader.checkSchema({ execute() { throw Error("missing column"); } }), /missing column/);
+  assert.deepEqual(state, { since: 100, conversations: {} });
+}
+testReadOnlyChatFormatCheck().catch(error => { console.error(error); process.exitCode = 1; });

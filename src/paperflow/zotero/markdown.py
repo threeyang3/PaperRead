@@ -156,7 +156,26 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
         label = "整篇分析已归档"
     if mcp and label == "待精读":
         label = "已同步 MCP 分析与讨论，尚未完成本地结构化分析"
+    if notes:
+        from paperflow.research_archive import historical_sections, public_pdf, source_details
+
+        source, provenance = source_details(notes)
+        if not mcp and label in {"待精读", "仅有追问"}:
+            label = f"已归档 {source}，尚无本地结构化精读"
+        if status != "complete" and summary in {"尚未执行 AI 分析。", "待分析"}:
+            summary = ""
     sections = [f"# {title}", "", f"> {label} · 本版追问 {len(turns)} 轮"]
+    if notes:
+        # Keep working offline links, with the original arXiv version available
+        # to a reader on another device. Never project an arbitrary source URL.
+        origin = [source]
+        if provenance:
+            origin.append(provenance)
+        if source_pdf := public_pdf(record):
+            origin.append(f"[arXiv v{record['paper_arxiv_version']}]({source_pdf})")
+        sections.extend(["", " · ".join(origin)])
+        if status != "complete" and (historical := historical_sections(notes)):
+            sections.extend(["", "## 历史分析原文", "", "\n\n".join(historical)])
     if mcp:
         sections += ["", mcp]
     if review:
@@ -166,7 +185,7 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
         sections += ["", comparison_markdown(root, reading["version_comparison"], wiki=False)]
     if summary:
         sections += ["", "## 一句话概述", "", summary]
-    elif not mcp and status not in {"complete", "running"}:
+    elif not mcp and not notes and status not in {"complete", "running"}:
         sections += ["", "可在 Zotero 中选择「准备 GPT Pro 精读」，补充整篇分析。"]
     chapters = {c["key"]: c for c in reading["chapters"]}
     for key, label in [
@@ -204,7 +223,7 @@ def build_ai_markdown(record: dict[str, Any], *, zotero_item_key: str = "", root
                 sections += [f"- [后续讨论 · {len(turns)}]({log.as_uri()})"]
     if questions:
         sections += ["", "## 费曼问题", "", *[f"- [ ] {value}" for value in questions]]
-    sections += ["", "---", "", "> 本页是 AI Raw 的系统管理投影；个人答案、复盘和复现记录请写入独立用户文档。", ""]
+    sections += ["", "---", "", "> 本页由 PaperFlow 根据现有阅读资料生成。个人答案、复盘和复现记录请写入独立用户文档。", ""]
     return dump_frontmatter(frontmatter) + "\n" + "\n".join(sections)
 
 

@@ -7,7 +7,7 @@ from jinja2.sandbox import SandboxedEnvironment
 from paperflow.ai.evidence_review import review_markdown
 from paperflow.revisions import comparison_markdown
 from paperflow.utils import atomic_write, iso_beijing, now_beijing
-from paperflow.reading import reading_links
+from paperflow.reading import load_reading, reading_links
 from paperflow.mcp_analysis import current_mcp_section, mcp_overview
 from paperflow.i18n import tr
 from .frontmatter import preserve_user_fields, read_note, write_note
@@ -87,8 +87,9 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
     write_analysis = settings is not None and (complete or bool(discussions))
     links = template_values["links"]
     mcp = current_mcp_section(root, settings, context_record, ui_locale) if settings else ""
-    if mcp:
-        template_values["links"]["ai_analysis"] = hub_links(root, settings, context_record)["ai_analysis"]
+    material = load_reading(root, record)[0] if settings and navigation and not mcp and not write_analysis else []
+    if mcp or material:
+        links["ai_analysis"] = hub_links(root, settings, context_record)["ai_analysis"]
     if discussions:
         sections = dict(template_values.get("sections") or {})
         for key, entries in discussions.items():
@@ -159,6 +160,13 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
         heading = "Further reading and discussion" if ui_locale == "en" else "精读与讨论"
         body = body.rstrip() + f"\n\n## {heading}\n\n{navigation}\n"
         analysis_body = analysis_body.rstrip() + f"\n\n## {heading}\n\n{archive or navigation}\n"
+    if material:
+        from paperflow.research_archive import archive_hub, material_body
+
+        english = ui_locale == "en"
+        body = archive_hub(root, context_record, material, body, root / links["ai_analysis"], english=english)
+        analysis_body = material_body(root, context_record, material, english=english)
+        write_analysis = True
     if not note_path.exists() and not USER_RE.search(body):
         # Keep the legacy marker for newly created notes so older extensions
         # and the formal user-note migration can still recognize ownership.
@@ -276,6 +284,8 @@ def render_paper(root: Path, record: dict[str, Any], note_path: Path, import_met
     save_user_record(root, record, values)
     if write_analysis or mcp:
         snapshot = {**record, "note_path": note_path.relative_to(root).as_posix()}
+        if material:
+            snapshot.update(ai_summary_short="", ai_recommendation="")
         if not snapshot.get("ai_analysis_status"):
             snapshot["ai_analysis_status"] = "complete" if complete else "pending"
         ensure_ai_analysis_note(

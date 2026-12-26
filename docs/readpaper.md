@@ -6,11 +6,11 @@ ReadPaper 是新公开分析的统一存放位置。它用 `paper_uid` 关联目
 git clone https://github.com/threeyang3/ReadPaper.git ReadPaper
 ```
 
-PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local:`。手稿可以只有题名。在 Zotero 建立书目条目后，PaperFlow 首次使用它时会自动编号。已绑定的编号可在条目「其他（Extra）」的 `PaperFlow UID` 行查看。归档时将完整值填入 ReadPaper 的 `metadata.json` 的 `id`；Obsidian 论文笔记属性和精读、讨论索引都用同一个 `paper_uid`。后来补齐 DOI 或上传新版 PDF 时继续沿用原编号。
+PaperFlow 支持四种论文编号，包括 `arxiv:`、`doi:`、`url:` 和 `local:`。手稿可以只有题名。在 Zotero 建立书目条目后，PaperFlow 首次使用它时会自动编号。已绑定的编号可在条目「其他（Extra）」的 `PaperFlow UID` 行查看。归档时将完整值填入 ReadPaper 的 `metadata.json` 的 `id`；Obsidian 论文笔记属性和精读、讨论索引都用同一个 `paper_uid`。后来补齐 DOI 或上传新版 PDF 时继续沿用原编号。
 
 ## 自动同步到 Obsidian 和 Zotero
 
-在 Obsidian 的 **PaperFlow 控制中心 → 分析已有论文 → ReadPaper 仓库与其他分析后端** 填入本机 ReadPaper 仓库目录，选择网页分析来源（默认 ChatGPT），点一次 **开启归档 PDF 和解读自动同步**。使用已跟踪上游分支的 Git checkout，让本 Vault 的 Core 保持运行。Zotero 使用连到同一 Core 的 PaperFlow 插件。Core 和两个插件均需使用 1.6.0 或更高版本。
+在 Obsidian 的 **PaperFlow 控制中心 → 分析已有论文 → ReadPaper 仓库与其他分析后端** 填入本机 ReadPaper 仓库目录，选择网页分析来源（默认 ChatGPT），点一次 **开启归档 PDF 和解读自动同步**。使用已跟踪上游分支的 Git checkout，让本 Vault 的 Core 保持运行。Zotero 使用连到同一 Core 的 PaperFlow 插件。使用下述 1.8 功能时，请安装同一构建的 Core 和两个插件。
 
 - **从 ChatGPT 开始**。将讨论保存进 ReadPaper 对应论文的精读或讨论文件，再提交到仓库。也可以将 GPT Pro 的结构化回复直接导入 Vault。普通网页的私人对话需要先完成其中一种交接。
 - **在 Obsidian 看**。Core 约每五分钟尝试快进本机 checkout，刷新 Dashboard 中的 ReadPaper 目录。有可验证 PDF 的论文自动加入 Paper Hub，已有精读、历史讨论与配图随档案更新。打开论文主页中的 **AI 分析** 可查看已经公开保存的 MCP 分析与讨论。
@@ -19,16 +19,22 @@ PaperFlow 1.7.0 支持四种论文编号：`arxiv:`、`doi:`、`url:` 和 `local
 
 本机结构化分析使用开启时所选来源的 `notes/paperflow/<provider>.json`，并保留更新的本机分析。仓库中的普通 Markdown 精读和历史讨论以原样快照供阅读。通过 GPT Pro 协议导入的结构化追问还会进入对应分析章节。该同步负责从仓库读取。要从 Zotero 自动发布追问，可为这个 Vault 开启下面的发布设置。
 
-当前开发版的控制中心使用精简回执，避免论文较多时截断同步结果。也可以在命令行
+控制中心使用精简回执，避免论文较多时截断同步结果。也可以在命令行
 运行 `paperflow readpaper auto-sync status --vault "<Vault>" --summary` 查看总数和首个问题。
 某篇论文更新失败时，计数仍包含它上次成功同步的版本。去掉 `--summary` 可查看每篇的
 哈希和完整错误列表。`readpaper retry-writebacks` 也支持 `--summary`，仍会实际重试写回。
 旧版命令行明确拒绝 `--summary` 时，控制中心会自动去掉这个参数重试一次。
 
-当前开发版的 Zotero 插件在自动关联新条目前会确认 Core 能检查重复绑定。如果提示升级，
+Zotero 插件在自动关联新条目前会确认 Core 能检查重复绑定。如果提示升级，
 请更新并重启当前 Vault 的 Core 后再重试。已有的正确关联可以继续使用。
 
-### 可选的服务器同步（开发版）
+### 检查与恢复单篇论文
+
+在控制中心打开 **ReadPaper 仓库与其他分析后端**，先点 **检查本机文库与发布状态**。若有本机 PDF 但同步停滞，填入完整的 `paper_uid`，再点 **核验并恢复本篇同步**。这一步会重新导入可验证的本机资料并更新同步记录，不联网下载 PDF。原文缺失时可使用 **从档案加入这篇论文**。
+
+在 Zotero 的 **设置 → PaperFlow → 归档与追问核验** 选 **只读核对这一篇**，检查当前附件、文库映射和分类。已有精读但缺少 AI 分析页时，先用 `research-archive` 预览，再决定是否重建。研究档案标出历史分析的出处，资料不全时保留原稿入口，不会自动调用模型或生成评分。[1.8 操作与回退指南](stability-1.8.md)
+
+### 可选的服务器同步
 
 配置[服务器后台任务](../cloud-worker/README.md)后，Core 定期通过本机 SSH 查询云端清单，只有公开提交变化时才更新工作副本。工作副本有未提交改动、清单过期或网络不可用时会停止本轮同步，保留已有资料。Dashboard 下的 **PaperFlow Discovery** 会显示新版和相关论文，供自行选择。修改此页后，Core 会保留你的修改并停止覆盖，需更新时先另存并移走该文件。
 
@@ -48,7 +54,9 @@ MCP 新建、修订或追加并成功发布后，Core 在下一轮拉取时按�
 
 ## 自动发布 Zotero GPT Pro 追问到阅览室
 
-**已绑定服务器的开发版**沿用已有自动发布开关。启用后，新产生的获准公开问答由服务器发布到公开 ReadPaper，不需要给客户端添加 GitHub 写入凭据。已公开论文才可进入发布队列，未绑定前、授权前和暂停期间的未发布追问保留在本机供复核。断线后根据任务编号和摘要查询回执，避免重复发布。暂停不能撤回已被服务器接收的任务。若要讨论私密内容，请提前暂停自动发布。MCP 公开保存仍按原有预览和确认流程运行。
+**已绑定服务器的论文库**沿用已有自动发布开关。启用后，新产生的获准公开问答由服务器发布到公开 ReadPaper，不需要给客户端添加 GitHub 写入凭据。已公开论文才可进入发布队列，未绑定前、授权前和暂停期间的未发布追问保留在本机供复核。断线后根据任务编号和摘要查询回执，避免重复发布。暂停不能撤回已被服务器接收的任务。若要讨论私密内容，请提前暂停自动发布。MCP 公开保存仍按原有预览和确认流程运行。
+
+云端发布失败时先查 `paperflow readpaper publication status --vault "<Vault>"`。只有 `retryable` 列出的任务才支持确认后按原编号重试。MCP 保存的记录使用另一个查询入口 `publication_status`。[区分两类发布失败并核对回执](stability-1.8.md#公开发布失败时)
 
 以下历史补发和本机推送说明适用于**未绑定服务器的本机模式**。
 
@@ -66,7 +74,7 @@ paperflow readpaper publication resume --vault "<Vault>"
 目标仓库取自所选 checkout 的 `origin`，需要当前 Git 身份具备推送到 `main` 的权限。断网或推送冲突时，Core 会自动重试。暂停会保留待发任务。恢复时沿用已选仓库，并补发暂停期间归档的问答。`status` 中的 `history` 显示最近核对的提交、已齐全和待补的数量，`pending` 显示当前队列长度。先前版本按“仅发布新回复”开启的库，在下一次开启或恢复时纳入历史问答。
 
 历史核对时，已验证的本地问答可重建同一编号的损坏队列条目。无法核对的条目
-留在队列中供排查，其他有效条目可继续处理。开发版生成的归档提交遵循目标仓库的常规 CI 规则。
+留在队列中供排查，其他有效条目可继续处理。生成的归档提交遵循目标仓库的常规 CI 规则。
 
 ## 按论文查找分析
 

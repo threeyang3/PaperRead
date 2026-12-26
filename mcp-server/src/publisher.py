@@ -1,6 +1,7 @@
 """Single-owner ReadPaper publisher. No HTTP endpoint or user-configurable commands."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -13,13 +14,14 @@ import time
 from urllib.parse import quote
 
 HOME = Path("/var/lib/paperflow-publish")
+CLOUD_HOME = Path("/var/lib/pf-cloud/turns/publisher")
 OUTBOX = Path("/var/lib/paperflow-write/outbox")
 BUILDER = Path("/opt/paperflow-write/build_catalog.py")
 REMOTE = "git@github.com:threeyang3/ReadPaper.git"
 BLOB = "https://github.com/threeyang3/ReadPaper/blob/"
 REF = "refs/heads/main"
 REVIEWED_CI = (
-    b"100644 blob e5376b7d77fbec2ed4e829f9fb52a9b9aeb31383\t" b".github/workflows/archive-pdfs.yml\0"
+    b"100644 blob e5376b7d77fbec2ed4e829f9fb52a9b9aeb31383\t.github/workflows/archive-pdfs.yml\0"
 )
 JOB = re.compile(r"([a-f0-9]{32})-([1-9][0-9]{0,3})\.json")
 MAX_JOB = 3 * 1024 * 1024
@@ -75,7 +77,9 @@ def _git(home, work, *args):
     }
     objects = home / "readpaper.git"
     if args[0] != "init":
-        env.update(GIT_DIR=str(objects), GIT_INDEX_FILE=str(work.parent / "index"), GIT_WORK_TREE=str(work))
+        env.update(
+            GIT_DIR=str(objects), GIT_INDEX_FILE=str(work.parent / "index"), GIT_WORK_TREE=str(work)
+        )
     flags = (
         "-c",
         "core.hooksPath=/dev/null",
@@ -127,12 +131,83 @@ def _main(git):
     return sha(fields[0])
 
 
+@contextmanager
+def repository_lock(home):
+    """Both deployed publishers use this inode; keep object pools and worker locks separate."""
+    cloud = home == CLOUD_HOME
+    path = (HOME if cloud else home) / "repository.lock"
+    # The oneshot service can open the shared file on a read-only mount.
+    # The MCP service (or provisioning) creates it once; never replace the inode.
+    flags = os.O_RDONLY if cloud else os.O_WRONLY | os.O_CREAT
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o077,
+            "Invalid publisher lock",
+        )
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _confirm(git, target):
+    """A newer main may already include this exact immutable publication."""
+    if _main(git) == target:
+        return
+    try:
+        # Never mix this partial history with the next publisher checkout.
+        with tempfile.TemporaryDirectory(prefix="pf-check-") as temp:
+            proof = Path(temp)
+            work = proof / "empty"
+            work.mkdir(mode=0o700)
+            _git(proof, work, "init", "--bare", "--template=", str(proof / "readpaper.git"))
+            _git(
+                proof,
+                work,
+                "fetch",
+                "--depth=8",
+                "--filter=tree:0",
+                "--no-tags",
+                "--no-recurse-submodules",
+                REMOTE,
+                REF,
+            )
+            tip = sha(_git(proof, work, "rev-parse", "--verify", "FETCH_HEAD^{commit}"))
+            _git(proof, work, "merge-base", "--is-ancestor", target, tip)
+    except Failure:
+        raise Failure("Main did not include the commit. Verify before retrying.") from None
+
+
+def push_checked(git, base, target):
+    require(_main(git) == base, "GitHub main changed. Retry with the latest archive.")
+    try:
+        git("push", "--no-follow-tags", REMOTE, f"{target}:{REF}")
+    except (Failure, OSError, subprocess.TimeoutExpired):
+        # An interruption can arrive after the remote accepted the commit.
+        # Verify before retrying; never issue a second push here.
+        pass
+    _confirm(git, target)
+
+
 def publish(home, record):
+    with repository_lock(home):
+        return _publish(home, record)
+
+
+def _publish(home, record):
     """Reuse only Git objects. Every request gets a clean, isolated tree and index."""
     with tempfile.TemporaryDirectory(prefix="job-", dir=home) as temp:
         work = Path(temp) / "checkout"
         work.mkdir(mode=0o700)
-        git = lambda *args: _git(home, work, *args)
+
+        def git(*args):
+            return _git(home, work, *args)
+
         objects = home / "readpaper.git"
         require(not objects.is_symlink())
         if not objects.exists():
@@ -149,7 +224,9 @@ def publish(home, record):
         try:
             change = _apply_record(work, record, BUILDER)
         except Exception:
-            raise Failure("Archive edit or catalog check failed. Review the source record.") from None
+            raise Failure(
+                "Archive edit or catalog check failed. Review the source record."
+            ) from None
         path = change["path"]
         require(
             _safe_path(path)
@@ -167,10 +244,14 @@ def publish(home, record):
             require(path in paths)
             for name in paths:
                 f = work / name
-                require(f.resolve() == f and stat.S_ISREG(f.stat().st_mode) and f.stat().st_nlink == 1)
+                require(
+                    f.resolve() == f and stat.S_ISREG(f.stat().st_mode) and f.stat().st_nlink == 1
+                )
             git("add", "--", *sorted(paths))
         # Refuse edits outside the narrow allow-list, including ignored or untracked output.
-        require(not git("ls-files", "--others", "-z") and not git("diff-files", "--name-only", "-z"))
+        require(
+            not git("ls-files", "--others", "-z") and not git("diff-files", "--name-only", "-z")
+        )
         staged = git("diff", "--cached", "--no-renames", "--name-only", "-z", base)
         require({p.decode() for p in staged.split(b"\0") if p} == paths)
         if paths:
@@ -178,12 +259,16 @@ def publish(home, record):
             _check_tree(git("ls-tree", "-rlz", tree))
             message = f"PaperFlow: {record['kind']} {record['note_id']} rev {record['revision']}"
             target = sha(git("commit-tree", tree, "-p", base, "-m", message))
-            require(_main(git) == base, "GitHub main changed. Retry with the latest archive.")
-            git("push", "--no-follow-tags", REMOTE, f"{target}:{REF}")
-        require(_main(git) == target, "Main did not match after publication. Verify before retrying.")
+            push_checked(git, base, target)
+        else:
+            _confirm(git, target)
         anchor = change.get("anchor") or ""
         fragment = "#" + quote(anchor.lstrip("#"), safe="-_") if anchor else ""
-        return {"status": "published", "commit": target, "url": BLOB + target + "/" + quote(path) + fragment}
+        return {
+            "status": "published",
+            "commit": target,
+            "url": BLOB + target + "/" + quote(path) + fragment,
+        }
 
 
 def _atomic_write(path, data, mode=0o640):
@@ -234,29 +319,61 @@ def _load(path, stamp, note_id, revision):
     return value
 
 
+def _read_receipt(path, note_id, revision):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 8192)
+        data = json.loads(f.read(8193))
+    require(
+        isinstance(data, dict)
+        and data.get("note_id") == note_id
+        and type(data.get("revision")) is int
+        and data["revision"] == revision
+        and data.get("status") in ("failed", "published")
+    )
+    if data["status"] == "published":
+        require(
+            isinstance(data.get("commit"), str) and re.fullmatch("[0-9a-f]{40}", data["commit"])
+        )
+    else:
+        require(isinstance(data.get("_job"), str) and bool(data["_job"]))
+    return data
+
+
 def scan(home=HOME, outbox=OUTBOX):
     """A durable preflight marker turns interrupted attempts into explicit retries."""
     receipts = home / "receipts"
     claims = home / "attempts"
     claims.mkdir(mode=0o700, exist_ok=True)
     queue = sorted((m[1], int(m[2]), p) for p in outbox.iterdir() if (m := JOB.fullmatch(p.name)))
-    newest = {}
+    newest, known, blocked = {}, {}, set()
     for path in receipts.iterdir():
-        if m := JOB.fullmatch(path.name):
-            old = json.loads(path.read_text())
-            if old["status"] == "published":
-                newest[m[1]] = max(newest.get(m[1], 0), int(m[2]))
+        if not (m := JOB.fullmatch(path.name)):
+            continue
+        note_id, revision = m[1], int(m[2])
+        try:
+            old = _read_receipt(path, note_id, revision)
+        except (OSError, ValueError, Failure, RecursionError):
+            # A damaged receipt could hide a later revision. Keep evidence in
+            # place and freeze just that record, never issue a blind re-push.
+            blocked.add(note_id)
+            continue
+        known[path.name] = old
+        if old["status"] == "published":
+            newest[note_id] = max(newest.get(note_id, 0), revision)
     for note_id, revision, path in queue:
+        if note_id in blocked:
+            continue
         try:
             info = path.lstat()
         except FileNotFoundError:
             continue
         stamp = _stamp(info)
         receipt, claim = receipts / path.name, claims / path.name
-        if receipt.exists():
-            previous = json.loads(receipt.read_text())
-            if previous["status"] == "published" or previous.get("_job") == stamp:
-                continue
+        previous = known.get(path.name)
+        if previous and (previous["status"] == "published" or previous.get("_job") == stamp):
+            continue
         result = {"note_id": note_id, "revision": revision, "_job": stamp, "status": "failed"}
         try:
             require(revision > newest.get(note_id, 0), "A newer revision is already published")
@@ -272,10 +389,15 @@ def scan(home=HOME, outbox=OUTBOX):
             result["reason"] = str(exc)
         except Exception:
             result["reason"] = "Publication failed. Verify inputs and GitHub availability."
-        _atomic_write(receipt, result)
-        if result["status"] == "published":
-            (home / "refresh").touch()
-        print(path.stem, result["status"], result.get("reason", ""), flush=True)
+        try:
+            _atomic_write(receipt, result)
+            if result["status"] == "published":
+                (home / "refresh").touch()
+        except OSError:
+            blocked.add(note_id)
+            print("Publication receipt or refresh needs review", flush=True)
+            continue
+        print("Journal publication", result["status"], flush=True)
 
 
 def main():
@@ -283,8 +405,12 @@ def main():
     parser.add_argument("--once", action="store_true")
     once = parser.parse_args().once
     if not os.geteuid() or not os.environ.get("GIT_SSH_COMMAND"):
-        raise SystemExit("Requires the dedicated unprivileged publisher and a configured Git SSH command")
+        raise SystemExit(
+            "Requires the dedicated unprivileged publisher and a configured Git SSH command"
+        )
     os.umask(0o077)
+    with repository_lock(HOME):
+        pass  # Provision and verify the repository lock even when initially idle.
     with (HOME / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:

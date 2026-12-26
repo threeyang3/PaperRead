@@ -236,8 +236,9 @@ class PaperFlowCoreClient {
     return value;
   }
 
-  readpaperSync() {
-    return this._request("GET", "/zotero/readpaper-sync");
+  readpaperSync(auditUid = "") {
+    const query = auditUid ? "?audit=" + encodeURIComponent(auditUid) : "";
+    return this._request("GET", "/zotero/readpaper-sync" + query);
   }
 
   getPaper(paperUid) {

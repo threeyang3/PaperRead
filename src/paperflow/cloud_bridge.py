@@ -90,7 +90,7 @@ def bound_at(vault: Path) -> str:
 def request(vault: Path, payload: dict) -> dict:
     cfg = _settings(vault)
     op = payload.get("op")
-    if op == "publish":
+    if op in {"publish", "retry"}:
         from paperflow.cloud_turn import validate
 
         if set(payload) != {"op", "turn"}:

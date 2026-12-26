@@ -814,6 +814,10 @@ function controlCommands(action, payload = {}) {
     case "readpaper-auto-status":
       return [["readpaper", "auto-sync", action === "readpaper-auto-pause" ? "pause" : "status",
         "--vault", cleanText(payload.vault, "Vault", 4096), "--summary"]];
+    case "readpaper-health":
+      return [["readpaper", "health", "--vault", cleanText(payload.vault, "Vault", 4096), "--summary"]];
+    case "readpaper-recheck":
+      return [["readpaper", "recheck", cleanText(payload.paperUid, "Paper UID", 300), "--vault", cleanText(payload.vault, "Vault", 4096)]];
     case "readpaper-add":
       return [["readpaper", "add-paper", cleanText(payload.paperUid, "Paper UID", 300),
         "--repository", cleanText(payload.repository, "ReadPaper", 4096), "--vault", cleanText(payload.vault, "Vault", 4096)]];
@@ -2166,6 +2170,17 @@ class PaperFlowAutomationPlugin extends Plugin {
             `Saved the reply for ${receipt.paper_uid}${receipt.readpaper ? " and updated ReadPaper" : ""}.`);
         }
       }
+      if (action === "readpaper-health" && result.code === 0) {
+        const h = JSON.parse(result.stdout);
+        const failed = (h.publication.retryable || 0) + (h.publication.review || 0) + (h.publication.invalid || 0);
+        message = text(
+          `Core ${h.core} · 目录已处理 ${h.processed} · 本机归档 ${h.archived} · 问题 ${h.issues} · 同步错误 ${h.sync_errors} · 待复核发布 ${failed}`,
+          `Core ${h.core} · Processed ${h.processed} · Archived ${h.archived} · Issues ${h.issues} · Sync errors ${h.sync_errors} · Review ${failed}`);
+        if (h.first_issue) message += " · " + h.first_issue.paper_uid + " · " + h.first_issue.issues.join(", ");
+      }
+      if (action === "readpaper-recheck" && result.code === 0) {
+        message = text("已核实文件并恢复本篇同步。", "Paper verified and sync resumed.");
+      }
       if (action.startsWith("readpaper-auto-") && result.code === 0) {
         const state = JSON.parse(result.stdout);
         const count = state.paper_count ?? Object.keys(state.papers || {}).length;
@@ -3488,6 +3503,9 @@ class PaperFlowControlCenterView extends ItemView {
         if (index_path) await this.app.workspace.openLinkText(index_path, "", true);
       } catch (error) { new Notice(String(error.message || error)); }
     });
+    this.button(actionsRepo, text("检查本机文库与发布状态", "Check local archive and publishing"), "activity", "readpaper-health", repo);
+    this.button(actionsRepo, text("核验并恢复本篇同步", "Verify and restore sync for this paper"), "file-check", "readpaper-recheck",
+      () => ({ ...paper(), ...repo() }));
     this.button(actionsRepo, text("从档案加入这篇论文", "Add this archived paper"), "file-plus", "readpaper-add",
       () => ({ ...paper(), ...repo() }));
     this.button(actionsRepo, text("导入本篇仓库分析", "Import this paper’s repository analysis"), "file-down", "readpaper-import",

@@ -2423,9 +2423,62 @@ def readpaper_add_paper(
     repository: Path = typer.Option(..., "--repository", exists=True, file_okay=False),
     vault: Path | None = typer.Option(None, "--vault"),
 ):
-    from paperflow.readpaper_import import add_archived_paper
+    from paperflow.readpaper_sync import recover_paper
 
-    _echo_json(add_archived_paper(repository, resolve_vault_root(vault), paper_uid))
+    _echo_json(recover_paper(resolve_vault_root(vault), repository, paper_uid, download=True))
+
+
+@readpaper_app.command("recheck")
+def readpaper_recheck(
+    paper_uid: str,
+    vault: Path | None = typer.Option(None, "--vault"),
+):
+    """Verify a local paper and repair its automatic sync receipt without downloading."""
+    from paperflow.readpaper_sync import recover_paper, status
+
+    root = resolve_vault_root(vault)
+    config = status(root)
+    if not config.get("enabled"):
+        raise typer.BadParameter("Enable the ReadPaper connection first")
+    _echo_json(recover_paper(root, Path(config["repository"]), paper_uid))
+
+
+@readpaper_app.command("health")
+def readpaper_health(
+    vault: Path | None = typer.Option(None, "--vault"),
+    paper_uid: str | None = typer.Option(None, "--paper-uid"),
+    summary: bool = typer.Option(False, "--summary"),
+):
+    """Check local files, projections, mappings, workers and queue without repairing or publishing."""
+    from paperflow.stability import inspect_archive
+
+    _echo_json(inspect_archive(resolve_vault_root(vault), paper_uid, summary=summary))
+
+
+@readpaper_app.command("research-archive")
+def readpaper_research_archive(
+    vault: Path | None = typer.Option(None, "--vault"),
+    paper_uid: str | None = typer.Option(None, "--paper-uid"),
+    apply: bool = typer.Option(False, "--apply"),
+):
+    """Preview or rebuild the reading pages of verified local papers."""
+    from paperflow.research_archive import repair_research_archive
+
+    _echo_json(repair_research_archive(resolve_vault_root(vault), paper_uid, apply=apply))
+
+
+@readpaper_app.command("retry-turn")
+def readpaper_retry_turn(
+    job_id: str,
+    vault: Path | None = typer.Option(None, "--vault"),
+    confirm_public: bool = typer.Option(False, "--confirm-public"),
+):
+    """Explicitly re-submit one previously authorized public reply after a terminal error."""
+    from paperflow.readpaper_publication import retry_turn
+
+    if not confirm_public:
+        raise typer.BadParameter("Review publication status and pass --confirm-public to retry")
+    _echo_json(retry_turn(resolve_vault_root(vault), job_id))
 
 
 @paper_app.command("render")

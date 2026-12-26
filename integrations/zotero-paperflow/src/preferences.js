@@ -12,6 +12,7 @@ var PaperFlowPreferences = {
   message(value) { this.field("status").textContent = value; },
   init(doc) {
     this.document = doc;
+    this.loadHealth();
     const bridge = this.bridge();
     this.field("url").value = bridge.get("extensions.paperflow-zotero.coreBaseUrl", "http://127.0.0.1:23140");
     this.field("profile").value = bridge.get("extensions.paperflow-zotero.analysisProfile", "full_analysis");
@@ -90,6 +91,41 @@ var PaperFlowPreferences = {
   },
   importPaper() { return this.bridge().importPaper(); },
   openControlCenter() { return this.bridge().openControlCenter(); },
+  loadHealth() {
+    const output = this.field("archive-health");
+    if (!output) return;
+    const health = this.bridge().archiveHealth?.();
+    if (!health) { output.textContent = "请更新 PaperFlow 插件后再检查。"; return; }
+    const when = value => new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+    const state = { running: "同步中", checked: "已检查", disabled: "自动同步已关闭",
+      error: "无法读取 Core 或回执", waiting: "等待首次检查" }[health.state];
+    const reader = health.reader || {};
+    const chat = { ready: "历史记录格式正常", missing: "未找到本机 GPT Pro 历史记录",
+      incompatible: "历史记录格式无法读取，请检查插件版本，可先手动导入回复",
+      partial: "部分会话未归档，请在阅读面板核对",
+      unavailable: "暂时无法读取会话，请检查连接并保留原回复" }[reader.state] || "尚未检查";
+    const lines = [
+      `归档 · ${state} · ${health.total} 篇 · 待核对 ${health.issueCount} 篇`,
+      `Core · 暂停 ${health.paused || 0} 项 · 错误 ${health.errors || 0} 项`,
+      `GPT Pro · ${chat}`,
+    ];
+    if (health.sourceCheckedAt) lines.push("最近检查公开档案 · " + when(health.sourceCheckedAt) + " 北京时间");
+    if (reader.lastSaved) lines.push("本次启动后最近归档回复 · " + when(reader.lastSaved) + " 北京时间");
+    lines.push(...health.issues.map(item => item.uid + " · " + item.issue));
+    if (health.issueCount > health.issues.length) lines.push("仅列前 20 项");
+    output.textContent = lines.join("\n");
+  },
+  async auditArchive() {
+    const report = this.field("audit-result");
+    report.textContent = "正在核对原文、分类、映射和附件…";
+    try {
+      const result = await this.bridge().auditArchive(this.field("archive-uid").value.trim());
+      this.loadHealth();
+      report.textContent = result.ok
+        ? `${result.uid} · 原文、映射和当前附件相符，配图 ${result.figures} 张，笔记 ${result.notes} 份。`
+        : result.issue;
+    } catch (_error) { report.textContent = "核对未完成，未改动文库。"; }
+  },
   async loadJobs() {
     return this.run(async () => {
       const value = await this.bridge().jobs();

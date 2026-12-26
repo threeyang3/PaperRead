@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.0 - 2026-12-26
+
+- Core reports its build, capabilities, queue schema and worker status. The new local health check distinguishes catalog progress, archived PDFs, missing reading material and publication issues.
+- ReadPaper can recheck a single paper without downloading it. A separate preview and repair command rebuilds local reading pages from verified snapshots, preserves user notes and backs up changed files. Historical analyses retain their provenance and receive no new scores.
+- Zotero tracks archive revisions, checks existing mappings and attachment hashes, and offers a read-only audit of the selected paper. Its preferences show sync and GPT Pro capture status.
+- The publication queue migrates to schema v2. Cloud-bound replies stay on the cloud publisher. Terminal failures require an explicit retry of the original authorized reply after review.
+- The optional cloud worker and MCP publisher coordinate repository writes, reconcile uncertain Git responses and check publication receipts. The Gemini endpoint adds paginated excerpts and separate preview operations.
+
 ## 1.7.6 - 2026-12-07
 
 - On macOS, the Zotero GPT Pro PDF sidebar can start a dedicated ChatGPT conversation per paper and return to it when the reader switches back. PaperFlow checks the PDF, service and target conversation before sending. Completed replies are archived under the matching paper.

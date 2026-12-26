@@ -347,6 +347,10 @@ async function main() {
   assert.throws(() => controlCommands("web-prepare", { paperUid: uid, provider: "other", allowPdfUpload: true }));
   assert.deepEqual(controlCommands("import-web-result", { resultFile: "C:/Web Result/reply.json" }),
     [["paper", "import-web-result", "--", "C:/Web Result/reply.json"]]);
+  assert.deepEqual(controlCommands("readpaper-health", { vault: fixtureVaultRoot }),
+    [["readpaper", "health", "--vault", fixtureVaultRoot, "--summary"]]);
+  assert.deepEqual(controlCommands("readpaper-recheck", { paperUid: uid, vault: fixtureVaultRoot }),
+    [["readpaper", "recheck", uid, "--vault", fixtureVaultRoot]]);
   assert.deepEqual(controlCommands("readpaper-add", { paperUid: uid, repository, vault: fixtureVaultRoot }),
     [["readpaper", "add-paper", uid, "--repository", repository, "--vault", fixtureVaultRoot]]);
   const setupPlugin = new AutomationPlugin();

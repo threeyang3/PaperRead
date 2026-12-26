@@ -117,6 +117,14 @@ const readerHistoryTurns = `
 class PaperFlowReaderDiscussions {
   constructor(options) { Object.assign(this, options); this.active = true; }
 
+  async checkSchema(db) {
+    // Compile the real projections, including the per-turn join, with zero
+    // rows. A plugin update must not silently move the saved cursor onward.
+    await db.execute(readerHistoryScopes + " LIMIT 0", { since: 0 });
+    await db.execute(readerHistoryTurns + " LIMIT 0",
+      { scope: "", conversation: "", since: 0, installed: 0, pendingTimes: "[]" });
+  }
+
   async scan(db) {
     let complete = true;
     this.threadIndex = null;

@@ -893,3 +893,98 @@ async function testVersionChange(ui, flow) {
   assert.equal(requests.length, 2);
 }
 testReadingBootstrap().catch(error => { console.error(error); process.exitCode = 1; });
+
+// Warm receipts bypass all per-paper calls. Changed inputs must first prove that
+// the owned attachments still match. A manual review is always read-only.
+async function testArchiveIncrementalAndAudit() {
+  const uid = "arxiv:2601.01234", parent = { key: "PAPER001", libraryID: 1 };
+  let collection = true, revision = "r1", now = 1000, missing = false;
+  const pdf = { key: "PDFKEY01", sha256: "pdf", kind: "pdf" };
+  const md = { key: "MARKDOWN", sha256: "m1", kind: "markdown" };
+  const attachments = [pdf, md], writes = [], reads = [], history = ["m1"];
+  const pref = "extensions.paperflow-zotero.archiveReceipts";
+  const store = new Map([[pref, JSON.stringify({ id: "bound",
+    papers: { [uid]: { key: parent.key, pdf: pdf.sha256, markdown: md.sha256 } } })]]);
+  const ui = { Date: { now: () => now }, Zotero: { Prefs: {
+    get: name => store.get(name), set(name, v) { store.set(name,v); writes.push("receipt"); },
+  } } };
+  vm.createContext(ui);
+  vm.runInContext(source, ui);
+  const api = {
+    paperUid: () => uid, archiveItem() { reads.push("parent"); return missing ? null : parent; },
+    inCollection() { return collection; },
+    archiveDigests() { reads.push("files"); return attachments; },
+    migrationSnapshot() { return { items: [{ paper_uid: uid, item_key: parent.key, library_id: 1 }] }; },
+    attachAiMarkdown(item, body) {
+      writes.push(body); history.push(body);
+      attachments.push({ key: body, kind: "markdown", sha256: body });
+    },
+    createBibliographicItem() { writes.push("unexpected"); throw Error("must not recreate"); },
+  };
+  const client = {
+    readpaperSync(audit) {
+      return { enabled: true, id: "bound", papers: { [uid]: {
+        source_integrity: audit ? "verified" : "present", projection_revision: revision,
+        pdf_sha256: "pdf", mapped_item: "PAPER001", resources: { figures: [{page: 1}] },
+      } } };
+    },
+    itemStatus() {
+      reads.push("status");
+      return { linked: true, mapping_identity_guard: true, mapping: { paper_uid: uid, zotero: {
+        item_key: parent.key, library_id: 1, attachments: attachments.map(a => ({ ...a })),
+      } } };
+    },
+    aiMarkdown() {
+      reads.push("render");
+      const body = "m" + revision.slice(1);
+      return { paper_uid: uid, content: body, content_sha256: body };
+    },
+    migrationResults() { writes.push("mapping"); return { mappings: ["ok"] }; },
+  };
+  const sync = () => ui.syncArchivePapers(client, api);
+  await sync();
+  assert.deepEqual(writes, ["receipt"], "migrate old receipt without replacing unchanged Markdown");
+  reads.length = writes.length = 0;
+  await sync();
+  assert.deepEqual(reads, []);
+  assert.deepEqual(writes, []);
+  revision = "r2";
+  await sync();
+  assert.deepEqual(writes, ["m2", "mapping", "receipt"]);
+  assert.deepEqual(history, ["m1", "m2"]);
+  writes.length = reads.length = 0;
+  const audit = () => ui.auditArchive(uid, client, api);
+  assert.equal((await audit()).ok, true);
+  assert.equal((await audit()).figures, 1);
+  assert.deepEqual(writes, []);
+  assert.ok(!reads.includes("render"));
+  collection = false;
+  assert.match((await audit()).issue, /移出/);
+  collection = true;
+  const current = attachments.pop();
+  now += 86400001;
+  await sync();
+  assert.match(ui.archiveHealth().issues[0].issue, /Markdown/);
+  attachments.push(current);
+  revision = "r3";
+  current.sha256 = "edited";
+  await sync();
+  assert.match(ui.archiveHealth().issues[0].issue, /Markdown/);
+  current.sha256 = "m2";
+  missing = true;
+  await sync();
+  assert.match(ui.archiveHealth().issues[0].issue, /原条目/);
+  assert.deepEqual(writes, [], "deletions and edits never trigger a replacement");
+  assert.equal(JSON.parse(store.get(pref)).papers[uid].revision, "r2");
+  missing = false;
+  await sync();
+  assert.equal(ui.archiveHealth().issueCount, 0);
+  assert.deepEqual(writes, ["m3", "mapping", "receipt"]);
+  writes.length = 0;
+  store.clear();
+  collection = false;
+  await sync();
+  assert.match(ui.archiveHealth().issues[0].issue, /移出/);
+  assert.deepEqual(writes, [], "a new profile must respect user collection changes");
+}
+testArchiveIncrementalAndAudit().catch(error => { console.error(error); process.exitCode = 1; });

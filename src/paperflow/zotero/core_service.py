@@ -295,7 +295,12 @@ class _Handler(BaseHTTPRequestHandler):
                 from paperflow.readpaper_sync import status as readpaper_status
 
                 state = readpaper_status(self.core.root)
-                self._send(200, {key: state.get(key) for key in ("enabled", "id", "papers")})
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                if query and (set(query) != {"audit"} or len(query["audit"]) != 1):
+                    raise ValueError("invalid archive inspection")
+                self._send(200, self.core.archive_index.summary(
+                    state, self.core.build_id, audit=query.get("audit", [None])[0]
+                ))
                 return
             if path.startswith("/zotero/markdown/"):
                 paper_uid = unquote(path.removeprefix("/zotero/markdown/"))
@@ -518,6 +523,15 @@ class PaperFlowCoreService:
         from paperflow.scheduler.core import CoreScheduler
         self.scheduler = CoreScheduler(self)
         self.scheduler_thread: threading.Thread | None = None
+        from paperflow.build_info import runtime_identity
+        from paperflow.zotero.archive_index import ArchiveIndex
+
+        # Capture the actual running process identity, even if the installation changes.
+        self.runtime_identity = runtime_identity()
+        self.build_id = str(self.runtime_identity["build_id"])
+        self.archive_index = ArchiveIndex(self.root)
+        self.readpaper_threads: list[threading.Thread] = []
+        self.readpaper_workers: dict[str, dict[str, str]] = {}
 
     @property
     def port(self) -> int:
@@ -532,6 +546,8 @@ class PaperFlowCoreService:
         return {
             "ok": True,
             "service": "paperflow-core",
+            **self.runtime_identity,
+            "readpaper_workers": self.readpaper_workers.copy(),
             "instance_id": self.instance_id,
             "version": __version__,
             "base_url": self.url,
@@ -1108,15 +1124,17 @@ class PaperFlowCoreService:
         self.lifecycle_state = "stopping"
         self.accepting_jobs = False
         self.worker_stop.set()
-        if self.scheduler_thread and self.scheduler_thread is not threading.current_thread():
-            self.scheduler_thread.join(timeout=2)
+        for thread in [self.scheduler_thread, *self.readpaper_threads]:
+            if thread and thread is not threading.current_thread():
+                thread.join(timeout=2)
         if self.active_job_id:
             self.active_job_cancel.set()
         if wait and self.worker and self.worker is not threading.current_thread():
             timeout = None if timeout_seconds is None else max(0.0, float(timeout_seconds))
             self.worker.join(timeout=timeout)
         if ((self.worker and self.worker.is_alive()) or
-                (self.scheduler_thread and self.scheduler_thread.is_alive())):
+                (self.scheduler_thread and self.scheduler_thread.is_alive()) or
+                any(thread.is_alive() for thread in self.readpaper_threads)):
             # Python threads cannot be force-killed safely. `force` is kept in
             # the API so callers can explicitly learn that process exit is
             # required without the service claiming a false stopped state.
@@ -2096,21 +2114,41 @@ class PaperFlowCoreService:
         from paperflow.readpaper_sync import refresh
 
         def loop() -> None:
-            startup = True
             while not self.worker_stop.is_set():
                 self.scheduler.tick()
-                try:
-                    publish_pending(self.root, startup=startup)
-                    startup = False
-                    refresh(self.root)
-                except LockBusyError:
-                    pass
-                except Exception as exc:
-                    self.scheduler.status["readpaper_error"] = str(exc)
                 if self.worker_stop.wait(20):
                     break
+
+        def delivery(kind: str) -> None:
+            # A long SSH timeout or a damaged outbox must not starve inbound
+            # papers or desktop automation. Publish only timing and state over
+            # unauthenticated health, never command errors or local paths.
+            startup = True
+            while not self.worker_stop.is_set():
+                info = {**self.readpaper_workers.get(kind, {}), "started_at": iso_utc()}
+                self.readpaper_workers[kind] = {**info, "state": "running"}
+                try:
+                    if kind == "publication":
+                        publish_pending(self.root, startup=startup)
+                        startup = False
+                    else:
+                        refresh(self.root)
+                    info.update(state="idle", completed_at=iso_utc())
+                except LockBusyError:
+                    info.update(state="busy")
+                except Exception:
+                    info.update(state="error", failed_at=iso_utc())
+                self.readpaper_workers[kind] = info
+                if self.worker_stop.wait(20):
+                    break
+
         self.scheduler_thread = threading.Thread(target=loop, name="paperflow-scheduler", daemon=True)
-        self.scheduler_thread.start()
+        self.readpaper_threads = [
+            threading.Thread(target=delivery, args=(kind,), name=f"paperflow-{kind}", daemon=True)
+            for kind in ("publication", "delivery")
+        ]
+        for thread in [self.scheduler_thread, *self.readpaper_threads]:
+            thread.start()
 
     def retry_job(self, job_id: str) -> dict[str, Any]:
         """Create a fresh recoverable job; retain the immutable failure history."""

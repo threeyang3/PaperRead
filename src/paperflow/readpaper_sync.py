@@ -339,6 +339,60 @@ def _deliver(repo: Path, vault: Path, current: dict, state: dict, force: bool) -
     state.update(revision=revision, policy=policy)
 
 
+def recover_paper(vault: Path, repo: Path, uid: str, *, download: bool = False) -> dict:
+    """Re-admit one verified paper. No clearing a pause until the actual import succeeds."""
+    from paperflow.paths.service import vault_paper_record_path
+    from paperflow.utils import sha256_file
+    from paperflow.security.paths import resolve_under
+
+    vault, repo = vault.resolve(), repo.resolve()
+    with FileLock(_file(vault, "sync.lock")):
+        current = status(vault)
+        attached = current["enabled"] and repo == Path(current["repository"]).resolve()
+        cloud = attached and cloud_bridge.active(vault)
+        entry = _catalog(repo).get(uid.casefold())
+        if not entry:
+            raise ValueError("Unknown paper in this ReadPaper checkout")
+        uid = entry["paper_uid"]
+        if cloud and (
+            _git(repo, "remote", "get-url", "origin")
+            not in (cloud_bridge.ORIGIN, cloud_bridge.ORIGIN + ".git")
+            or _git(repo, "symbolic-ref", "--short", "HEAD") != "main"
+            or _git(repo, "rev-parse", "HEAD") != current.get("revision")
+            or _git(repo, "status", "--porcelain")
+        ):
+            raise ValueError("Wait for a clean, verified cloud revision before repairing receipts")
+
+        def local_only(_source: str) -> None:
+            raise NoLocalPDF("No verified local copy. Use add-paper to request a download.")
+
+        result = add_archived_paper(repo, vault, uid, reserve=None if download else local_only)
+        if not attached:
+            return result
+        record = _object(vault_paper_record_path(vault, uid))
+        pdf = resolve_under(vault, *Path(record["paper_pdf_path"]).parts)
+        if record.get("paper_uid") != uid or sha256_file(pdf) != result["pdf_sha256"]:
+            raise ValueError("Local PDF verification failed")
+        state = _read(_file(vault, "state.json"))
+        if state.get("id") != current["id"]:
+            state = {"id": current["id"], "papers": {}}
+        prior = state["papers"].get(uid, {})
+        state["papers"][uid] = {
+            "pdf_sha256": result["pdf_sha256"],
+            "analysis_sha256": prior.get("analysis_sha256", ""),
+        }
+        for field in ("download_failures", "errors", "cloud_paused", "cloud_retry"):
+            state.get(field, {}).pop(uid, None)
+        # Do not claim a new cloud receipt from macOS. Let the next poll verify
+        # the exact tree token and merge any pending analysis packet.
+        state.get("cloud_done", {}).pop(uid, None)
+        state["pending_pdfs"] = [x for x in state.get("pending_pdfs", []) if x != uid]
+        state["next_check"] = 0
+        sync_catalog(repo, vault)
+        atomic_json(_file(vault, "state.json"), state)
+        return {**result, "verified": True}
+
+
 def refresh(vault: Path, *, force: bool = False, catch_up: bool = False) -> None:
     if not _file(vault, "config.json").is_file():
         return

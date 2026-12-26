@@ -30,6 +30,17 @@
     <button id="paperflow-prefs-save" label="保存设置" oncommand="Zotero_Preferences.getScope('paperflow-zotero-preferences').PaperFlowPreferences.save()"/>
   </groupbox>
   <groupbox>
+    <label><html:h2>归档与追问核验</html:h2></label>
+    <html:p id="paperflow-prefs-archive-health" role="status" style="white-space:pre-line" />
+    <html:label for="paperflow-prefs-archive-uid">输入论文编号，留空将使用选中的文库条目</html:label>
+    <html:input id="paperflow-prefs-archive-uid" type="text" placeholder="arxiv:2504.16054" style="width:100%" />
+    <hbox>
+      <button label="刷新状态" oncommand="Zotero_Preferences.getScope('paperflow-zotero-preferences').PaperFlowPreferences.loadHealth()"/>
+      <button label="只读核对这一篇" oncommand="Zotero_Preferences.getScope('paperflow-zotero-preferences').PaperFlowPreferences.auditArchive()"/>
+    </hbox>
+    <html:p id="paperflow-prefs-audit-result" role="status" aria-live="polite" />
+  </groupbox>
+  <groupbox>
     <label><html:h2>作业与恢复</html:h2></label>
     <description>重试使用当前电脑的配置并保留原失败记录。取消运行中的任务会等待安全边界。</description>
     <button label="刷新作业" oncommand="Zotero_Preferences.getScope('paperflow-zotero-preferences').PaperFlowPreferences.loadJobs()"/>

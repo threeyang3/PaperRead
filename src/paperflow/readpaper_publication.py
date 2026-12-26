@@ -25,8 +25,70 @@ from paperflow.security.paths import resolve_under
 from paperflow.utils import atomic_json, iso_utc, sha256_bytes
 
 
+QUEUE = "readpaper-publication-v2"
+
+
 def _settings(vault: Path) -> Path:
-    return vault / ".paperflow/runtime/readpaper-publication.json"
+    return resolve_under(vault, ".paperflow", "runtime", QUEUE + ".json")
+
+
+def migrate_publication(vault: Path) -> None:
+    """Disable the v1 writer before moving its queue. Resume after interruption."""
+    # Even links that stay inside the vault could rename an unrelated private folder.
+    base = vault / ".paperflow"
+    for folder, names in (
+        (base, ["runtime", "state"]),
+        (
+            base / "runtime",
+            [
+                "readpaper-publication.json",
+                QUEUE + ".json",
+                QUEUE + ".migrating",
+                "readpaper-publication.lock",
+                QUEUE + ".lock",
+            ],
+        ),
+        (base / "state", ["readpaper-publication", QUEUE]),
+    ):
+        if folder.is_symlink() or any((folder / name).is_symlink() for name in names):
+            raise ValueError("Expected local publication folders and files without links")
+    target = _settings(vault)
+    runtime = target.parent
+    old = resolve_under(runtime, "readpaper-publication.json")
+    intent = resolve_under(runtime, QUEUE + ".migrating")
+    if not old.exists() and not intent.exists():
+        return
+    if target.is_file() and not intent.exists() and not _object(old).get("enabled"):
+        return
+    # Old Core holds this lock while publishing. Never allow two active generations.
+    with FileLock(old.with_suffix(".lock")), FileLock(target.with_suffix(".lock")):
+        prior = _object(old) if old.exists() else {}
+        if target.is_file():
+            if prior.get("enabled"):
+                raise ValueError("Legacy publication was re-enabled. Pause it before continuing.")
+            if intent.exists():
+                if _object(intent) != _object(target):
+                    raise ValueError("Conflicting publication migration. Review locally.")
+                intent.unlink()
+            return
+        if not intent.exists():
+            if prior.get("replaced_by"):
+                raise ValueError("Missing v2 settings. Restore the publication backup.")
+            config = {**prior, "queue_schema": 2}
+            if cloud_bridge.active(vault):
+                config["cloud_only"] = True
+            atomic_json(intent, config)
+        config = _object(intent)
+        if config.get("queue_schema") != 2:
+            raise ValueError("Unexpected queue schema")
+        atomic_json(old, {"enabled": False, "replaced_by": QUEUE})
+        source = resolve_under(vault, ".paperflow", "state", "readpaper-publication")
+        dest = resolve_under(vault, ".paperflow", "state", QUEUE)
+        if source.exists():
+            if not source.is_dir() or dest.exists():
+                raise ValueError("Conflicting publication queues. Restore from backup.")
+            source.rename(dest)
+        intent.replace(target)
 
 
 def _outbox(vault: Path, config: dict) -> Path:
@@ -34,7 +96,7 @@ def _outbox(vault: Path, config: dict) -> Path:
         vault,
         ".paperflow",
         "state",
-        "readpaper-publication",
+        QUEUE,
         sha256_bytes(config["remote"].encode()),
     )
     if (folder / "pending").is_symlink():
@@ -62,7 +124,13 @@ def _remote(repo: Path) -> str:
 
 
 def configure_publication(vault: Path, action: str, repo: Path | None = None) -> dict:
+    if action != "status":
+        migrate_publication(vault)
     path = _settings(vault)
+    if action == "status" and not path.exists():
+        legacy = resolve_under(vault, ".paperflow", "runtime", "readpaper-publication.json")
+        if legacy.is_file():
+            return {**_object(legacy), "migration_required": True}
     # Settings and receipts are atomically replaced. A status read need not wait for Git.
     with nullcontext() if action == "status" else FileLock(path.with_suffix(".lock")):
         config = _object(path) if path.is_file() else {"enabled": False}
@@ -91,7 +159,11 @@ def configure_publication(vault: Path, action: str, repo: Path | None = None) ->
             if not config.get("enabled") or config.get("remote") != remote:
                 config["since"] = iso_utc()
             config.update(
-                enabled=True, repository=str(repo), remote=remote, history={"state": "pending"}
+                queue_schema=2,
+                enabled=True,
+                repository=str(repo),
+                remote=remote,
+                history={"state": "pending"},
             )
             atomic_json(path, config)
         elif action == "pause":
@@ -104,13 +176,14 @@ def configure_publication(vault: Path, action: str, repo: Path | None = None) ->
             state = folder / "last-result.json"
             return {
                 **config,
-                "pending": len(list((folder / "pending").glob("*.json"))),
+                **_queue_summary(folder),
                 "last_result": _object(state) if state.is_file() else None,
             }
         return config
 
 
 def enqueue_turn(vault: Path, turn: dict, *, include_existing: bool = False) -> None:
+    migrate_publication(vault)
     path = _settings(vault)
     if turn["producer"] != "gpt-pro" or not path.is_file():
         return
@@ -264,6 +337,10 @@ def _cloud_publish(config: dict, vault: Path, job: Path, item: dict) -> str | No
         item["cloud_sha256"] = fingerprint
         atomic_json(job, item)
         reply = send({"op": "publish", "turn": turn}, fingerprint)
+    if reply.get("status") == "failed":
+        raise _FinalFailure(
+            "Cloud publication stopped. Check the remote record before explicit retry."
+        )
     if reply.get("status") == "queued":
         item.pop("error", None)
         item["retry_after"] = time.time() + 60
@@ -341,7 +418,68 @@ def _reconcile(vault: Path, config: dict, folder: Path) -> dict:
     return {**report, "state": "retry", "retry_after": time.time() + 60}
 
 
+class _FinalFailure(_ReviewRequired):
+    """No polling of a terminal receipt until an operator requests retry."""
+
+
+def _queue_summary(folder: Path) -> dict:
+    result = {"pending": 0, "retryable": [], "review": [], "invalid": 0}
+    for job in (folder / "pending").glob("*.json"):
+        result["pending"] += 1
+        try:
+            if job.is_symlink() or not re.fullmatch(r"[a-f0-9]{64}", job.stem):
+                raise ValueError()
+            item = _object(job)
+            if item.get("id") != job.stem:
+                raise ValueError()
+            if item.get("review_required"):
+                result["retryable" if item.get("terminal") else "review"].append(job.stem)
+        except (OSError, ValueError):
+            result["invalid"] += 1
+    return result
+
+
+def retry_turn(vault: Path, key: str) -> dict:
+    """Explicit recovery only. Recheck public eligibility before any retransmission."""
+    if not re.fullmatch(r"[a-f0-9]{64}", key):
+        raise ValueError("Invalid publication ID")
+    migrate_publication(vault)
+    path = _settings(vault)
+    with FileLock(path.with_suffix(".lock")):
+        config = _object(path)
+        if not (config.get("enabled") and config.get("cloud_only") and cloud_bridge.active(vault)):
+            raise ValueError("An enabled cloud publisher is required")
+        folder = _outbox(vault, config)
+        job = resolve_under(folder, "pending", key + ".json")
+        item = _object(job)
+        if item.get("id") != key or not (item.get("review_required") and item.get("terminal")):
+            raise ValueError("Only terminal failed jobs may be retried")
+        turn = _public_turn(config, vault, item)
+        fingerprint = cloud_turn.validate(turn)
+        if fingerprint != item.get("cloud_sha256"):
+            raise ValueError("Local public reply changed")
+        response = cloud_bridge.request(vault, {"op": "retry", "turn": turn})
+        if response.get("id") != key or response.get("sha256") != fingerprint:
+            raise ValueError("Publication receipt mismatch")
+        state = response.get("status")
+        result = dict(id=key, paper_uid=item["paper_uid"], status=state, at=iso_utc())
+        if state == "published" and re.fullmatch("[a-f0-9]{40}", str(response.get("commit"))):
+            result["commit"] = response["commit"]
+            atomic_json(folder / "last-result.json", result)
+            job.unlink()
+        elif state == "queued":
+            for field in ("terminal", "review_required", "error"):
+                item.pop(field, None)
+            item["retry_after"] = time.time() + 60
+            atomic_json(job, item)
+            atomic_json(folder / "last-result.json", result)
+        else:
+            raise ValueError("Cloud did not confirm retry. Check remote status.")
+        return result
+
+
 def publish_pending(vault: Path, *, startup: bool = False) -> None:
+    migrate_publication(vault)
     path = _settings(vault)
     if not path.exists():
         return
@@ -403,6 +541,9 @@ def publish_pending(vault: Path, *, startup: bool = False) -> None:
                     if isinstance(exc, _ReviewRequired):
                         item["review_required"] = True
                         result["status"] = "review-required"
+                        if isinstance(exc, _FinalFailure):
+                            item["terminal"] = True
+                            result["status"] = "failed"
                     atomic_json(job, item)
                 result["error"] = str(exc)
             atomic_json(folder / "last-result.json", result)

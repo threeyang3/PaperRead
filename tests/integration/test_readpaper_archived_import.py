@@ -977,3 +977,56 @@ def test_link_only_priority_and_resumable_backfill(archived, monkeypatch):
     assert sync.status(vault)["errors"] == {}
     assert calls == [entry["source_pdf"], other["source_pdf"]]
     assert sync.status(vault)["pending_pdfs"] == [] and len(sync.status(vault)["papers"]) == 2
+
+
+def test_verified_manual_repair_restores_receipt_without_network(archived, monkeypatch):
+    from paperflow import readpaper_sync as sync
+
+    repo, vault, entry = archived
+    atomic_json(repo / "catalog.json", {"schema_version": 1, "papers": [{**entry, "notes": []}]})
+    prior = add_archived_paper(repo, vault, UID)
+    config = dict(
+        id="c",
+        enabled=True,
+        repository=str(repo),
+        provider="chatgpt-web",
+        branch="main",
+        upstream="origin/main",
+    )
+    atomic_json(sync._file(vault, "config.json"), config)
+    state = dict(
+        id="c",
+        revision="a" * 40,
+        papers={},
+        cloud_paused={UID: "b" * 64},
+        cloud_retry={UID: {"attempts": 2}},
+        errors={UID: "paused"},
+        pending_pdfs=[UID],
+        download_failures={UID: {"attempts": 2}},
+    )
+    atomic_json(sync._file(vault, "state.json"), state)
+    monkeypatch.setattr(sync.cloud_bridge, "active", lambda v: True)
+    monkeypatch.setattr(
+        sync,
+        "_git",
+        lambda _, op, *args: {
+            "remote": sync.cloud_bridge.ORIGIN,
+            "symbolic-ref": "main",
+            "rev-parse": "a" * 40,
+            "status": "",
+        }[op],
+    )
+    monkeypatch.setattr(
+        sync.cloud_bridge, "request", lambda *_: pytest.fail("No SSH during local verification")
+    )
+    result = sync.recover_paper(vault, repo, UID)
+    assert result["verified"] and result["pdf_sha256"] == prior["pdf_sha256"]
+    recovered = sync.status(vault)
+    assert recovered["papers"][UID]["pdf_sha256"] == entry["pdf_sha256"]
+    for key in ("errors", "cloud_paused", "pending_pdfs", "download_failures", "cloud_retry"):
+        assert UID not in recovered[key]
+    (vault / prior["pdf_path"]).write_bytes(b"%PDF-damaged")
+    atomic_json(sync._file(vault, "state.json"), state)
+    with pytest.raises(ValueError):
+        sync.recover_paper(vault, repo, UID)
+    assert UID in sync.status(vault)["cloud_paused"]

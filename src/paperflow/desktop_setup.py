@@ -187,6 +187,10 @@ def setup(vault: Path, bundle: Path, app_data: Path) -> dict:
         checkout = readpaper_checkout(vault, app_data)
         if plan["status"] == "new":
             initialize(vault, plan["digest"])
+        # Keep an older running Core from claiming the new publication queue.
+        from paperflow.readpaper_publication import migrate_publication
+        from paperflow.build_info import compatible, runtime_identity
+        migrate_publication(vault)
         install_obsidian(vault, bundle, checkout)
         state = status(vault)
         if not state.get("enabled") or Path(state["repository"]) != checkout:
@@ -194,13 +198,14 @@ def setup(vault: Path, bundle: Path, app_data: Path) -> dict:
         subprocess.run([sys.executable, "-I", "-m", "paperflow.cli", "zotero", "service", "start",
                         "--vault", str(vault), "--auto-port", *(["--managed"] if sys.platform == "darwin" else [])],
                        check=True, timeout=45)
-        check_core(vault)
-        restart_core = not (read_session(vault) or {}).get("instance_id")
+        running = check_core(vault)
+        restart_core = not compatible(running) or not (read_session(vault) or {}).get("instance_id")
         if sys.platform == "darwin":
             subprocess.run([sys.executable, "-I", str(bundle / "integrations/edge-reader/install.py"),
                             "--python", sys.executable], check=True, timeout=30)
         install_zotero(vault, bundle, profile)
-        atomic_json(vault / ".paperflow/runtime/desktop-install.json", {"version": 1, "restart_core": restart_core})
+        atomic_json(vault / ".paperflow/runtime/desktop-install.json", {"version": 1, "restart_core": restart_core,
+            **runtime_identity(), "running_build": running.get("build_id")})
     return {"vault": str(vault), "repository": str(checkout), "core": "upgrade-on-restart" if restart_core else "connected",
             "zotero": "prepared-for-startup"}
 

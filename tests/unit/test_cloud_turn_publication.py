@@ -187,3 +187,86 @@ def test_old_missing_or_queued_private_history_not_replayed(outbox, monkeypatch,
     atomic_json(job, item)
     pub.publish_pending(vault)
     assert "fallback disabled" in job.read_text()
+
+
+def test_terminal_failure_does_not_poll_or_fall_back(outbox, monkeypatch):
+    vault, _, _, turn, job = outbox
+    messages = []
+    fingerprint = ""
+
+    def sender(_, payload):
+        nonlocal fingerprint
+        op = payload["op"]
+        messages.append(op)
+        if op in ("publish", "retry"):
+            fingerprint = cloud_turn.validate(payload["turn"])
+            return dict(id=turn["id"], sha256=fingerprint, status="queued")
+        return dict(id=turn["id"], sha256=fingerprint, status="failed")
+
+    monkeypatch.setattr(pub.cloud_bridge, "request", sender)
+    pub.publish_pending(vault)
+    retry(vault, job)
+    for _ in range(3):
+        retry(vault, job)
+    report = pub.configure_publication(vault, "status")
+    assert report["retryable"] == [turn["id"]] and report["pending"] == 1
+    assert messages == ["publish", "receipt"]
+    pub.configure_publication(vault, "pause")
+    with pytest.raises(ValueError, match="enabled"):
+        pub.retry_turn(vault, turn["id"])
+    cfg = json.loads(pub._settings(vault).read_bytes())
+    atomic_json(pub._settings(vault), {**cfg, "enabled": True})
+    assert pub.retry_turn(vault, turn["id"])["status"] == "queued"
+    assert messages == ["publish", "receipt", "retry"]
+    with pytest.raises(ValueError, match="terminal"):
+        pub.retry_turn(vault, turn["id"])
+    assert job.is_file()
+
+
+def test_migration_disables_old_writer_before_queue_move(tmp_path, monkeypatch):
+    old = tmp_path / ".paperflow/runtime/readpaper-publication.json"
+    cfg = dict(enabled=True, cloud_only=True, remote=REMOTE, since="2026-12-01T00:00:00Z")
+    atomic_json(old, cfg)
+    legacy = tmp_path / ".paperflow/state/readpaper-publication"
+    dest = pub._outbox(tmp_path, cfg)
+    old_job = legacy / dest.name / "pending" / (TURN["id"] + ".json")
+    item = dict(id=TURN["id"], paper_uid=TURN["paper_uid"], source_version=1, review_required=True)
+    atomic_json(old_job, item)
+    original = Path.rename
+
+    def interrupted(self, target):
+        if self == legacy:
+            assert not json.loads(old.read_bytes())["enabled"]
+            raise OSError("power loss")
+        return original(self, target)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(Path, "rename", interrupted)
+        with pytest.raises(OSError, match="power loss"):
+            pub.migrate_publication(tmp_path)
+    assert old_job.is_file() and not pub._settings(tmp_path).exists()
+    pub.migrate_publication(tmp_path)
+    pub.migrate_publication(tmp_path)
+    assert not old_job.exists() and not json.loads(old.read_bytes())["enabled"]
+    assert json.loads((dest / "pending" / old_job.name).read_bytes()) == item
+    assert pub.configure_publication(tmp_path, "status")["review"] == [TURN["id"]]
+    atomic_json(old, cfg)
+    with pytest.raises(ValueError, match="re-enabled"):
+        pub.publish_pending(tmp_path)
+
+
+def test_migration_rejects_aliased_queue_before_any_changes(tmp_path):
+    old = tmp_path / ".paperflow/runtime/readpaper-publication.json"
+    atomic_json(old, {"enabled": True})
+    private = tmp_path / "untouched"
+    private.mkdir()
+    link = tmp_path / ".paperflow/state/readpaper-publication"
+    link.parent.mkdir()
+    try:
+        link.symlink_to(private, target_is_directory=True)
+    except OSError:
+        pytest.skip("Folder symlinks are unavailable")
+    with pytest.raises(ValueError, match="without links"):
+        pub.migrate_publication(tmp_path)
+    assert private.is_dir() and json.loads(old.read_text())["enabled"]
+    assert not pub._settings(tmp_path).exists()

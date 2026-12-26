@@ -11,7 +11,8 @@ done
 for group in pf-index pf-turns; do
     if getent group "$group" >/dev/null; then exit 22; fi
 done
-for unit in pf-plan pf-discovery pf-turns; do
+test ! -e /etc/systemd/system/pf-snapshot.path
+for unit in pf-plan pf-discovery pf-turns pf-journal-check; do
     test ! -e "/etc/systemd/system/$unit.service"
     test ! -e "/etc/systemd/system/$unit.timer"
 done
