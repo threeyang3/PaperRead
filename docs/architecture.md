@@ -129,3 +129,18 @@ English. PaperFlow Automation adds a locale-sensitive presentation layer over
 Obsidian's native Properties panel: Chinese locales see Chinese labels, while
 English locales and focused property-name inputs expose the canonical keys.
 This layer changes no note content, schema, query, Base, or Feed data.
+
+## 服务器与本机的分工
+
+[PaperFlow MCP](../mcp-server/README.md) 和本机 Core 独立运行。公开读写不依赖 Mac 在线。
+
+| 位置 | 工作 | 数据边界 |
+| --- | --- | --- |
+| 服务器 | 公开索引检索、OAuth、获准的分析与讨论更新、排队发布、更新快照 | 只有独立发布账户使用 ReadPaper 写入密钥 |
+| ReadPaper | 按论文编号组织公开元数据、可公开的文件与公开记录 | 不把只有访问链接的 PDF 自动提交到 GitHub |
+| 本机 Core | 更新工作副本、校验原文、处理本地文件、生成 AI 分析页和 Markdown、维护个人映射 | 只监听回环地址，保留设备配对、本机路径和用户修改 |
+| Zotero 与 Obsidian | 写入个人文库、读取标注、渲染阅读界面及本地笔记 | Zotero 通过插件对象 API 修改文库。不同内容的附件保留版本 |
+
+进一步减轻客户端任务时，可以先把公共元数据发现、版本检查和变更清单生成放到服务器。清单仅含公开的论文编号、来源、版本、提交与哈希。客户端上线后主动拉取，校验来源与版本，再补齐本地文件。已归档的 PDF 仍可离线阅读。Zotero 关闭时，Core 可以继续归档，插件等下次启动后写入。
+
+本机 GPT Pro 阅读会话和个人 Vault 的操作依赖本机授权。若以后将已开启的追问发布任务交给服务器，应先统一两个发布流程的记录格式、授权范围和去重标识。先在隔离数据上核对结果，再将同一记录切换到一个发布者，避免两端重复推送。不要上传浏览器会话或将 Core 端口暴露到公网。

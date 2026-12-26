@@ -1,0 +1,18 @@
+# This checkout holds source and templates only. Runtime state belongs outside Git.
+/*
+!/.gitignore
+!/README.md
+!/requirements.lock
+!/src/
+!/tests/
+!/ops/
+/src/*
+!/src/*.py
+/tests/*
+!/tests/test_*.py
+/ops/*
+!/ops/paperflow-*.service
+!/ops/paperflow-*.timer
+!/ops/paperflow-*.path
+!/ops/paperflow-*.caddy
+!/ops/stage.py

@@ -522,7 +522,142 @@ async function testEdgeBackgroundRouting() {
   assert.deepEqual(calls, beforeCleanup);
 }
 
+async function testCollectionRetries() {
+  const collections = [
+    { libraryID: 1, name: "PaperFlow", deleted: true },
+    { libraryID: 2, name: "PaperFlow" },
+  ];
+  const runtime = {
+    Libraries: { userLibraryID: 1 },
+    Collections: {
+      getByLibrary: async () => collections.slice(),
+      get: id => collections.find(c => c.id === id),
+    },
+    Collection: function () {
+      this.id = 9;
+      this.key = "FOLDER09";
+      this.saveTx = async () => { collections.push(this); };
+    },
+  };
+  const [a, b] = await Promise.all([
+    new Api(runtime).ensureCollection("PaperFlow"),
+    new Api(runtime).ensureCollection(" paperflow "),
+  ]);
+  assert.equal(a.collection, b.collection);
+  assert.equal(collections.length, 3);
+  const api = new Api(runtime);
+  a.collection.name = " PAPERFLOW ";
+  assert.equal(api.inCollection({ getCollections: () => [9] }, "PaperFlow"), true);
+  collections.push({ libraryID: 1, name: "PaperFlow", key: "FOLDER10", id: 10 });
+  await assert.rejects(api.ensureCollection(), /Multiple Zotero collections/);
+  assert.equal((await api.ensureCollection("PaperFlow", "FOLDER09")).collection, a.collection);
+  runtime.Collections.getByLibrary = async () => null;
+  await assert.rejects(api.ensureCollection(), /Cannot enumerate/);
+  assert.equal(collections.length, 4);
+}
+
+async function testPersonalLibraryReuse() {
+  const uid = "arxiv:2406.09246";
+  const paper = { paper_uid: uid, paper_title: "OpenVLA", paper_source: "arxiv" };
+  const regular = fields => ({
+    id: 12, key: "OPENVLA1", libraryID: 1,
+    getField: name => fields[name], setField: (name, value) => { fields[name] = value; },
+    saveTx: async () => {},
+  });
+  const existing = { title: "OpenVLA", DOI: "10.48550/arXiv.2406.09246", extra: "My own note" };
+  const original = regular(existing);
+  const entries = [original, { ...original, deleted: true }, { ...original, libraryID: 2 }];
+  const collection = { name: "PaperFlow", hasItem: () => true };
+  const runtime = {
+    Libraries: { userLibraryID: 1 },
+    Items: { getAll: async () => entries.slice() },
+    Collections: { getByLibrary: async () => [collection] },
+  };
+  const api = new Api(runtime);
+  for (const fields of [
+    { url: "http://arxiv.org/abs/2406.09246" },
+    { url: "https://arxiv.org/pdf/2406.09246v2.pdf?download=1" },
+    { url: "https://doi.org/10.48550/arXiv.2406.09246" },
+    { extra: "My notes\narXiv: 2406.09246v2 [cs.RO]" },
+    { archiveLocation: "2406.09246v1", archive: "ArXiv" },
+    { archiveID: "2406.09246", repository: "arXiv" },
+    { extra: "DOI: 10.48550/arXiv.2406.09246" },
+  ]) assert.equal(api.paperUid(regular(fields)), uid, JSON.stringify(fields));
+  assert.equal(api.paperUid(regular({ extra: "Mentioned arXiv:2406.09246" })), "");
+  assert.equal(api.paperUid(regular({ url: "https://invalid.example/arxiv.org/abs/2406.09246" })), "");
+  assert.equal(api.paperUid(regular({ archiveID: "2406.09246", repository: "Other" })), "");
+  assert.equal((await api.createBibliographicItem(paper)).item, original);
+  assert.equal(existing.extra, "My own note\nPaperFlow UID [OPENVLA1]: arxiv:2406.09246");
+  entries.push({ ...regular({ url: "https://arxiv.org/abs/2406.09246v2" }), key: "OPENVLA2" });
+  await assert.rejects(api.createBibliographicItem(paper), /Multiple Zotero items/);
+  entries.pop();
+  existing.url = "https://arxiv.org/abs/2504.16054";
+  await assert.rejects(api.createBibliographicItem(paper), /Conflicting arXiv/);
+  entries[0] = regular({ title: "  openVLA  " });
+  await assert.rejects(api.createBibliographicItem(paper), /this title/);
+  entries[0] = regular({ DOI: "10.5555/Legacy" });
+  await assert.rejects(api.createBibliographicItem({ ...paper, paper_doi: "10.5555/legacy" }), /already links/);
+  runtime.Items.getAll = async () => null;
+  await assert.rejects(api.createBibliographicItem(paper), /Cannot enumerate/);
+}
+
+async function testAttachmentRetries() {
+  const files = new Map(), attachments = [];
+  const originalIO = sandbox.IOUtils;
+  sandbox.IOUtils = {
+    async write(path, data) { files.set(path, data); },
+    async read(path) { if (!files.has(path)) throw Error("missing"); return files.get(path); },
+  };
+  let failOnce = true;
+  const parent = { id: 77, getAttachments: () => attachments.map(a => a.id) };
+  const runtime = {
+    getTempDirectory: () => ({
+      append() {},
+      clone: () => ({ append(path) { this.path = path; }, remove() { files.delete(this.path); } }),
+    }),
+    Items: { getAsync: async id => attachments.find(a => a.id === id) },
+    Attachments: {
+      async importFromFile({ file, contentType }) {
+        const id = attachments.length + 1;
+        files.set(id, files.get(file.path));
+        const attachment = {
+          id, attachmentContentType: contentType, getFilePathAsync: async () => id,
+          async saveTx() { if (failOnce) { failOnce = false; throw Error("interrupted"); } },
+        };
+        attachments.push(attachment);
+        return attachment;
+      },
+    },
+  };
+  try {
+    const api = new Api(runtime);
+    const pdf = new TextEncoder().encode("%PDF-1.7\nFirst version");
+    await assert.rejects(api.attachStoredPdf(parent, pdf), /interrupted/);
+    attachments[0].annotations = ["my highlight"];
+    assert.equal((await api.attachStoredPdf(parent, pdf)).status, "up-to-date");
+    assert.equal(attachments.length, 1);
+    const text = "讨论 π0.5";
+    const results = await Promise.all([api, new Api(runtime)].map(a => a.attachAiMarkdown(parent, text)));
+    assert.deepEqual(results.map(r => r.status).sort(), ["created", "up-to-date"]);
+    await assert.rejects(api.attachAiMarkdown(parent, "changed", { sha256: results[0].sha256 }), /mismatch/);
+    assert.equal((await api.attachAiMarkdown(parent, "changed")).status, "new-version");
+    assert.equal((await api.attachAiMarkdown(parent, text)).status, "up-to-date");
+    assert.equal(new TextDecoder().decode(files.get(2)), text);
+    files.delete(1);
+    await assert.rejects(api.attachStoredPdf(parent, pdf), /Cannot verify/);
+    files.set(1, pdf);
+    const revision = new TextEncoder().encode("%PDF-1.7\nSecond version");
+    await Promise.all([api, new Api(runtime)].map(a => a.attachStoredPdf(parent, revision)));
+    assert.equal(attachments.length, 4, "keep each distinct version once");
+    assert.deepEqual(attachments[0].annotations, ["my highlight"]);
+    assert.equal(files.get(1), pdf);
+  } finally { sandbox.IOUtils = originalIO; }
+}
+
 async function main() {
+  await testCollectionRetries();
+  await testPersonalLibraryReuse();
+  await testAttachmentRetries();
   await testEdgeBackgroundRouting();
   await testReaderDiscussionDelivery();
   await testReaderThreadIsolation();
@@ -701,14 +836,21 @@ async function main() {
       this.getField = (field) => this.fields[field] || "";
     },
   });
-  const createdItem = await createApi.createBibliographicItem({
+  const piPaper = {
     paper_uid: "arxiv:2504.16054",
     paper_source: "arxiv",
     paper_arxiv_id: "2504.16054",
     paper_title: "π0.5",
     paper_authors: ["Physical Intelligence"],
     paper_abs_url: "https://arxiv.org/abs/2504.16054",
-  });
+  };
+  const [createdItem, repeatedItem] = await Promise.all([
+    createApi.createBibliographicItem(piPaper),
+    new Api(createApi.Zotero).createBibliographicItem(piPaper),
+  ]);
+  assert.equal(repeatedItem.status, "reused");
+  assert.equal(repeatedItem.item, createdItem.item);
+  assert.equal(libraryItems.length, 1);
   assert.equal(createdItem.status, "created");
   assert.equal(createdItem.item.fields.title, "π0.5");
   assert.ok(createdCalls.includes("item-save"));
@@ -822,7 +964,7 @@ async function main() {
     getTempDirectory: () => ({ clone: () => ({ path: "C:/tmp/paperflow", append: (name) => { imported.push({ name }); }, remove: () => {} }), append: () => {} }),
     Attachments: { importFromFile: async (options) => { imported.push(options); return { id: 99, key: "MD000002", setField: () => {}, saveTx: async () => {} }; } },
   });
-  const markdownResult = await markdownApi.attachAiMarkdown({ id: 77, getAttachments: () => [] }, "# AI", { filename: "paper.analysis.md", sha256: "a".repeat(64) });
+  const markdownResult = await markdownApi.attachAiMarkdown({ id: 77, getAttachments: () => [] }, "# AI", { filename: "paper.analysis.md", sha256: createHash("sha256").update("# AI").digest("hex") });
   assert.equal(markdownResult.status, "created");
   assert.equal(imported.some((value) => value.parentItemID === 77 && value.contentType === "text/markdown"), true);
   const pdfBytes = new TextEncoder().encode("%PDF-1.7\nPaperFlow\n%%EOF\n");

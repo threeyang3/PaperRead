@@ -1,0 +1,16 @@
+# Only the authenticated MCP and its own authorization server.
+@pfRecords path /paperflow/records/mcp /.well-known/oauth-protected-resource/paperflow/records/mcp /.well-known/oauth-authorization-server/paperflow/oauth /paperflow/oauth/.well-known/oauth-authorization-server /paperflow/oauth/authorize /paperflow/oauth/register /paperflow/oauth/token /paperflow/oauth/revoke /paperflow/oauth/pair
+handle @pfRecords {
+    request_body {
+        max_size 256KB
+    }
+    reverse_proxy 127.0.0.1:17982 {
+        header_up Host paperflow.example.org
+        header_up -Referer
+        flush_interval -1
+        transport http {
+            dial_timeout 3s
+            response_header_timeout 25s
+        }
+    }
+}

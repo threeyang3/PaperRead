@@ -21,6 +21,7 @@ jobs:
       full: ${{ steps.scope.outputs.full }}
       docs: ${{ steps.scope.outputs.docs }}
       native: ${{ steps.scope.outputs.native }}
+      mcp: ${{ steps.scope.outputs.mcp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,3 +44,24 @@ jobs:
       full: ${{ needs.scope.outputs.full == 'true' }}
       docs-only: ${{ needs.scope.outputs.docs == 'true' }}
       native-reading: ${{ needs.scope.outputs.native == 'true' }}
+
+  mcp-server:
+    needs: scope
+    if: needs.scope.outputs.mcp == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: mcp-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: mcp-server/requirements.lock
+      - run: python -m pip install --require-hashes -r requirements.lock
+      - name: Test MCP, OAuth and local publication
+        run: PYTHONPATH=src python -B -m unittest discover -s tests

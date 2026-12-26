@@ -1,0 +1,18 @@
+# Exact PaperFlow paths on books. Do not forward library credentials.
+@pfGemini path /paperflow/records/mcp /.well-known/oauth-protected-resource/paperflow/records/mcp /.well-known/oauth-authorization-server/paperflow/oauth /paperflow/oauth/.well-known/oauth-authorization-server /paperflow/oauth/authorize /paperflow/oauth/register /paperflow/oauth/token /paperflow/oauth/revoke /paperflow/oauth/pair
+handle @pfGemini {
+    request_body {
+        max_size 256KB
+    }
+    @pfNoConsent not path /paperflow/oauth/pair
+    request_header @pfNoConsent -Cookie
+    reverse_proxy 127.0.0.1:17986 {
+        header_up Host gemini.example.org
+        header_up -Referer
+        flush_interval -1
+        transport http {
+            dial_timeout 3s
+            response_header_timeout 25s
+        }
+    }
+}

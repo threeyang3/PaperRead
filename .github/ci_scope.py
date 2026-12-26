@@ -9,6 +9,7 @@ from pathlib import Path
 
 def is_document(path):
     return path.startswith("docs/") or path in {
+        "mcp-server/README.md",
         "README.md",
         "CHANGELOG.md",
         "AGENTS.md",
@@ -35,6 +36,14 @@ def needs_native_reading(paths):
     return any(fnmatchcase(path, pattern) for path in paths for pattern in patterns)
 
 
+def needs_mcp(paths):
+    return any(
+        path in (".github/workflows/ci.yml", ".github/ci_scope.py")
+        or (path.startswith("mcp-server/") and not path.endswith(".md"))
+        for path in paths
+    )
+
+
 def classify(paths):
     code = [path for path in paths if not is_document(path)]
     # Application/resource changes still run ALL Python tests, coverage and audit.
@@ -59,7 +68,7 @@ def classify(paths):
         "tests/packaging/",
         "integrations/",
     )
-    routine = ("src/", "tests/", "schemas/", "templates/", "prompts/", "taxonomy/", "examples/")
+    routine = ("mcp-server/", "src/", "tests/", "schemas/", "templates/", "prompts/", "taxonomy/", "examples/")
     full = any(path.startswith(compatibility) or not path.startswith(routine) for path in code)
     return {"code": bool(code), "full": full, "docs": bool(paths) and not code}
 
@@ -87,10 +96,11 @@ def changed_paths(event, base, head):
 def main():
     event = os.environ["CI_EVENT"]
     if event == "workflow_dispatch" or os.environ.get("CI_REF", "").startswith("refs/tags/"):
-        result = {"code": True, "full": True, "docs": False}
+        result = {"code": True, "full": True, "docs": False, "mcp": True}
     elif event in {"push", "pull_request"}:
         paths = changed_paths(event, os.environ["CI_BASE"], os.environ["CI_HEAD"])
         result = classify(paths)
+        result["mcp"] = needs_mcp(paths)
         result["native"] = event == "pull_request" and needs_native_reading(paths)
     else:
         raise ValueError(f"Unsupported CI event: {event}")

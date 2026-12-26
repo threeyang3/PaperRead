@@ -32,6 +32,8 @@ archive for new analyses and retains each source's attribution and licence.
 Existing Feed clients can still subscribe to the historical CC BY 4.0
 ArXiv-data snapshot. [Repository guide](docs/repository-separation.md)
 
+[PaperFlow MCP 服务端](mcp-server/README.md) 与桌面客户端在本仓库分别维护。参阅[服务器与本机的分工](docs/architecture.md#服务器与本机的分工)。
+
 ## Install and initialize
 
 Extract the desktop installer and select your Obsidian vault. It sets up Python,

@@ -127,12 +127,18 @@ def _managed(body: str) -> re.Match | None:
     return match
 
 
+def _portable_legacy_links(text: str) -> str:
+    """Old Windows snapshots used native separators in generated wikilink targets."""
+    return re.sub(r"\[\[[^|\[\]\r\n]+(?=\|)", lambda m: m[0].replace("\\", "/"), text)
+
+
 def _legacy_links(root: Path, record: dict, body: str, section: str) -> str:
     """Adopt the earlier, unmarked ChatGPT copy only when its archived text matches."""
     parts = body.strip().split("\n\n", 3)
     if len(parts) != 4 or not parts[2].startswith("ChatGPT 网页端 · "):
         return ""
     header, navigation, links, text = parts
+    links = _portable_legacy_links(links)
     anchor = re.search(r"#(paperflow-mcp-[0-9a-f]{32})\)", links)
     source = re.search(r"\[\[([^|\]]+)/paperflow-analysis\|本地归档原稿\]\]", links)
     pdf = record.get("paper_pdf_path")
@@ -143,7 +149,7 @@ def _legacy_links(root: Path, record: dict, body: str, section: str) -> str:
         return ""
     old = _entries([path]).get(anchor[1])
     if old and header == "# " + old[0] and text == re.sub(r"\n{3,}", "\n\n", old[2].strip()):
-        return navigation + "\n\n" + links + "\n\n"
+        return _portable_legacy_links(navigation) + "\n\n" + links + "\n\n"
     return ""
 
 
@@ -159,7 +165,7 @@ def _navigation(root: Path, record: dict, locale: str) -> str:
             and not re.search(r"[\[\]|\r\n]", value)
             and resolve_under(root, *Path(value).parts).is_file()
         ):
-            links.append(f"[[{value.removesuffix('.md')}|{label}]]")
+            links.append(f"[[{Path(value).as_posix().removesuffix('.md')}|{label}]]")
     return " · ".join(links)
 
 

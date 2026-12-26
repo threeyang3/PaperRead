@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from ci_scope import changed_paths, classify, needs_native_reading
+from ci_scope import changed_paths, classify, needs_mcp, needs_native_reading
 
 SCRIPT = Path(__file__).with_name("ci_scope.py").resolve()
 CASES = [
@@ -34,6 +34,18 @@ class ScopeTests(unittest.TestCase):
                 self.assertEqual(result["full"], full)
         self.assertTrue(classify(["new-unknown-tool.config"])["full"])
         self.assertTrue(classify([".github/ci_scope.py"])["full"])
+
+    def test_mcp_isolated_from_desktop_matrix(self):
+        for path in ("src/records.py", "requirements.lock", "tests/test_records.py", "ops/paperflow-write.service"):
+            paths = ["mcp-server/" + path]
+            self.assertTrue(needs_mcp(paths))
+            self.assertTrue(classify(paths)["code"])
+            self.assertFalse(classify(paths)["full"])
+        self.assertFalse(needs_mcp(["mcp-server/README.md", "src/paperflow/mcp_analysis.py"]))
+        self.assertTrue(needs_mcp([".github/workflows/ci.yml"]))
+        mixed = ["mcp-server/src/records.py", "integrations/zotero-paperflow/src/zotero-api.js"]
+        self.assertTrue(needs_mcp(mixed))
+        self.assertTrue(classify(mixed)["full"])
 
     def test_native_reader_paths(self):
         for path in (
@@ -98,7 +110,7 @@ class ScopeTests(unittest.TestCase):
                 subprocess.run(
                     [os.sys.executable, str(SCRIPT)], env=env, check=True, capture_output=True
                 )
-                self.assertEqual(output.read_text(), "code=true\nfull=true\ndocs=false\n")
+                self.assertEqual(output.read_text(), "code=true\nfull=true\ndocs=false\nmcp=true\n")
             env = dict(
                 os.environ,
                 CI_EVENT="push",

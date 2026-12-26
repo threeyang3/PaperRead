@@ -173,13 +173,16 @@ def test_no_pdf_preserves_projection_then_adds_pdf_navigation(workspace, tmp_pat
     assert read_note(ai)[1].count("原文 PDF") == 1
 
 
-def test_legacy_copy_is_adopted_once_and_preserves_page_links(workspace):
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_legacy_copy_is_adopted_once_and_preserves_page_links(workspace, separator):
     root, settings, record, ai, publish = workspace
     publish(**{"paperflow-analysis": _entry("初版\n\n\n追加讨论")})
-    source = load_reading(root, record)[0][0].relative_to(root).with_suffix("")
+    source = load_reading(root, record)[0][0].relative_to(root).with_suffix("").as_posix()
+    original = source.replace("/", separator)
+    pdf = record["paper_pdf_path"].replace("/", separator)
     legacy = (
-        f"# 泛化能力\n\n[[{record['paper_pdf_path']}#page=9|第 9 页]]\n\n"
-        f"ChatGPT 网页端 · [[{source}|本地归档原稿]] · [第 1 版](https://example.org/#paperflow-mcp-{'a' * 32})\n\n"
+        f"# 泛化能力\n\n[[{pdf}#page=9|第 9 页]]\n\n"
+        f"ChatGPT 网页端 · [[{original}|本地归档原稿]] · [第 1 版](https://example.org/#paperflow-mcp-{'a' * 32})\n\n"
         "初版\n\n追加讨论"
     )
     ensure_ai_analysis_note(root, settings, record, legacy)
@@ -187,8 +190,28 @@ def test_legacy_copy_is_adopted_once_and_preserves_page_links(workspace):
     assert sync_mcp_analysis(root, settings, record)
     assert not sync_mcp_analysis(root, settings, record)
     body = read_note(ai)[1]
-    assert "第 9 页" in body and "新版" in body and "初版" not in body
+    assert f"[[{record['paper_pdf_path']}#page=9|第 9 页]]" in body
+    assert f"[[{source}|本地归档原稿]]" in body
+    assert "新版" in body and "初版" not in body
     assert body.count("泛化能力") == 1
+
+
+def test_legacy_windows_link_to_another_archive_does_not_replace_text(workspace):
+    root, settings, record, ai, publish = workspace
+    publish(**{"paperflow-analysis": _entry("原有分析")})
+    other = root / "other.reading" / "paperflow-analysis.md"
+    other.parent.mkdir()
+    other.write_text(_entry("原有分析"), encoding="utf-8")
+    legacy = (
+        "# 泛化能力\n\n[[paper.pdf#page=9|第 9 页]]\n\n"
+        "ChatGPT 网页端 · [[other.reading\\paperflow-analysis|本地归档原稿]] · "
+        f"[第 1 版](https://example.org/#paperflow-mcp-{'a' * 32})\n\n原有分析"
+    )
+    ensure_ai_analysis_note(root, settings, record, legacy)
+    publish(**{"paperflow-analysis": _entry("新版", rev=2)})
+    assert sync_mcp_analysis(root, settings, record)
+    body = read_note(ai)[1]
+    assert legacy in body and "新版" in body
 
 
 def test_embeds_and_plugins_are_inert_and_journal_bytes_stay_verifiable(workspace):

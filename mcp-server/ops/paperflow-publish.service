@@ -1,0 +1,41 @@
+[Unit]
+Description=PaperFlow ReadPaper publisher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=paperflow-publish
+Group=paperflow-publish
+SupplementaryGroups=pf-delivery
+ReadWritePaths=/var/lib/paperflow-publish
+WorkingDirectory=/opt/paperflow-write
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=384M
+CPUQuota=75%
+TasksMax=40
+Environment="HOME=/var/lib/paperflow-publish"
+Environment="GIT_SSH_COMMAND=/usr/bin/ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/paperflow-publish/known_hosts -o ConnectTimeout=12 -i /etc/paperflow-publish/github"
+ExecStart=/usr/bin/python3 -B -u /opt/paperflow-write/publisher.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

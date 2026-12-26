@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh public ReadPaper archive every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:15:00 UTC
+Persistent=true
+RandomizedDelaySec=180
+Unit=paperflow-refresh.service
+
+[Install]
+WantedBy=timers.target

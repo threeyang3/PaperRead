@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the public PaperFlow snapshot after a verified publication
+
+[Path]
+PathChanged=/var/lib/paperflow-publish/refresh
+Unit=paperflow-refresh.service
+
+[Install]
+WantedBy=multi-user.target
